@@ -29,7 +29,6 @@ import {
   getConfiguredWhatsAppShop,
   getWhatsAppConfig,
   sendAndPersistWhatsAppMessage,
-  WhatsAppDemoConversationError,
   getWhatsAppTestRecipient,
   isWhatsAppInboxSendingEnabled,
   isWhatsAppTestSendingEnabled,

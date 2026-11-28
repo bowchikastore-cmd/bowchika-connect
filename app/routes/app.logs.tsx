@@ -108,7 +108,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       status: latestEvent?.status ?? recipient?.status ?? message.status,
       error: recipient?.error ?? null,
       createdAt: message.createdAt,
-      sentAt: recipient?.sentAt ?? message.createdAt,
+      sentAt: recipient?.sentAt ?? null,
       deliveredAt: recipient?.deliveredAt ?? eventTimes?.deliveredAt ?? null,
       readAt: recipient?.readAt ?? eventTimes?.readAt ?? null,
       failedAt: recipient?.failedAt ?? eventTimes?.failedAt ?? null,
