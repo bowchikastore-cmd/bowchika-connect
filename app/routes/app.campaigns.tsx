@@ -1098,6 +1098,11 @@ export default function CampaignCenter() {
   const [variableMapping,setVariableMapping] = useState<Record<string,string>>({});
   const [customMapping,setCustomMapping] = useState<Record<string,string>>({});
   const [previewCustomerId, setPreviewCustomerId] = useState(data.customers[0]?.id ?? "");
+  const [pendingCampaignAction, setPendingCampaignAction] = useState<{
+    intent: "cancel-campaign" | "delete-campaign";
+    campaignId: string;
+    campaignName: string;
+  } | null>(null);
   const template = data.templates.find(t=>t.id===chosenTemplate);
   const requirements = useMemo(()=>{try{return template?getWhatsAppTemplateRequirements(template.components):null}catch{return null}},[template]);
   const previewCustomer = data.customers.find(customer => customer.id === previewCustomerId) ?? data.customers[0] ?? null;
@@ -1368,8 +1373,8 @@ export default function CampaignCenter() {
           <button type="button" style={style} onClick={()=>reuseCampaign(c)}>Duplicate</button>
           {["QUEUED","SCHEDULED","SENDING"].includes(c.status) && <controlFetcher.Form method="post"><input type="hidden" name="intent" value="pause-campaign"/><input type="hidden" name="campaignId" value={c.id}/><button type="submit" style={style} disabled={controlFetcher.state!=="idle"}>Pause</button></controlFetcher.Form>}
           {c.status==="PAUSED" && <controlFetcher.Form method="post"><input type="hidden" name="intent" value="resume-campaign"/><input type="hidden" name="campaignId" value={c.id}/><button type="submit" style={style} disabled={controlFetcher.state!=="idle"}>Resume</button></controlFetcher.Form>}
-          {["QUEUED","SCHEDULED","SENDING","PAUSED","PREPARING"].includes(c.status) && <controlFetcher.Form method="post" onSubmit={event=>{if(!window.confirm("Cancel this campaign and stop its remaining queued messages?"))event.preventDefault();}}><input type="hidden" name="intent" value="cancel-campaign"/><input type="hidden" name="campaignId" value={c.id}/><button type="submit" style={style} disabled={controlFetcher.state!=="idle"}>Cancel</button></controlFetcher.Form>}
-          <controlFetcher.Form method="post" onSubmit={event=>{if(!window.confirm("Permanently delete this campaign and all its recipient/queue records? Sent WhatsApp messages will remain in Message Logs and Inbox history."))event.preventDefault();}}><input type="hidden" name="intent" value="delete-campaign"/><input type="hidden" name="campaignId" value={c.id}/><button type="submit" style={{...style,color:"#b42318",borderColor:"#f0b4b4"}} disabled={controlFetcher.state!=="idle"}>Delete</button></controlFetcher.Form>
+          {["QUEUED","SCHEDULED","SENDING","PAUSED","PREPARING"].includes(c.status) && <button type="button" style={style} disabled={controlFetcher.state!=="idle"} onClick={()=>setPendingCampaignAction({intent:"cancel-campaign",campaignId:c.id,campaignName:c.name})}>Cancel</button>}
+          <button type="button" style={{...style,color:"#b42318",borderColor:"#f0b4b4"}} disabled={controlFetcher.state!=="idle"} onClick={()=>setPendingCampaignAction({intent:"delete-campaign",campaignId:c.id,campaignName:c.name})}>Delete</button>
         </div>
         {["QUEUED","SCHEDULED","PAUSED"].includes(c.status) && <details>
           <summary style={{cursor:"pointer",fontSize:12,color:"#155eef"}}>Edit name / schedule</summary>
@@ -1383,6 +1388,67 @@ export default function CampaignCenter() {
       </td>
     </tr>)}</tbody></table></div>
     <p style={{fontSize:12,color:"#667085",marginTop:20}}>Campaigns are persisted, but delivery is not enabled until the background worker is deployed and verified.</p>
+    {pendingCampaignAction && (
+      <div
+        className="bc-confirm-overlay"
+        role="presentation"
+        onMouseDown={event => {
+          if (event.target === event.currentTarget && controlFetcher.state === "idle") {
+            setPendingCampaignAction(null);
+          }
+        }}
+      >
+        <section
+          className="bc-confirm-dialog"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="bc-campaign-confirm-title"
+          aria-describedby="bc-campaign-confirm-description"
+        >
+          <div className="bc-confirm-icon" aria-hidden="true">
+            {pendingCampaignAction.intent === "delete-campaign" ? "!" : "Ⅱ"}
+          </div>
+          <p className="bc-confirm-eyebrow">Campaign action</p>
+          <h2 id="bc-campaign-confirm-title">
+            {pendingCampaignAction.intent === "delete-campaign" ? "Delete this campaign?" : "Cancel this campaign?"}
+          </h2>
+          <p id="bc-campaign-confirm-description">
+            <strong>{pendingCampaignAction.campaignName}</strong>
+            {pendingCampaignAction.intent === "delete-campaign"
+              ? " and its recipient/queue records will be permanently deleted. Sent WhatsApp messages and delivery history will remain in Message Logs and Inbox."
+              : " will stop sending remaining queued recipients. A message already in flight may still finish."}
+          </p>
+          <div className="bc-confirm-actions">
+            <button
+              type="button"
+              className="bc-button"
+              onClick={() => setPendingCampaignAction(null)}
+              disabled={controlFetcher.state !== "idle"}
+            >
+              Go back
+            </button>
+            <controlFetcher.Form
+              method="post"
+              onSubmit={() => setPendingCampaignAction(null)}
+            >
+              <input type="hidden" name="intent" value={pendingCampaignAction.intent} />
+              <input type="hidden" name="campaignId" value={pendingCampaignAction.campaignId} />
+              <button
+                type="submit"
+                className={pendingCampaignAction.intent === "delete-campaign" ? "bc-button bc-button-danger" : "bc-button bc-button-primary"}
+                disabled={controlFetcher.state !== "idle"}
+              >
+                {controlFetcher.state !== "idle"
+                  ? "Working…"
+                  : pendingCampaignAction.intent === "delete-campaign"
+                    ? "Delete permanently"
+                    : "Cancel campaign"}
+              </button>
+            </controlFetcher.Form>
+          </div>
+        </section>
+      </div>
+    )}
   </div></s-page>;
 }
 

@@ -1,4 +1,5 @@
-import { Form, useLoaderData } from "react-router";
+import { Form, useLoaderData, useNavigation, useRevalidator } from "react-router";
+import { useEffect } from "react";
 import type { LoaderFunctionArgs } from "react-router";
 import { authenticate } from "../shopify.server";
 import prisma from "../db.server";
@@ -176,6 +177,24 @@ const localDateTime = (value: string | null) =>
 
 export default function MessageLogsPage() {
   const data = useLoaderData<typeof loader>();
+  const navigation = useNavigation();
+  const revalidator = useRevalidator();
+
+  useEffect(() => {
+    if (revalidator.state !== "idle") return;
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === "visible" && revalidator.state === "idle") {
+        void revalidator.revalidate();
+      }
+    };
+    const interval = window.setInterval(refreshWhenVisible, 20_000);
+    document.addEventListener("visibilitychange", refreshWhenVisible);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", refreshWhenVisible);
+    };
+  }, [revalidator]);
+
   const cell = { padding: 10, borderTop: "1px solid var(--bc-border)", verticalAlign: "top" } as const;
   const muted = { color: "var(--bc-muted)", fontSize: 12 } as const;
   return (
@@ -197,12 +216,12 @@ export default function MessageLogsPage() {
           </label>
           <label style={{ display: "grid", gap: 5, fontSize: 13 }}>From<input type="date" name="from" defaultValue={data.filters.from} /></label>
           <label style={{ display: "grid", gap: 5, fontSize: 13 }}>To<input type="date" name="to" defaultValue={data.filters.to} /></label>
-          <button className="bc-button bc-button-primary" type="submit">Apply filters</button>
+          <button className="bc-button bc-button-primary" type="submit" disabled={navigation.state !== "idle"}>{navigation.state === "idle" ? "Apply filters" : "Applying…"}</button>
           <a href="/app/logs" className="bc-button" style={{ textDecoration: "none" }}>Clear</a>
         </Form>
         <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
           <strong>{data.totalRows.toLocaleString("en-IN")} matching records</strong>
-          <span style={muted}>Showing the latest matching provider sends and campaign recipient attempts (up to 250 rows).</span>
+          <span style={muted}>Showing the latest matching provider sends and campaign recipient attempts (up to 250 rows). Delivery statuses refresh automatically every 20 seconds while this page is open.</span>
         </div>
         <div style={{ overflowX: "auto", border: "1px solid var(--bc-border)", borderRadius: 10, background: "var(--bc-surface)" }}>
           <table style={{ width: "100%", minWidth: 1280, borderCollapse: "collapse" }}>
