@@ -423,9 +423,6 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         409,
       );
     }
-    if (error instanceof WhatsAppDemoConversationError) {
-      return json({ error: error.message }, 409);
-    }
     throw error;
   }
   if (sendResult.error) {
