@@ -22,6 +22,15 @@ const asRecord = (value: unknown): JsonRecord => value && typeof value === "obje
 const resolveValue=(path:string,snapshot:JsonRecord,campaign:JsonRecord):unknown=>{
   if(path==="custom") return "";
   if(path==="mediaUrl") return String(campaign.mediaUrl??"");
+  if(path==="latestOrder.orderDate"){
+    const order=asRecord(snapshot.latestOrder);
+    const raw=order.orderDate??order.processedAt??order.createdAtShopify;
+    if(!raw) return "";
+    const date=new Date(String(raw));
+    return Number.isFinite(date.getTime())
+      ? new Intl.DateTimeFormat("en-IN",{day:"numeric",month:"short",year:"numeric",timeZone:"Asia/Kolkata"}).format(date)
+      : "";
+  }
   if(path==="latestOrder.productName"){
     const order=asRecord(snapshot.latestOrder);
     try { const items=JSON.parse(String(order.lineItemsJson??"[]")) as unknown; return Array.isArray(items)?asRecord(items[0]).name??"":""; } catch { return ""; }
@@ -70,12 +79,35 @@ export const action=async({request}:ActionFunctionArgs)=>{
     });
     if(campaign.status==="SCHEDULED") await prisma.whatsAppCampaign.updateMany({where:{id:campaign.id,shop:campaign.shop,status:"SCHEDULED"},data:{status:"SENDING"}});
     for(const recipient of pending){
+      const campaignBeforeClaim = await prisma.whatsAppCampaign.findFirst({
+        where: { id: campaign.id, shop: campaign.shop, status: { in: ["QUEUED", "SCHEDULED", "SENDING"] } },
+        select: { id: true },
+      });
+      if (!campaignBeforeClaim) break;
       // Claim each queued recipient atomically so overlapping worker invocations cannot both send it.
       const claim = await prisma.whatsAppCampaignRecipient.updateMany({
         where:{id:recipient.id,shop:campaign.shop,campaignId:campaign.id,status:"QUEUED",attempts:recipient.attempts},
         data:{status:"PROCESSING",attempts:{increment:1}},
       });
       if(claim.count!==1) continue;
+      const campaignAfterClaim = await prisma.whatsAppCampaign.findFirst({
+        where: { id: campaign.id, shop: campaign.shop, status: { in: ["QUEUED", "SCHEDULED", "SENDING"] } },
+        select: { id: true },
+      });
+      if (!campaignAfterClaim) {
+        const stoppedCampaign = await prisma.whatsAppCampaign.findFirst({
+          where: { id: campaign.id, shop: campaign.shop },
+          select: { status: true },
+        });
+        await prisma.whatsAppCampaignRecipient.updateMany({
+          where: { id: recipient.id, shop: campaign.shop, status: "PROCESSING" },
+          data: {
+            status: stoppedCampaign?.status === "CANCELLED" ? "CANCELLED" : "QUEUED",
+            error: stoppedCampaign?.status === "CANCELLED" ? "Campaign cancelled by an operator." : null,
+          },
+        });
+        break;
+      }
       const current=recipient.customerId?await prisma.shopifyCustomerMirror.findFirst({
         where:{id:recipient.customerId,shop:campaign.shop},
         select:{whatsappOptIn:true,whatsappConsentState:true,phone:true},
@@ -146,7 +178,7 @@ export const action=async({request}:ActionFunctionArgs)=>{
     const hasUnprocessed = counts.some((count) => ["QUEUED", "PROCESSING"].includes(count.status));
     const needsReview = counts.some((count) => count.status === "NEEDS_REVIEW");
     const terminal = counts.length > 0 && counts.every((count) =>
-      ["SENT", "DELIVERED", "READ", "FAILED", "SKIPPED"].includes(count.status)
+      ["SENT", "DELIVERED", "READ", "FAILED", "SKIPPED", "CANCELLED"].includes(count.status)
     );
     if (needsReview && !hasUnprocessed) {
       await prisma.whatsAppCampaign.updateMany({
@@ -155,7 +187,7 @@ export const action=async({request}:ActionFunctionArgs)=>{
       });
     } else if (terminal) {
       await prisma.whatsAppCampaign.updateMany({
-        where: { id: campaign.id, shop: campaign.shop },
+        where: { id: campaign.id, shop: campaign.shop, status: { in: ["QUEUED", "SENDING"] } },
         data: { status: counts.some((count) => count.status === "FAILED") ? "COMPLETED_WITH_ERRORS" : "COMPLETED" },
       });
     }
