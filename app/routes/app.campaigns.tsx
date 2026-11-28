@@ -1111,6 +1111,13 @@ export default function CampaignCenter() {
     let value: unknown;
     if (path === "latestOrder.orderDate") {
       value = previewCustomer?.latestOrder?.processedAt ?? previewCustomer?.latestOrder?.createdAtShopify ?? null;
+    } else if (path === "latestOrder.productName") {
+      try {
+        const lineItems = JSON.parse(String(previewCustomer?.latestOrder?.lineItemsJson ?? "[]")) as Array<Record<string, unknown>>;
+        value = lineItems.map(item => item.name ?? item.title).find(Boolean) ?? null;
+      } catch {
+        value = null;
+      }
     } else {
       value = path.split(".").reduce<unknown>((current, part) => {
         if (!current || typeof current !== "object" || Array.isArray(current)) return undefined;

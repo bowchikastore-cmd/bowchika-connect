@@ -28,7 +28,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 
   const [messages, campaignRecipients] = await Promise.all([
     prisma.whatsAppMessage.findMany({
-      where: { shop: session.shop, direction: "OUTBOUND" },
+      where: { shop: session.shop, direction: "OUTBOUND", conversation: { isDemo: false } },
       orderBy: { createdAt: "desc" },
       take: 250,
       select: {

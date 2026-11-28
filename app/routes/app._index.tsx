@@ -85,7 +85,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       include: { recipients: { select: { status: true } } },
     }),
     prisma.whatsAppMessage.findMany({
-      where: { shop, direction: "OUTBOUND", createdAt: range },
+      where: { shop, direction: "OUTBOUND", createdAt: range, conversation: { isDemo: false } },
       orderBy: { createdAt: "desc" },
       take: 8,
       select: {

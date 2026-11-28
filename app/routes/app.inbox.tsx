@@ -65,7 +65,6 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         lastMessageAt: true,
         lastInboundAt: true,
         unreadCount: true,
-        isDemo: true,
       },
     }),
     prisma.approvedWhatsAppTemplate.findMany({
@@ -243,7 +242,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       return json({ error: "Choose a conversation first." }, 400);
     }
     const foundConversation = await prisma.whatsAppConversation.findFirst({
-      where: { id: conversationId, shop: session.shop },
+      where: { id: conversationId, shop: session.shop, isDemo: false },
     });
     if (!foundConversation) {
       return json({ error: "That conversation was not found for this shop." }, 404);
@@ -281,12 +280,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     text = `Template: ${template.name} · ${template.language}${
       templateInput.preview ? `\n${templateInput.preview}` : ""
     }`;
-    if (
-      !isStartNewChat &&
-      conversation?.isDemo
-    ) {
-      // Keep template preview available in the local sample conversation.
-    } else if (formText(formData, "confirmRecipientOptIn") !== "yes") {
+    if (formText(formData, "confirmRecipientOptIn") !== "yes") {
       return json(
         {
           error:
@@ -302,7 +296,6 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     }
     if (
       conversation &&
-      !conversation.isDemo &&
       !isInsideCustomerServiceWindow(conversation.lastInboundAt)
     ) {
       return json(
@@ -324,38 +317,6 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     );
   }
 
-  if (conversation?.isDemo && !isStartNewChat) {
-    try {
-      const message = await prisma.$transaction(async (transaction) => {
-        const created = await transaction.whatsAppMessage.create({
-          data: {
-            conversationId: conversation!.id,
-            shop: session.shop,
-            direction: "OUTBOUND",
-            type: isTemplate ? "TEMPLATE" : "TEXT",
-            text,
-            status: "DEMO",
-            clientRequestId,
-          },
-          select: { id: true },
-        });
-        await transaction.whatsAppConversation.update({
-          where: { id: conversation!.id },
-          data: { lastMessageAt: new Date() },
-        });
-        return created;
-      });
-      return json({
-        success: "Demo message saved locally. No WhatsApp messages were sent.",
-        messageId: message.id,
-      });
-    } catch (error) {
-      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
-        return json({ error: "This send request was already recorded." }, 409);
-      }
-      throw error;
-    }
-  }
 
   const inboxSending = isWhatsAppInboxSendingEnabled();
   if (isStartNewChat && !inboxSending) {
@@ -761,7 +722,6 @@ export default function InboxPage() {
   );
   const isSelectedTestRecipient = Boolean(
     selectedConversation &&
-      !selectedConversation.isDemo &&
       testRecipientPhone === selectedConversation.phoneNumber,
   );
   const testSendAvailable =
@@ -770,7 +730,6 @@ export default function InboxPage() {
       testRecipientHasInbound &&
       isSelectedTestRecipient);
   const isReplyAllowed =
-    selectedConversation?.isDemo ||
     isInsideCustomerServiceWindow(
       selectedConversation?.lastInboundAt
         ? new Date(selectedConversation.lastInboundAt)
@@ -949,7 +908,7 @@ export default function InboxPage() {
                   </span>
                   <span className="bc-conversation-phone">{conversation.phoneNumber}</span>
                   <span className="bc-conversation-bottom">
-                    <span>{conversation.isDemo ? "Sample" : "WhatsApp"}</span>
+                    <span>WhatsApp</span>
                     <time dateTime={conversation.lastMessageAt.toISOString()}>
                       {conversation.lastMessageAt.toLocaleString()}
                     </time>
@@ -984,9 +943,7 @@ export default function InboxPage() {
                       </button>
                     </actionFetcher.Form>
                   )}
-                  <span className={`bc-status ${selectedConversation.isDemo ? "bc-status-demo" : "bc-status-whatsapp"}`}>
-                    {selectedConversation.isDemo ? "Demo only" : "WhatsApp"}
-                  </span>
+                  <span className="bc-status bc-status-whatsapp">WhatsApp</span>
                 </header>
 
                 <div className="bc-message-history" aria-live="polite">
@@ -1015,17 +972,13 @@ export default function InboxPage() {
                   )}
                 </div>
 
-                {selectedConversation.isDemo ? (
-                  <p className="bc-inbox-notice" role="status">
-                    Demo mode: replies are saved locally only; nothing is sent to WhatsApp.
-                  </p>
-                ) : !testSendAvailable ? (
+                {!testSendAvailable && (
                   <p className="bc-inbox-notice" role="status">
                     {inboxSendingOptIn
                       ? "General Inbox sending is blocked until the authenticated shop, Cloud API configuration, and Meta webhook verification all match."
                       : "Test sends require the configured allow-listed phone, a signed inbound message, verified webhook, matching shop, and test-only switch. Normal Inbox sending has a separate explicit switch."}
                   </p>
-                ) : null}
+                )}
 
                 {actionFetcher.data?.error && (
                   <p className="bc-inbox-error" role="alert">{actionFetcher.data.error}</p>
@@ -1056,33 +1009,25 @@ export default function InboxPage() {
                   {mode === "reply" ? (
                     <>
                       <input type="hidden" name="intent" value="send-reply" />
-                      {!selectedConversation.isDemo && (
+                      {inboxSendingOptIn ? (
+                        <input type="hidden" name="testRecipientPhone" value={selectedConversation.phoneNumber} />
+                      ) : (
                         <>
-                          {inboxSendingOptIn ? (
-                            <input
-                              type="hidden"
-                              name="testRecipientPhone"
-                              value={selectedConversation.phoneNumber}
-                            />
-                          ) : (
-                            <>
-                              <label htmlFor="inbox-test-recipient">Configured test recipient</label>
-                              <input
-                                id="inbox-test-recipient"
-                                name="testRecipientPhone"
-                                type="tel"
-                                autoComplete="tel"
-                                value={testRecipientInput}
-                                onChange={(event) => setTestRecipientInput(event.target.value)}
-                                placeholder="+15551234567"
-                                required
-                                disabled={actionFetcher.state !== "idle"}
-                              />
-                              <p className="bc-inbox-hint">
-                                Test-only sending must match the configured single-recipient allow-list. Normal Inbox sending uses the conversation number only when explicitly enabled.
-                              </p>
-                            </>
-                          )}
+                          <label htmlFor="inbox-test-recipient">Configured test recipient</label>
+                          <input
+                            id="inbox-test-recipient"
+                            name="testRecipientPhone"
+                            type="tel"
+                            autoComplete="tel"
+                            value={testRecipientInput}
+                            onChange={(event) => setTestRecipientInput(event.target.value)}
+                            placeholder="+15551234567"
+                            required
+                            disabled={actionFetcher.state !== "idle"}
+                          />
+                          <p className="bc-inbox-hint">
+                            Test-only sending must match the configured single-recipient allow-list. Normal Inbox sending uses the conversation number only when explicitly enabled.
+                          </p>
                         </>
                       )}
                       {!isReplyAllowed && (
@@ -1101,7 +1046,8 @@ export default function InboxPage() {
                         onChange={(event) => setReplyText(event.target.value)}
                         required
                         disabled={
-                          (!selectedConversation.isDemo && (!testSendAvailable || !isReplyAllowed)) ||
+                          !testSendAvailable ||
+                          !isReplyAllowed ||
                           !clientRequestId ||
                           actionFetcher.state !== "idle"
                         }
@@ -1110,7 +1056,8 @@ export default function InboxPage() {
                         className="bc-button bc-button-primary"
                         type="submit"
                         disabled={
-                          (!selectedConversation.isDemo && (!testSendAvailable || !isReplyAllowed)) ||
+                          !testSendAvailable ||
+                          !isReplyAllowed ||
                           !clientRequestId ||
                           actionFetcher.state !== "idle"
                         }
@@ -1121,29 +1068,24 @@ export default function InboxPage() {
                   ) : (
                     <>
                       <input type="hidden" name="intent" value="send-template" />
-                      {!selectedConversation.isDemo &&
-                        (inboxSendingOptIn ? (
+                      {inboxSendingOptIn ? (
+                        <input type="hidden" name="testRecipientPhone" value={selectedConversation.phoneNumber} />
+                      ) : (
+                        <>
+                          <label htmlFor="inbox-template-recipient">Configured test recipient</label>
                           <input
-                            type="hidden"
+                            id="inbox-template-recipient"
                             name="testRecipientPhone"
-                            value={selectedConversation.phoneNumber}
+                            type="tel"
+                            autoComplete="tel"
+                            value={testRecipientInput}
+                            onChange={(event) => setTestRecipientInput(event.target.value)}
+                            placeholder="+15551234567"
+                            required
+                            disabled={actionFetcher.state !== "idle"}
                           />
-                        ) : (
-                          <>
-                            <label htmlFor="inbox-template-recipient">Configured test recipient</label>
-                            <input
-                              id="inbox-template-recipient"
-                              name="testRecipientPhone"
-                              type="tel"
-                              autoComplete="tel"
-                              value={testRecipientInput}
-                              onChange={(event) => setTestRecipientInput(event.target.value)}
-                              placeholder="+15551234567"
-                              required
-                              disabled={actionFetcher.state !== "idle"}
-                            />
-                          </>
-                        ))}
+                        </>
+                      )}
                       <label htmlFor="inbox-template">Approved template</label>
                       <select
                         id="inbox-template"
@@ -1177,8 +1119,7 @@ export default function InboxPage() {
                           {selectedTemplate.name} · {selectedTemplate.language} · {selectedTemplate.bodyParameterCount === null ? "Template placeholders need review" : `${selectedTemplate.bodyParameterCount} body parameter${selectedTemplate.bodyParameterCount === 1 ? "" : "s"} required`}
                         </p>
                       )}
-                      {!selectedConversation.isDemo && (
-                          <label className="bc-marketing-opt-in">
+                      <label className="bc-marketing-opt-in">
                             <input
                               type="checkbox"
                               name="confirmRecipientOptIn"
@@ -1187,15 +1128,14 @@ export default function InboxPage() {
                               disabled={actionFetcher.state !== "idle"}
                             />
                             I confirm this recipient explicitly opted in to receive WhatsApp messages from this business. Shopify email consent is not WhatsApp consent.
-                          </label>
-                      )}
+                      </label>
                       <button
                         className="bc-button bc-button-primary"
                         type="submit"
                         disabled={
                           !templateId ||
                           approvedTemplates.length === 0 ||
-                          (!selectedConversation.isDemo && !testSendAvailable) ||
+                          !testSendAvailable ||
                           !selectedTemplate?.requirements ||
                           Boolean(selectedTemplate.requirements.unsupported) ||
                           Boolean(selectedTemplate.componentError) ||
