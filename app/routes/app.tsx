@@ -35,9 +35,10 @@ export default function App() {
             </Link>
           </header>
           <s-app-nav>
-            <s-link {...workspaceLinkProps}>Workspace</s-link>
-            <s-link href="/app/campaigns">Customers &amp; Campaigns</s-link>
+            <s-link {...workspaceLinkProps}>Dashboard</s-link>
+            <s-link href="/app/campaigns">Campaigns</s-link>
             <s-link href="/app/inbox">Inbox</s-link>
+            <s-link href="/app/logs">Message Logs</s-link>
             <s-link href="/app/settings">Settings</s-link>
           </s-app-nav>
           <main className="bc-main"><Outlet /></main>

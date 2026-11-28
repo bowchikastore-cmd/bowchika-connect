@@ -56,7 +56,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const selectedId = new URL(request.url).searchParams.get("conversation");
   const [conversations, approvedTemplates] = await Promise.all([
     prisma.whatsAppConversation.findMany({
-      where: { shop: session.shop },
+      where: { shop: session.shop, isDemo: false },
       orderBy: { lastMessageAt: "desc" },
       take: 100,
       select: {
@@ -206,87 +206,6 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return json({ success: "Conversation marked as read." });
   }
 
-  if (intent === "seed-demo") {
-    const phoneNumber = "+15555550100";
-    const now = new Date();
-    const firstAt = new Date(now.getTime() - 3 * 60_000);
-    const replyAt = new Date(now.getTime() - 2 * 60_000);
-    const latestAt = new Date(now.getTime() - 60_000);
-
-    const demoConflict = await prisma.$transaction(async (transaction) => {
-      let conversation = await transaction.whatsAppConversation.findUnique({
-        where: {
-          shop_phoneNumber: { shop: session.shop, phoneNumber },
-        },
-      });
-      if (conversation && !conversation.isDemo) return true;
-      if (!conversation) {
-        conversation = await transaction.whatsAppConversation.create({
-          data: {
-            shop: session.shop,
-            phoneNumber,
-            customerName: "Sample customer",
-            isDemo: true,
-          },
-        });
-      }
-      const existingMessages = await transaction.whatsAppMessage.count({
-        where: { shop: session.shop, conversationId: conversation.id },
-      });
-      if (existingMessages === 0) {
-        await transaction.whatsAppMessage.createMany({
-          data: [
-            {
-              conversationId: conversation.id,
-              shop: session.shop,
-              direction: "INBOUND",
-              type: "TEXT",
-              text: "Hi! I have a question about my recent order.",
-              status: "RECEIVED",
-              createdAt: firstAt,
-              updatedAt: firstAt,
-            },
-            {
-              conversationId: conversation.id,
-              shop: session.shop,
-              direction: "OUTBOUND",
-              type: "TEXT",
-              text: "Of course — how can I help?",
-              status: "DEMO",
-              createdAt: replyAt,
-              updatedAt: replyAt,
-            },
-            {
-              conversationId: conversation.id,
-              shop: session.shop,
-              direction: "INBOUND",
-              type: "TEXT",
-              text: "Could you share the latest delivery update?",
-              status: "RECEIVED",
-              createdAt: latestAt,
-              updatedAt: latestAt,
-            },
-          ],
-        });
-        await transaction.whatsAppConversation.update({
-          where: { id: conversation.id },
-          data: {
-            lastMessageAt: latestAt,
-            lastInboundAt: latestAt,
-            unreadCount: 1,
-          },
-        });
-      }
-      return false;
-    });
-    if (demoConflict) {
-      return json(
-        { error: "The reserved sample number is already used by a real conversation." },
-        409,
-      );
-    }
-    return json({ success: "Sample conversation is ready. No WhatsApp messages were sent." });
-  }
 
   if (
     intent !== "send-reply" &&
@@ -780,8 +699,11 @@ export default function InboxPage() {
       setReplyText("");
       setReplyTemplateInput({});
       setTemplateId("");
+      void revalidator.revalidate();
+    } else if (actionFetcher.state === "idle" && actionFetcher.data?.success) {
+      void revalidator.revalidate();
     }
-  }, [actionFetcher.data?.messageId, actionFetcher.data?.success]);
+  }, [actionFetcher.state, actionFetcher.data?.messageId, actionFetcher.data?.success]);
   useEffect(() => {
     const data = newChatFetcher.data;
     if (
@@ -864,16 +786,7 @@ export default function InboxPage() {
             <h1 id="inbox-heading">WhatsApp Inbox</h1>
             <p>Review customer conversations and respond within WhatsApp rules.</p>
           </div>
-          <actionFetcher.Form method="post">
-            <input type="hidden" name="intent" value="seed-demo" />
-            <button
-              className="bc-button"
-              type="submit"
-              disabled={actionFetcher.state !== "idle"}
-            >
-              {actionFetcher.state === "idle" ? "Add sample conversation" : "Preparing…"}
-            </button>
-          </actionFetcher.Form>
+
         </header>
 
         <div className="bc-inbox-shell">
@@ -1018,7 +931,7 @@ export default function InboxPage() {
               )}
             {conversations.length === 0 ? (
               <p className="bc-empty-state">
-                No conversations yet. Start a chat with an approved template or add a local sample.
+                No real WhatsApp conversations yet. Incoming messages will appear here after the Meta webhook is connected.
               </p>
             ) : (
               conversations.map((conversation) => (

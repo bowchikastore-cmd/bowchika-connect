@@ -403,7 +403,9 @@ dialog.bc-dialog::backdrop {
 .bc-inbox-shell {
   display: grid;
   grid-template-columns: minmax(240px, 0.34fr) minmax(0, 1fr);
-  min-height: 620px;
+  height: min(74vh, 760px);
+  min-height: 520px;
+  max-height: 760px;
   overflow: hidden;
   border: 1px solid var(--bc-border);
   border-radius: 10px;
@@ -411,6 +413,9 @@ dialog.bc-dialog::backdrop {
 }
 
 .bc-conversation-list {
+  min-height: 0;
+  max-height: 100%;
+  overflow-y: auto;
   padding: 14px;
   border-right: 1px solid var(--bc-border);
   background: var(--bc-surface-muted);
@@ -597,9 +602,11 @@ dialog.bc-dialog::backdrop {
 
 .bc-message-panel {
   display: grid;
-  grid-template-rows: auto minmax(240px, 1fr) auto auto;
+  grid-template-rows: auto minmax(0, 1fr) auto auto;
   min-width: 0;
   min-height: 0;
+  max-height: 100%;
+  overflow: hidden;
   background: var(--bc-surface);
 }
 
@@ -619,8 +626,8 @@ dialog.bc-dialog::backdrop {
   flex-direction: column;
   align-items: flex-start;
   gap: 10px;
-  min-height: 240px;
-  max-height: 520px;
+  min-height: 0;
+  max-height: none;
   overflow-y: auto;
   padding: 20px;
   background: var(--bc-bg);
@@ -814,6 +821,20 @@ dialog.bc-dialog::backdrop {
 
   .bc-inbox-shell {
     grid-template-columns: 1fr;
+    height: auto;
+    min-height: 0;
+    max-height: none;
+  }
+
+  .bc-message-panel {
+    height: auto;
+    max-height: none;
+    overflow: visible;
+  }
+
+  .bc-message-history {
+    min-height: 240px;
+    max-height: 52vh;
   }
 
   .bc-conversation-list {
