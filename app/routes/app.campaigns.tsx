@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import type { CSSProperties } from "react";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { Form, Link, isRouteErrorResponse, useFetcher, useLoaderData, useNavigation, useRouteError } from "react-router";
 import { useAppBridge } from "@shopify/app-bridge-react";
@@ -1229,7 +1230,7 @@ function AudienceAutocompleteField({
   placeholder: string;
   value: string;
   onChange: (nextValue: string) => void;
-  inputStyle: React.CSSProperties;
+  inputStyle: CSSProperties;
 }) {
   const fetcher = useFetcher<AudienceAutocompleteResponse>();
   const loadSuggestions = fetcher.load;
