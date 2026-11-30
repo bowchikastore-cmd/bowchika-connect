@@ -324,25 +324,26 @@ type AudienceAutocompleteResponse = {
 
 const findCustomerSearchMatches = (shop: string, rawSearch: string) => {
   const term = rawSearch.trim().toLowerCase();
-  const pattern = \`%\${term}%\`;
-  return prisma.$queryRaw<Array<{ id: string }>>\`
+  const pattern = `%${term}%`;
+  return prisma.$queryRaw<Array<{ id: string }>>`
     SELECT c."id" AS "id"
     FROM "ShopifyCustomerMirror" AS c
-    WHERE c."shop" = \${shop}
+    WHERE c."shop" = ${shop}
       AND (
-        LOWER(COALESCE(c."firstName", '')) LIKE \${pattern}
-        OR LOWER(COALESCE(c."lastName", '')) LIKE \${pattern}
-        OR LOWER(COALESCE(c."email", '')) LIKE \${pattern}
-        OR LOWER(COALESCE(c."phone", '')) LIKE \${pattern}
+        LOWER(COALESCE(c."firstName", '')) LIKE ${pattern}
+        OR LOWER(COALESCE(c."lastName", '')) LIKE ${pattern}
+        OR LOWER(COALESCE(c."firstName", '') || ' ' || COALESCE(c."lastName", '')) LIKE ${pattern}
+        OR LOWER(COALESCE(c."email", '')) LIKE ${pattern}
+        OR LOWER(COALESCE(c."phone", '')) LIKE ${pattern}
         OR EXISTS (
           SELECT 1
           FROM "ShopifyOrderMirror" AS o
           WHERE o."shop" = c."shop"
             AND o."customerId" = c."id"
-            AND LOWER(COALESCE(o."orderName", '')) LIKE \${pattern}
+            AND LOWER(COALESCE(o."orderName", '')) LIKE ${pattern}
         )
       )
-  \`;
+  `;
 };
 
 const loadAudienceAutocomplete = async (
@@ -354,32 +355,33 @@ const loadAudienceAutocomplete = async (
   if (term.length < 2) return { term, suggestions: [] };
 
   if (type === "customer") {
-    const prefix = \`\${term}%\`;
+    const prefix = `${term}%`;
     const rows = await prisma.$queryRaw<Array<{
       id: string;
       firstName: string | null;
       lastName: string | null;
       email: string | null;
       phone: string | null;
-    }>>\`
+    }>>`
       SELECT c."id" AS "id",
              c."firstName" AS "firstName",
              c."lastName" AS "lastName",
              c."email" AS "email",
              c."phone" AS "phone"
       FROM "ShopifyCustomerMirror" AS c
-      WHERE c."shop" = \${shop}
+      WHERE c."shop" = ${shop}
         AND (
-          LOWER(COALESCE(c."firstName", '')) LIKE \${prefix}
-          OR LOWER(COALESCE(c."lastName", '')) LIKE \${prefix}
-          OR LOWER(COALESCE(c."email", '')) LIKE \${prefix}
-          OR LOWER(COALESCE(c."phone", '')) LIKE \${prefix}
+          LOWER(COALESCE(c."firstName", '')) LIKE ${prefix}
+          OR LOWER(COALESCE(c."lastName", '')) LIKE ${prefix}
+          OR LOWER(COALESCE(c."firstName", '') || ' ' || COALESCE(c."lastName", '')) LIKE ${prefix}
+          OR LOWER(COALESCE(c."email", '')) LIKE ${prefix}
+          OR LOWER(COALESCE(c."phone", '')) LIKE ${prefix}
         )
       ORDER BY LOWER(COALESCE(c."firstName", '')) ASC,
                LOWER(COALESCE(c."lastName", '')) ASC,
                c."id" ASC
       LIMIT 8
-    \`;
+    `;
     return {
       term,
       suggestions: rows.map((customer) => {
@@ -1233,7 +1235,7 @@ function AudienceAutocompleteField({
   const loadSuggestions = fetcher.load;
   const response = fetcher.data;
   const fieldId = useId();
-  const listId = \`audience-autocomplete-\${fieldId}\`;
+  const listId = `audience-autocomplete-${fieldId}`;
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
   const term = value.trim();
@@ -1242,7 +1244,7 @@ function AudienceAutocompleteField({
   useEffect(() => {
     if (!open || term.length < 2) return;
     const timeout = window.setTimeout(() => {
-      loadSuggestions(\`/app/campaigns?autocomplete=\${kind}&term=\${encodeURIComponent(term)}\`);
+      loadSuggestions(`/app/campaigns?autocomplete=${kind}&term=${encodeURIComponent(term)}`);
     }, 240);
     return () => window.clearTimeout(timeout);
   }, [kind, loadSuggestions, open, term]);
@@ -1271,7 +1273,7 @@ function AudienceAutocompleteField({
           aria-autocomplete="list"
           aria-expanded={open && term.length >= 2}
           aria-controls={listId}
-          aria-activedescendant={open && suggestions[activeIndex] ? \`\${listId}-\${activeIndex}\` : undefined}
+          aria-activedescendant={open && suggestions[activeIndex] ? `${listId}-${activeIndex}` : undefined}
           onFocus={() => setOpen(true)}
           onChange={(event) => {
             onChange(event.target.value);
@@ -1317,7 +1319,7 @@ function AudienceAutocompleteField({
           >
             {suggestions.length ? suggestions.map((suggestion, index) => (
               <button
-                id={\`\${listId}-\${index}\`}
+                id={`${listId}-${index}`}
                 key={suggestion.value + "-" + index}
                 type="button"
                 role="option"
