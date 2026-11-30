@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { Form, isRouteErrorResponse, useFetcher, useLoaderData, useNavigation, useRouteError } from "react-router";
+import { Form, Link, isRouteErrorResponse, useFetcher, useLoaderData, useNavigation, useRouteError } from "react-router";
 import { useAppBridge } from "@shopify/app-bridge-react";
 import { authenticate } from "../shopify.server";
 import prisma from "../db.server";
@@ -310,12 +310,156 @@ const parseAudienceFilters = (read: (key: string) => string) => {
   };
 };
 
+
+type AudienceAutocompleteType = "customer" | "product" | "collection";
+type AudienceAutocompleteSuggestion = {
+  value: string;
+  label: string;
+  detail?: string;
+};
+type AudienceAutocompleteResponse = {
+  term: string;
+  suggestions: AudienceAutocompleteSuggestion[];
+};
+
+const findCustomerSearchMatches = (shop: string, rawSearch: string) => {
+  const term = rawSearch.trim().toLowerCase();
+  const pattern = \`%\${term}%\`;
+  return prisma.$queryRaw<Array<{ id: string }>>\`
+    SELECT c."id" AS "id"
+    FROM "ShopifyCustomerMirror" AS c
+    WHERE c."shop" = \${shop}
+      AND (
+        LOWER(COALESCE(c."firstName", '')) LIKE \${pattern}
+        OR LOWER(COALESCE(c."lastName", '')) LIKE \${pattern}
+        OR LOWER(COALESCE(c."email", '')) LIKE \${pattern}
+        OR LOWER(COALESCE(c."phone", '')) LIKE \${pattern}
+        OR EXISTS (
+          SELECT 1
+          FROM "ShopifyOrderMirror" AS o
+          WHERE o."shop" = c."shop"
+            AND o."customerId" = c."id"
+            AND LOWER(COALESCE(o."orderName", '')) LIKE \${pattern}
+        )
+      )
+  \`;
+};
+
+const loadAudienceAutocomplete = async (
+  shop: string,
+  type: AudienceAutocompleteType,
+  rawTerm: string,
+): Promise<AudienceAutocompleteResponse> => {
+  const term = rawTerm.trim().slice(0, 80).toLowerCase();
+  if (term.length < 2) return { term, suggestions: [] };
+
+  if (type === "customer") {
+    const prefix = \`\${term}%\`;
+    const rows = await prisma.$queryRaw<Array<{
+      id: string;
+      firstName: string | null;
+      lastName: string | null;
+      email: string | null;
+      phone: string | null;
+    }>>\`
+      SELECT c."id" AS "id",
+             c."firstName" AS "firstName",
+             c."lastName" AS "lastName",
+             c."email" AS "email",
+             c."phone" AS "phone"
+      FROM "ShopifyCustomerMirror" AS c
+      WHERE c."shop" = \${shop}
+        AND (
+          LOWER(COALESCE(c."firstName", '')) LIKE \${prefix}
+          OR LOWER(COALESCE(c."lastName", '')) LIKE \${prefix}
+          OR LOWER(COALESCE(c."email", '')) LIKE \${prefix}
+          OR LOWER(COALESCE(c."phone", '')) LIKE \${prefix}
+        )
+      ORDER BY LOWER(COALESCE(c."firstName", '')) ASC,
+               LOWER(COALESCE(c."lastName", '')) ASC,
+               c."id" ASC
+      LIMIT 8
+    \`;
+    return {
+      term,
+      suggestions: rows.map((customer) => {
+        const name = [customer.firstName, customer.lastName].filter(Boolean).join(" ");
+        const label = name || customer.email || customer.phone || "Unnamed customer";
+        const detail = [customer.email, customer.phone].filter(Boolean).join(" · ");
+        return { value: label, label, ...(detail ? { detail } : {}) };
+      }),
+    };
+  }
+
+  const orders = await prisma.shopifyOrderMirror.findMany({
+    where: { shop, lineItemsSearch: { contains: term } },
+    orderBy: [{ processedAt: "desc" }, { syncedAt: "desc" }],
+    take: 250,
+    select: { lineItemsJson: true },
+  });
+  const unique = new Map<string, AudienceAutocompleteSuggestion>();
+  for (const order of orders) {
+    let lineItems: unknown;
+    try {
+      lineItems = JSON.parse(order.lineItemsJson || "[]");
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(lineItems)) continue;
+    for (const rawItem of lineItems) {
+      if (!rawItem || typeof rawItem !== "object") continue;
+      const item = rawItem as Record<string, unknown>;
+      const product = item.product && typeof item.product === "object"
+        ? item.product as Record<string, unknown>
+        : {};
+      const addSuggestion = (rawValue: unknown, detail?: string) => {
+        if (typeof rawValue !== "string") return;
+        const value = rawValue.trim();
+        if (!value || !value.toLowerCase().includes(term)) return;
+        const key = value.toLowerCase();
+        if (!unique.has(key)) unique.set(key, { value, label: value, ...(detail ? { detail } : {}) });
+      };
+
+      if (type === "product") {
+        addSuggestion(product.title);
+        addSuggestion(item.name);
+      } else {
+        const collections = product.collections;
+        const collectionRows = Array.isArray(collections)
+          ? collections
+          : collections && typeof collections === "object" &&
+              Array.isArray((collections as Record<string, unknown>).nodes)
+            ? (collections as { nodes: unknown[] }).nodes
+            : [];
+        for (const rawCollection of collectionRows) {
+          if (!rawCollection || typeof rawCollection !== "object") continue;
+          addSuggestion((rawCollection as Record<string, unknown>).title);
+        }
+      }
+      if (unique.size >= 8) break;
+    }
+    if (unique.size >= 8) break;
+  }
+  return { term, suggestions: [...unique.values()].slice(0, 8) };
+};
+
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const { session } = await authenticate.admin(request);
   const url = new URL(request.url);
+  const autocompleteType = url.searchParams.get("autocomplete");
+  if (autocompleteType === "customer" || autocompleteType === "product" || autocompleteType === "collection") {
+    const term = url.searchParams.get("term") ?? "";
+    return json(await loadAudienceAutocomplete(session.shop, autocompleteType, term));
+  }
   const filters = parseAudienceFilters((key) => url.searchParams.get(key) ?? "");
   const cursor = url.searchParams.get("cursor") ?? undefined;
-  const customerWhere = buildAudienceWhere(session.shop, filters);
+  const searchMatches = filters.search
+    ? await findCustomerSearchMatches(session.shop, filters.search)
+    : null;
+  const customerWhere = {
+    ...buildAudienceWhere(session.shop, { ...filters, search: "" }),
+    ...(searchMatches !== null ? { id: { in: searchMatches.map((match) => match.id) } } : {}),
+  };
   const [templates, customers, customerCount, eligibleCount, orderCount, campaigns, syncJob] = await Promise.all([
     prisma.approvedWhatsAppTemplate.findMany({ where: { shop: session.shop }, orderBy: [{name:"asc"},{language:"asc"}] }),
     prisma.shopifyCustomerMirror.findMany({
@@ -1067,6 +1211,147 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   return json({error:"Unknown action."},400);
 };
 
+
+function AudienceAutocompleteField({
+  kind,
+  label,
+  name,
+  placeholder,
+  value,
+  onChange,
+  inputStyle,
+}: {
+  kind: AudienceAutocompleteType;
+  label: string;
+  name: string;
+  placeholder: string;
+  value: string;
+  onChange: (nextValue: string) => void;
+  inputStyle: React.CSSProperties;
+}) {
+  const fetcher = useFetcher<AudienceAutocompleteResponse>();
+  const loadSuggestions = fetcher.load;
+  const response = fetcher.data;
+  const fieldId = useId();
+  const listId = \`audience-autocomplete-\${fieldId}\`;
+  const [open, setOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const term = value.trim();
+  const suggestions = response?.term === term.toLowerCase() ? response.suggestions : [];
+
+  useEffect(() => {
+    if (!open || term.length < 2) return;
+    const timeout = window.setTimeout(() => {
+      loadSuggestions(\`/app/campaigns?autocomplete=\${kind}&term=\${encodeURIComponent(term)}\`);
+    }, 240);
+    return () => window.clearTimeout(timeout);
+  }, [kind, loadSuggestions, open, term]);
+
+  useEffect(() => {
+    setActiveIndex(0);
+  }, [term]);
+
+  const choose = (suggestion: AudienceAutocompleteSuggestion) => {
+    onChange(suggestion.value);
+    setOpen(false);
+  };
+
+  return (
+    <label style={{ display: "grid", gap: 6, minWidth: 0 }}>
+      <span>{label}</span>
+      <div style={{ position: "relative" }}>
+        <input
+          id={fieldId}
+          name={name}
+          value={value}
+          autoComplete="off"
+          placeholder={placeholder}
+          style={inputStyle}
+          role="combobox"
+          aria-autocomplete="list"
+          aria-expanded={open && term.length >= 2}
+          aria-controls={listId}
+          aria-activedescendant={open && suggestions[activeIndex] ? \`\${listId}-\${activeIndex}\` : undefined}
+          onFocus={() => setOpen(true)}
+          onChange={(event) => {
+            onChange(event.target.value);
+            setOpen(true);
+          }}
+          onBlur={() => setOpen(false)}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              setOpen(false);
+              return;
+            }
+            if (!open || term.length < 2 || !suggestions.length) return;
+            if (event.key === "ArrowDown") {
+              event.preventDefault();
+              setActiveIndex((current) => (current + 1) % suggestions.length);
+            } else if (event.key === "ArrowUp") {
+              event.preventDefault();
+              setActiveIndex((current) => (current - 1 + suggestions.length) % suggestions.length);
+            } else if (event.key === "Enter") {
+              event.preventDefault();
+              choose(suggestions[Math.max(0, activeIndex)]);
+            }
+          }}
+        />
+        {open && term.length >= 2 && (
+          <div
+            id={listId}
+            role="listbox"
+            style={{
+              position: "absolute",
+              zIndex: 30,
+              top: "calc(100% + 4px)",
+              left: 0,
+              right: 0,
+              maxHeight: 260,
+              overflowY: "auto",
+              background: "white",
+              border: "1px solid #d0d5dd",
+              borderRadius: 8,
+              boxShadow: "0 8px 24px #10182820",
+              padding: 4,
+            }}
+          >
+            {suggestions.length ? suggestions.map((suggestion, index) => (
+              <button
+                id={\`\${listId}-\${index}\`}
+                key={suggestion.value + "-" + index}
+                type="button"
+                role="option"
+                aria-selected={index === activeIndex}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => choose(suggestion)}
+                style={{
+                  width: "100%",
+                  display: "grid",
+                  gap: 2,
+                  textAlign: "left",
+                  padding: "9px 10px",
+                  border: 0,
+                  borderRadius: 6,
+                  background: index === activeIndex ? "#f2f4f7" : "white",
+                  color: "#222",
+                  cursor: "pointer",
+                }}
+              >
+                <span>{suggestion.label}</span>
+                {suggestion.detail && <small style={{ color: "#667085" }}>{suggestion.detail}</small>}
+              </button>
+            )) : (
+              <div style={{ padding: "10px", fontSize: 13, color: "#667085" }}>
+                {fetcher.state !== "idle" ? "Searching synced records…" : "No matching suggestions in synced records."}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </label>
+  );
+}
+
 export default function CampaignCenter() {
   const data = useLoaderData<typeof loader>();
   const fetcher = useFetcher<CampaignActionData>();
@@ -1155,6 +1440,17 @@ export default function CampaignCenter() {
     ? previewText(requirements.header.text, "header")
     : "";
   const previewBody = requirements ? previewText(requirements.bodyText, "body") : "";
+
+  useEffect(() => {
+    setQuery(data.filters.search);
+    setOrderedOnly(data.filters.orderedOnly);
+    setMinOrders(data.filters.minOrders === null ? "" : String(data.filters.minOrders));
+    setMaxOrders(data.filters.maxOrders === null ? "" : String(data.filters.maxOrders));
+    setMinSpend(data.filters.minSpend === null ? "" : String(data.filters.minSpend));
+    setLastOrderDays(data.filters.lastOrderDays === null ? "" : String(data.filters.lastOrderDays));
+    setProductQuery(data.filters.productQuery);
+    setCollectionQuery(data.filters.collectionQuery);
+  }, [data.filters.search, data.filters.orderedOnly, data.filters.minOrders, data.filters.maxOrders, data.filters.minSpend, data.filters.lastOrderDays, data.filters.productQuery, data.filters.collectionQuery]);
 
   useEffect(() => {
     if (imageFetcher.state === "idle" && imageFetcher.data?.mediaUrl) {
@@ -1295,18 +1591,18 @@ export default function CampaignCenter() {
     {syncFetcher.data?.error && <p role="alert" style={{color:"#b42318"}}>{syncFetcher.data.error}</p>}
     {data.syncJob?.lastError && !syncFetcher.data?.error && <p role="alert" style={{color:"#b42318"}}>{data.syncJob.lastError}</p>}{typeof fetcher.data?.success === "string" && <p role="status">{fetcher.data.success}</p>}{fetcher.data?.error && <p role="alert" style={{color:"#b42318"}}>{fetcher.data.error}</p>}
     <Form method="get" style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(180px,1fr))",gap:10,marginBottom:16,padding:14,border:"1px solid #d0d5dd",borderRadius:8,background:"white"}}>
-      <label style={{gridColumn:"1 / -1"}}>Search customers<input name="q" value={query} onChange={e=>setQuery(e.target.value)} placeholder="Name, email, phone or order number" style={{...inputStyle,marginTop:6}}/></label>
+      <div style={{gridColumn:"1 / -1"}}><AudienceAutocompleteField kind="customer" label="Search customers" name="q" value={query} onChange={setQuery} placeholder="Name, email, phone or order number" inputStyle={inputStyle}/></div>
       <label>Minimum orders<input name="minOrders" type="number" min="0" value={minOrders} onChange={e=>setMinOrders(e.target.value)} placeholder="e.g. 2" style={{...inputStyle,marginTop:6}}/></label>
       <label>Maximum orders<input name="maxOrders" type="number" min="0" value={maxOrders} onChange={e=>setMaxOrders(e.target.value)} placeholder="Any" style={{...inputStyle,marginTop:6}}/></label>
       <label>Minimum lifetime spend<input name="minSpend" type="number" min="0" value={minSpend} onChange={e=>setMinSpend(e.target.value)} placeholder="Amount in INR" style={{...inputStyle,marginTop:6}}/></label>
       <label>Last order<select name="lastOrderDays" value={lastOrderDays} onChange={e=>setLastOrderDays(e.target.value)} style={{...inputStyle,marginTop:6}}>
         <option value="">Any time</option><option value="30">Last 30 days</option><option value="60">Last 60 days</option><option value="90">Last 90 days</option><option value="180">Last 180 days</option><option value="365">Last 365 days</option>
       </select></label>
-      <label>Purchased product<input name="productQuery" autoComplete="off" value={productQuery} onChange={e=>setProductQuery(e.target.value)} placeholder="Type part of a product title or ID" style={{...inputStyle,marginTop:6}}/></label>
-      <label>Purchased collection<input name="collectionQuery" autoComplete="off" value={collectionQuery} onChange={e=>setCollectionQuery(e.target.value)} placeholder="Type part of a collection title" style={{...inputStyle,marginTop:6}}/></label>
+      <AudienceAutocompleteField kind="product" label="Purchased product" name="productQuery" value={productQuery} onChange={setProductQuery} placeholder="Start typing a product title" inputStyle={inputStyle}/>
+      <AudienceAutocompleteField kind="collection" label="Purchased collection" name="collectionQuery" value={collectionQuery} onChange={setCollectionQuery} placeholder="Start typing a collection title" inputStyle={inputStyle}/>
       <label style={{display:"flex",gap:8,alignItems:"center"}}><input type="checkbox" checked={orderedOnly} onChange={e=>setOrderedOnly(e.target.checked)}/> Customers who have ordered</label>
       <input type="hidden" name="ordered" value={String(orderedOnly)}/>
-      <div style={{display:"flex",gap:8,alignItems:"end"}}><button type="submit" style={{...style,background:"#155eef",color:"white"}} disabled={navigation.state !== "idle"}>{navigation.state === "idle" ? "Apply filters" : "Applying…"}</button><a href="/app/campaigns" style={{...style,textDecoration:"none"}}>Clear filters</a></div>
+      <div style={{display:"flex",gap:8,alignItems:"end"}}><button type="submit" style={{...style,background:"#155eef",color:"white"}} disabled={navigation.state !== "idle"}>{navigation.state === "idle" ? "Apply filters" : "Applying…"}</button><Link to="/app/campaigns" onClick={()=>{setQuery("");setOrderedOnly(true);setMinOrders("");setMaxOrders("");setMinSpend("");setLastOrderDays("");setProductQuery("");setCollectionQuery("");setSelected([]);setSelectAllMatching(false);}} style={{...style,textDecoration:"none"}}>Clear filters</Link></div>
       <div style={{gridColumn:"1 / -1",fontSize:12,color:"#667085"}}>Product and collection filters use synced Shopify line-item IDs, titles and collections. Partial matches ignore uppercase/lowercase. Orders available through Shopify&apos;s standard access or the historic CSV data are included where their line-item details support the selected filter.</div>
     </Form>
     <fetcher.Form method="post" onSubmit={e=>{if(!window.confirm("Save a campaign for the selected audience? Only recipients with verified WhatsApp opt-in are eligible.")){e.preventDefault();return;}}}>
