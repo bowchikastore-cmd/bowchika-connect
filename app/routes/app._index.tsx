@@ -303,8 +303,8 @@ export default function Dashboard() {
               <Link to="/app/campaigns">View all <span aria-hidden="true">→</span></Link>
             </div>
             <div className="bc-dashboard-mini-stats">
-              <div><strong>{data.activeCampaignCount.toLocaleString("en-IN")}</strong><span>Active</span></div>
-              <div><strong>{data.scheduledCampaignCount.toLocaleString("en-IN")}</strong><span>Scheduled</span></div>
+              <div><strong>{data.activeCampaignCount.toLocaleString("en-IN")}</strong><span>Active in period</span></div>
+              <div><strong>{data.scheduledCampaignCount.toLocaleString("en-IN")}</strong><span>Scheduled in period</span></div>
               <div><strong>{data.campaignCount.toLocaleString("en-IN")}</strong><span>In period</span></div>
             </div>
             {data.recentCampaigns.length === 0 ? (
