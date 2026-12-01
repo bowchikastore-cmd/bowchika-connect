@@ -30,7 +30,7 @@ import {
   getWhatsAppConfig,
   sendAndPersistWhatsAppMessage,
   getWhatsAppTestRecipient,
-  isWhatsAppInboxSendingEnabled,
+  getWhatsAppDeliverySettings,
   isWhatsAppTestSendingEnabled,
   isWhatsAppWebhookConfigurationComplete,
   whatsAppApiErrorMessage,
@@ -90,7 +90,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
           conversationId: selectedConversation.id,
         },
         orderBy: { createdAt: "desc" },
-        take: 500,
+        take: 100,
         select: {
           id: true,
           direction: true,
@@ -137,8 +137,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         select: { id: true, lastInboundAt: true, isDemo: true },
       })
     : null;
+  const delivery = await getWhatsAppDeliverySettings(prisma, session.shop);
   const testSendingReady =
-    isWhatsAppTestSendingEnabled() &&
+    delivery.master && isWhatsAppTestSendingEnabled() &&
     isWhatsAppWebhookConfigurationComplete() &&
     metaConfigured &&
     tenantBound &&
@@ -174,12 +175,12 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       testRecipientConversation?.isDemo === false,
     testSendingReady,
     // Keep the UI's explicit live-sending switch in sync with the server gate.
-    inboxSendingOptIn: isWhatsAppInboxSendingEnabled(),
+    inboxSendingOptIn: delivery.inbox,
     // Outbound Cloud API sends only need valid credentials and the correct shop.
     // Webhook verification is required for inbound messages and delivery-status updates,
     // but must not block a customer-initiated template send.
     inboxSendingReady:
-      isWhatsAppInboxSendingEnabled() &&
+      delivery.inbox &&
       metaConfigured &&
       tenantBound,
     now: new Date().toISOString(),
@@ -318,7 +319,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   }
 
 
-  const inboxSending = isWhatsAppInboxSendingEnabled();
+  const delivery = await getWhatsAppDeliverySettings(prisma, session.shop);
+  if (!delivery.master) return json({ error: "WhatsApp sending is turned off in Settings." }, 403);
+  const inboxSending = delivery.inbox;
   if (isStartNewChat && !inboxSending) {
     return json({ error: "Starting new chats is disabled for live sending." }, 403);
   }
@@ -400,6 +403,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
   let sendResult;
   try {
+    const latestDelivery = await getWhatsAppDeliverySettings(prisma, session.shop);
+    if (!latestDelivery.master || (inboxSending && !latestDelivery.inbox)) return json({ error: "WhatsApp sending was turned off in Settings." }, 403);
     sendResult = await sendAndPersistWhatsAppMessage(
       prisma,
       config,

@@ -38,6 +38,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         text: true,
         status: true,
         whatsappMessageId: true,
+        providerError: true,
         createdAt: true,
         updatedAt: true,
         conversation: { select: { phoneNumber: true, customerName: true } },
@@ -76,7 +77,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     ? await prisma.whatsAppMessageStatusEvent.findMany({
         where: { shop: session.shop, whatsappMessageId: { in: providerIds } },
         orderBy: [{ eventAt: "desc" }, { receivedAt: "desc" }],
-        select: { whatsappMessageId: true, status: true, eventAt: true },
+        select: { whatsappMessageId: true, status: true, eventAt: true, providerError: true },
       })
     : [];
   const latestStatusById = new Map<string, (typeof events)[number]>();
@@ -107,7 +108,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       type: message.type,
       text: message.text,
       status: latestEvent?.status ?? recipient?.status ?? message.status,
-      error: recipient?.error ?? null,
+      error: recipient?.error ?? message.providerError ?? latestEvent?.providerError ?? (message.status === "FAILED" ? "Historical failure: provider reason was not recorded." : null),
       createdAt: message.createdAt,
       sentAt: recipient?.sentAt ?? null,
       deliveredAt: recipient?.deliveredAt ?? eventTimes?.deliveredAt ?? null,
@@ -133,7 +134,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       status: recipient.whatsappMessageId
         ? latestStatusById.get(recipient.whatsappMessageId)?.status ?? recipient.status
         : recipient.status,
-      error: recipient.error,
+      error: recipient.error ?? (recipient.whatsappMessageId ? latestStatusById.get(recipient.whatsappMessageId)?.providerError : null) ?? (recipient.status === "FAILED" ? "Historical failure: provider reason was not recorded." : null),
       createdAt: recipient.queuedAt,
       sentAt: recipient.sentAt,
       deliveredAt: recipient.deliveredAt ?? eventTimes?.deliveredAt ?? null,
