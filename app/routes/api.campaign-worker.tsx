@@ -66,9 +66,19 @@ export const action=async({request}:ActionFunctionArgs)=>{
       },
     });
   }
+  let requestedCampaignId = "";
+  try {
+    const payload = await request.json() as { campaignId?: unknown };
+    if (typeof payload.campaignId === "string") {
+      requestedCampaignId = payload.campaignId.trim().slice(0, 128);
+    }
+  } catch {
+    // The scheduled GitHub Actions worker sends an empty POST body and processes
+    // all due campaigns. Manual UI triggers include one campaignId to scope the run.
+  }
   const now=new Date();
   const campaigns=await prisma.whatsAppCampaign.findMany({
-    where:{shop:configuredShop,status:{in:["QUEUED","SCHEDULED","SENDING"]},OR:[{scheduledAt:null},{scheduledAt:{lte:now}}]},
+    where:{shop:configuredShop,...(requestedCampaignId ? {id:requestedCampaignId} : {}),status:{in:["QUEUED","SCHEDULED","SENDING"]},OR:[{scheduledAt:null},{scheduledAt:{lte:now}}]},
     orderBy:{createdAt:"asc"},take:3,
   });
   let processed=0;
