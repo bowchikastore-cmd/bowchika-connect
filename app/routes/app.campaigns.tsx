@@ -1073,7 +1073,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       if (workerSecret.length < 32) {
         return json({ error: "The live campaign worker is not configured. No messages were started." }, 503);
       }
-      const workerUrl = new URL("/api/campaign-worker", process.env.SHOPIFY_APP_URL || request.url).toString();
+      const configuredUrl = process.env.SHOPIFY_APP_URL?.trim();
+      if (!configuredUrl || !configuredUrl.startsWith("https://")) return json({error:"Configure the trusted HTTPS application URL before sending."},503);
+      const workerUrl = new URL("/api/campaign-worker", configuredUrl).toString();
       try {
         const healthResponse = await fetch(workerUrl, {
           method: "GET",

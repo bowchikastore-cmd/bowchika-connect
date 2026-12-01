@@ -52,21 +52,18 @@ export const action=async({request}:ActionFunctionArgs)=>{
   const staleBefore = new Date(Date.now() - 15 * 60 * 1000);
   const staleProcessing = await prisma.whatsAppCampaignRecipient.findMany({
     where: { shop: configuredShop, status: "PROCESSING", updatedAt: { lt: staleBefore } },
-    select: { id: true },
+    select: { id: true, attempts: true },
   });
   if (staleProcessing.length) {
-    await prisma.whatsAppCampaignRecipient.updateMany({
-      where: {
-        id: { in: staleProcessing.map((recipient) => recipient.id) },
-        shop: configuredShop,
-        status: "PROCESSING",
-        updatedAt: { lt: staleBefore },
-      },
-      data: {
-        status: "NEEDS_REVIEW",
-        error: "Worker stopped during processing; reconcile the provider message before any manual retry.",
-      },
-    });
+    for(const recipient of staleProcessing){
+      const requestId="campaign-recipient:"+recipient.id+(recipient.attempts>1?":attempt-"+recipient.attempts:"");
+      const message=await prisma.whatsAppMessage.findUnique({where:{shop_clientRequestId:{shop:configuredShop,clientRequestId:requestId}},select:{whatsappMessageId:true,status:true,createdAt:true,providerError:true}});
+      const known=Boolean(message?.whatsappMessageId && ["SENT","DELIVERED","READ","FAILED"].includes(message.status));
+      await prisma.whatsAppCampaignRecipient.updateMany({
+        where:{id:recipient.id,shop:configuredShop,status:"PROCESSING",updatedAt:{lt:staleBefore}},
+        data:known&&message?{status:message.status,whatsappMessageId:message.whatsappMessageId,sentAt:message.createdAt,error:message.providerError,...(message.status==="FAILED"?{failedAt:new Date()}: {})}:{status:"NEEDS_REVIEW",error:"Worker stopped during processing; reconcile the provider message before any manual retry."},
+      });
+    }
   }
   let requestedCampaignId = "";
   try {
@@ -80,7 +77,7 @@ export const action=async({request}:ActionFunctionArgs)=>{
   }
   const now=new Date();
   const campaigns=await prisma.whatsAppCampaign.findMany({
-    where:{shop:configuredShop,...(requestedCampaignId ? {id:requestedCampaignId} : {}),status:{in:["QUEUED","SCHEDULED","SENDING"]},OR:[{scheduledAt:null},{scheduledAt:{lte:now}}]},
+    where:{shop:configuredShop,...(requestedCampaignId ? {id:requestedCampaignId} : {}),status:{in:["QUEUED","SCHEDULED","SENDING"]},OR:[{scheduledAt:null},{scheduledAt:{lte:now}}],recipients:{some:{status:{in:["QUEUED","PROCESSING"]}}}},
     orderBy:{createdAt:"asc"},take:3,
   });
   let processed=0;
