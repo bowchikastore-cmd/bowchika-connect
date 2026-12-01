@@ -75,7 +75,7 @@ export const action=async({request}:ActionFunctionArgs)=>{
   for(const campaign of campaigns){
     const pending=await prisma.whatsAppCampaignRecipient.findMany({
       where:{campaignId:campaign.id,shop:campaign.shop,status:"QUEUED"},
-      orderBy:{queuedAt:"asc"},take:10,
+      orderBy:{queuedAt:"asc"},take:100,
     });
     if(campaign.status==="SCHEDULED") await prisma.whatsAppCampaign.updateMany({where:{id:campaign.id,shop:campaign.shop,status:"SCHEDULED"},data:{status:"SENDING"}});
     for(const recipient of pending){
