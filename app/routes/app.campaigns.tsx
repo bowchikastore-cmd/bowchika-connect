@@ -6,7 +6,7 @@ import { useAppBridge } from "@shopify/app-bridge-react";
 import { authenticate } from "../shopify.server";
 import prisma from "../db.server";
 import { normalizeE164Phone, getWhatsAppTemplateRequirements } from "../whatsapp-shared";
-import { getConfiguredWhatsAppShop, isWhatsAppCampaignSendingEnabled } from "../whatsapp.server";
+import { getConfiguredWhatsAppShop, isWhatsAppCampaignSendingEnabled, getWhatsAppConfig, getWhatsAppBusinessAccountId, WhatsAppApiError, whatsAppApiErrorMessage } from "../whatsapp.server";
 import { parseShopifyOrderCsv } from "../shopify-order-csv.server";
 import { buildUpdatedAtSearchQuery, getIncrementalSyncSince } from "../shopify-sync.shared";
 
@@ -505,6 +505,60 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   const { admin, session } = await authenticate.admin(request);
   const data = await request.formData();
   const intent = field(data, "intent");
+  if (intent === "sync-templates") {
+    if (getConfiguredWhatsAppShop() !== session.shop) {
+      return json({ error: "WhatsApp is not configured for this shop." }, 403);
+    }
+    try {
+      const config = getWhatsAppConfig();
+      const waba = getWhatsAppBusinessAccountId();
+      if (!waba || !/^\d{5,30}$/.test(waba)) {
+        return json({ error: "Configure the WhatsApp Business Account ID on the server." }, 400);
+      }
+      const approved = new Map<string, { metaTemplateId: string; name: string; language: string; category: string; components: string }>();
+      let after: string | undefined;
+      const seen = new Set<string>();
+      do {
+        const url = new URL("https://graph.facebook.com/" + config.apiVersion + "/" + waba + "/message_templates");
+        url.searchParams.set("fields", "id,name,language,category,status,components");
+        url.searchParams.set("limit", "100");
+        if (after) url.searchParams.set("after", after);
+        const response = await fetch(url, {
+          headers: { Authorization: "Bearer " + config.accessToken },
+          cache: "no-store",
+          signal: AbortSignal.timeout(15_000),
+        }).catch(() => { throw new WhatsAppApiError(0); });
+        const page = await response.json() as {
+          data?: Array<{ id?: string; name?: string; language?: string; category?: string; status?: string; components?: unknown }>;
+          error?: { code?: number };
+          paging?: { next?: string; cursors?: { after?: string } };
+        };
+        if (!response.ok || page.error) throw new WhatsAppApiError(response.status, page.error?.code);
+        if (!Array.isArray(page.data)) throw new Error("Invalid template response");
+        for (const item of page.data) {
+          if (item.status !== "APPROVED") continue;
+          if (!item.id || !item.name || !item.language || !item.category || !Array.isArray(item.components)) {
+            throw new Error("Incomplete approved template response");
+          }
+          approved.set(item.id, { metaTemplateId: item.id, name: item.name, language: item.language, category: item.category, components: JSON.stringify(item.components) });
+        }
+        after = page.paging?.next ? page.paging.cursors?.after : undefined;
+        if (page.paging?.next && (!after || seen.has(after))) throw new Error("Invalid template pagination");
+        if (after) seen.add(after);
+      } while (after);
+      const syncedAt = new Date();
+      await prisma.$transaction([...approved.values()].map(template =>
+        prisma.approvedWhatsAppTemplate.upsert({
+          where: { shop_metaTemplateId: { shop: session.shop, metaTemplateId: template.metaTemplateId } },
+          create: { ...template, shop: session.shop, syncedAt },
+          update: { ...template, syncedAt },
+        })
+      ));
+      return json({ message: "Template sync complete: " + approved.size + " approved WhatsApp templates imported or refreshed." });
+    } catch (error) {
+      return json({ error: whatsAppApiErrorMessage(error) }, 502);
+    }
+  }
   if (intent === "resolve-image-file") {
     const fileId = field(data, "fileId");
     if (!/^gid:\/\/shopify\/MediaImage\/\d+$/.test(fileId)) {
@@ -1445,6 +1499,7 @@ export default function CampaignCenter() {
   const controlFetcher = useFetcher<CampaignActionData>();
   const navigation = useNavigation();
   const syncFetcher = useFetcher<CampaignActionData>();
+  const templateSyncFetcher = useFetcher<CampaignActionData>();
   const autoSyncContinuation = useRef<string | null>(null);
   const importFetcher = useFetcher<CampaignActionData>();
   const imageFetcher = useFetcher<CampaignActionData>();
@@ -1651,11 +1706,16 @@ export default function CampaignCenter() {
       <button name="intent" value="sync" style={style} disabled={syncFetcher.state!=="idle"}>
         {data.syncJob?.status === "RUNNING" ? "Resume current sync" : "Run full sync (all accessible records)"}
       </button>
+      <button type="button" style={{...style,background:"#e8f5ee",borderColor:"#a6d7b8"}} disabled={templateSyncFetcher.state!=="idle"} onClick={() => templateSyncFetcher.submit({intent:"sync-templates"},{method:"post"})}>
+        {templateSyncFetcher.state === "idle" ? "Sync Templates" : "Syncing templates…"}
+      </button>
       <button name="intent" value="sync-incremental" style={{...style,background:"#e8f5ee",borderColor:"#a6d7b8"}} disabled={syncFetcher.state!=="idle" || data.syncJob?.status === "RUNNING" || !data.syncJob?.completedAt}>
         Sync new & updated only
       </button>
       <span>{data.customerCount.toLocaleString("en-IN")} local customers · {data.orderCount.toLocaleString("en-IN")} local orders</span>
     </syncFetcher.Form>
+    {templateSyncFetcher.data?.message && <p role="status">{templateSyncFetcher.data.message}</p>}
+    {templateSyncFetcher.data?.error && <p role="alert" style={{color:"#b42318"}}>{templateSyncFetcher.data.error}</p>}
     <p style={{fontSize:13,color:"#667085",marginTop:0}}>Use incremental sync for normal daily updates. It checks Shopify customers and orders changed since the previous completed sync, with a 24-hour overlap to catch late updates safely; records are upserted by Shopify ID. A full sync is only for initial setup or deliberate reconciliation. Shopify exposes only the default recent 60-day order window unless the app receives read_all_orders approval.</p>
     <div style={{padding:14,border:"1px solid #d0d5dd",borderRadius:8,margin:"16px 0",background:"white"}}>
       <h2 style={{marginTop:0}}>Import historical Shopify orders</h2>
