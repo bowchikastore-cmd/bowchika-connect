@@ -1,6 +1,6 @@
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
-import { getWhatsAppConfig, sendAndPersistWhatsAppMessage, getConfiguredWhatsAppShop, isWhatsAppCampaignSendingEnabled, safeStringEqual } from "../whatsapp.server";
+import { getWhatsAppConfig, sendAndPersistWhatsAppMessage, getConfiguredWhatsAppShop, getWhatsAppDeliverySettings, isRetryableWhatsAppRejection, WhatsAppApiError, whatsAppApiErrorMessage, safeStringEqual } from "../whatsapp.server";
 import { buildWhatsAppTemplatePayload, normalizeE164Phone, parseWhatsAppTemplateInput } from "../whatsapp-shared";
 
 const json=(body:object,status=200)=>Response.json(body,{status});
@@ -40,9 +40,11 @@ const resolveValue=(path:string,snapshot:JsonRecord,campaign:JsonRecord):unknown
 export const action=async({request}:ActionFunctionArgs)=>{
   if(request.method!=="POST") return new Response("Method not allowed",{status:405});
   if(!isAuthorized(request)) return new Response("Not found",{status:404});
-  if(!isWhatsAppCampaignSendingEnabled()) return json({ok:true,disabled:true,processed:0,campaigns:0});
   const configuredShop=getConfiguredWhatsAppShop();
   if(!configuredShop) return json({error:"WhatsApp shop configuration missing."},503);
+  if(!(await getWhatsAppDeliverySettings(prisma, configuredShop)).campaign) return json({ok:true,disabled:true,processed:0,campaigns:0});
+  const deadline = Date.now() + 120_000;
+  await prisma.whatsAppDeliverySettings.upsert({where:{shop:configuredShop},create:{shop:configuredShop,lastWorkerAt:new Date(),lastWorkerResult:"RUNNING"},update:{lastWorkerAt:new Date(),lastWorkerResult:"RUNNING"}});
   let config;
   try { config=getWhatsAppConfig(); } catch { return json({error:"WhatsApp API configuration missing."},503); }
   // A timed-out worker may have reached Meta before persisting its recipient result.
@@ -50,21 +52,18 @@ export const action=async({request}:ActionFunctionArgs)=>{
   const staleBefore = new Date(Date.now() - 15 * 60 * 1000);
   const staleProcessing = await prisma.whatsAppCampaignRecipient.findMany({
     where: { shop: configuredShop, status: "PROCESSING", updatedAt: { lt: staleBefore } },
-    select: { id: true },
+    select: { id: true, attempts: true },
   });
   if (staleProcessing.length) {
-    await prisma.whatsAppCampaignRecipient.updateMany({
-      where: {
-        id: { in: staleProcessing.map((recipient) => recipient.id) },
-        shop: configuredShop,
-        status: "PROCESSING",
-        updatedAt: { lt: staleBefore },
-      },
-      data: {
-        status: "NEEDS_REVIEW",
-        error: "Worker stopped during processing; reconcile the provider message before any manual retry.",
-      },
-    });
+    for(const recipient of staleProcessing){
+      const requestId="campaign-recipient:"+recipient.id+(recipient.attempts>1?":attempt-"+recipient.attempts:"");
+      const message=await prisma.whatsAppMessage.findUnique({where:{shop_clientRequestId:{shop:configuredShop,clientRequestId:requestId}},select:{whatsappMessageId:true,status:true,createdAt:true,providerError:true}});
+      const known=Boolean(message?.whatsappMessageId && ["SENT","DELIVERED","READ","FAILED"].includes(message.status));
+      await prisma.whatsAppCampaignRecipient.updateMany({
+        where:{id:recipient.id,shop:configuredShop,status:"PROCESSING",updatedAt:{lt:staleBefore}},
+        data:known&&message?{status:message.status,whatsappMessageId:message.whatsappMessageId,sentAt:message.createdAt,error:message.providerError,...(message.status==="FAILED"?{failedAt:new Date()}: {})}:{status:"NEEDS_REVIEW",error:"Worker stopped during processing; reconcile the provider message before any manual retry."},
+      });
+    }
   }
   let requestedCampaignId = "";
   try {
@@ -78,17 +77,18 @@ export const action=async({request}:ActionFunctionArgs)=>{
   }
   const now=new Date();
   const campaigns=await prisma.whatsAppCampaign.findMany({
-    where:{shop:configuredShop,...(requestedCampaignId ? {id:requestedCampaignId} : {}),status:{in:["QUEUED","SCHEDULED","SENDING"]},OR:[{scheduledAt:null},{scheduledAt:{lte:now}}]},
+    where:{shop:configuredShop,...(requestedCampaignId ? {id:requestedCampaignId} : {}),status:{in:["QUEUED","SCHEDULED","SENDING"]},OR:[{scheduledAt:null},{scheduledAt:{lte:now}}],recipients:{some:{status:{in:["QUEUED","PROCESSING"]}}}},
     orderBy:{createdAt:"asc"},take:3,
   });
   let processed=0;
   for(const campaign of campaigns){
     const pending=await prisma.whatsAppCampaignRecipient.findMany({
-      where:{campaignId:campaign.id,shop:campaign.shop,status:"QUEUED"},
+      where:{campaignId:campaign.id,shop:campaign.shop,status:"QUEUED",OR:[{nextAttemptAt:null},{nextAttemptAt:{lte:now}}]},
       orderBy:{queuedAt:"asc"},take:100,
     });
     if(campaign.status==="SCHEDULED") await prisma.whatsAppCampaign.updateMany({where:{id:campaign.id,shop:campaign.shop,status:"SCHEDULED"},data:{status:"SENDING"}});
     for(const recipient of pending){
+      if (Date.now() >= deadline || !(await getWhatsAppDeliverySettings(prisma, configuredShop)).campaign) break;
       const campaignBeforeClaim = await prisma.whatsAppCampaign.findFirst({
         where: { id: campaign.id, shop: campaign.shop, status: { in: ["QUEUED", "SCHEDULED", "SENDING"] } },
         select: { id: true },
@@ -97,7 +97,7 @@ export const action=async({request}:ActionFunctionArgs)=>{
       // Claim each queued recipient atomically so overlapping worker invocations cannot both send it.
       const claim = await prisma.whatsAppCampaignRecipient.updateMany({
         where:{id:recipient.id,shop:campaign.shop,campaignId:campaign.id,status:"QUEUED",attempts:recipient.attempts},
-        data:{status:"PROCESSING",attempts:{increment:1}},
+        data:{status:"PROCESSING",attempts:{increment:1},nextAttemptAt:null},
       });
       if(claim.count!==1) continue;
       const campaignAfterClaim = await prisma.whatsAppCampaign.findFirst({
@@ -131,6 +131,7 @@ export const action=async({request}:ActionFunctionArgs)=>{
         await prisma.whatsAppCampaignRecipient.update({where:{id:recipient.id},data:{status:"SKIPPED",error:"Verified Shopify WhatsApp marketing consent is missing/revoked, the phone is suppressed, or the recipient phone changed."}});
         processed++; continue;
       }
+      try {
       const snapshot=JSON.parse(recipient.snapshotJson||"{}") as JsonRecord;
       const mapping=JSON.parse(campaign.variableMappingJson||"{}") as Record<string,string>;
       const requirementsInput:JsonRecord={};
@@ -149,13 +150,26 @@ export const action=async({request}:ActionFunctionArgs)=>{
         if(matches.length) buttonInputs[String(index)]=matches.map(key=>get("button"+index,key));
       }));
       if(Object.keys(buttonInputs).length) requirementsInput.buttons=buttonInputs;
-      try {
         const parsed=parseWhatsAppTemplateInput(JSON.stringify(requirementsInput),campaign.templateComponents);
+        // Final persisted switch check before the provider call. A request already in flight may finish.
+        if (!(await getWhatsAppDeliverySettings(prisma, configuredShop)).campaign) {
+          await prisma.whatsAppCampaignRecipient.updateMany({where:{id:recipient.id,status:"PROCESSING"},data:{status:"QUEUED",attempts:{decrement:1}}});
+          break;
+        }
         const result=await sendAndPersistWhatsAppMessage(prisma,config,buildWhatsAppTemplatePayload(phone,campaign.templateName,campaign.templateLanguage,parsed.components),{
-          shop:campaign.shop,phoneNumber:phone,clientRequestId:"campaign-recipient:"+recipient.id,type:"TEMPLATE",text:parsed.preview,
+          shop:campaign.shop,phoneNumber:phone,clientRequestId:"campaign-recipient:"+recipient.id+(recipient.attempts ? ":attempt-"+(recipient.attempts+1) : ""),type:"TEMPLATE",text:parsed.preview,
         });
         if(result.error) {
-          await prisma.whatsAppCampaignRecipient.update({where:{id:recipient.id},data:{status:"FAILED",error:"WhatsApp provider rejected or could not accept this message.",failedAt:new Date()}});
+          const apiError = result.error instanceof WhatsAppApiError ? result.error : null;
+          const retry = isRetryableWhatsAppRejection(result.error) && recipient.attempts < 3;
+          const ambiguous = !apiError?.explicitlyRejected || apiError.status >= 500;
+          const reason = apiError?.providerError ?? whatsAppApiErrorMessage(result.error);
+          await prisma.whatsAppCampaignRecipient.update({where:{id:recipient.id},data:{
+            status: ambiguous ? "NEEDS_REVIEW" : retry ? "QUEUED" : "FAILED",
+            error: ambiguous ? "Uncertain delivery; review before resending. " + reason : reason,
+            nextAttemptAt: retry ? new Date(Date.now() + [60_000,300_000,900_000][recipient.attempts]) : null,
+            ...(!retry && !ambiguous ? {failedAt:new Date()} : {}),
+          }});
         } else {
           const acceptedMessageId = result.whatsappMessageId;
           if (!acceptedMessageId) throw new Error("WhatsApp provider message ID was not returned.");
@@ -164,7 +178,7 @@ export const action=async({request}:ActionFunctionArgs)=>{
           const earlyStatus = await prisma.whatsAppMessageStatusEvent.findMany({
             where:{shop:campaign.shop,whatsappMessageId:acceptedMessageId},
             orderBy:{eventAt:"desc"},
-            select:{status:true,eventAt:true},
+            select:{status:true,eventAt:true,providerError:true},
           });
           const terminalStatus = earlyStatus.find((event)=>["READ","DELIVERED","FAILED"].includes(event.status));
           if(terminalStatus){
@@ -174,13 +188,14 @@ export const action=async({request}:ActionFunctionArgs)=>{
                 status:terminalStatus.status,
                 ...(terminalStatus.status==="DELIVERED"?{deliveredAt:terminalStatus.eventAt}:{}),
                 ...(terminalStatus.status==="READ"?{readAt:terminalStatus.eventAt}:{}),
-                ...(terminalStatus.status==="FAILED"?{failedAt:terminalStatus.eventAt}:{}),
+                ...(terminalStatus.status==="FAILED"?{failedAt:terminalStatus.eventAt,error:terminalStatus.providerError??"Meta reported delivery failure."}:{}),
               },
             });
           }
         }
       } catch {
-        await prisma.whatsAppCampaignRecipient.update({where:{id:recipient.id},data:{status:"FAILED",error:"Template mapping or send preparation failed; review the mapping before retrying.",failedAt:new Date()}});
+        // Could be an interrupted write after Meta accepted the request. Never resend blindly.
+        await prisma.whatsAppCampaignRecipient.updateMany({where:{id:recipient.id,status:"PROCESSING"},data:{status:"NEEDS_REVIEW",error:"Processing interrupted; reconcile the message record before resending."}});
       }
       processed++;
     }
@@ -202,5 +217,7 @@ export const action=async({request}:ActionFunctionArgs)=>{
       });
     }
   }
-  return json({ok:true,processed,campaigns:campaigns.length});
+  const dueCount=await prisma.whatsAppCampaignRecipient.count({where:{shop:configuredShop,status:"QUEUED",OR:[{nextAttemptAt:null},{nextAttemptAt:{lte:new Date()}}],campaign:{status:{in:["QUEUED","SCHEDULED","SENDING"]},OR:[{scheduledAt:null},{scheduledAt:{lte:new Date()}}],...(requestedCampaignId?{id:requestedCampaignId}:{})}}});
+  await prisma.whatsAppDeliverySettings.update({where:{shop:configuredShop},data:{lastWorkerAt:new Date(),lastWorkerResult:JSON.stringify({processed,dueCount})}});
+  return json({ok:true,processed,campaigns:campaigns.length,dueCount});
 };

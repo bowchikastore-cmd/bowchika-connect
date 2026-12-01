@@ -1,4 +1,4 @@
-import { Form, useLoaderData, useNavigation, useRevalidator } from "react-router";
+import { Form, Link, useLoaderData, useNavigation, useRevalidator } from "react-router";
 import { useEffect } from "react";
 import type { LoaderFunctionArgs } from "react-router";
 import { authenticate } from "../shopify.server";
@@ -17,159 +17,73 @@ const parseLocalDay = (raw: string, endOfDay = false) => {
   return Number.isFinite(date.getTime()) ? date : null;
 };
 
-export const loader = async ({ request }: LoaderFunctionArgs) => {
-  const { session } = await authenticate.admin(request);
-  const url = new URL(request.url);
-  const search = (url.searchParams.get("q") ?? "").trim().slice(0, 120).toLowerCase();
-  const statusFilter = (url.searchParams.get("status") ?? "").toUpperCase();
-  const fromRaw = url.searchParams.get("from") ?? "";
-  const toRaw = url.searchParams.get("to") ?? "";
-  const from = parseLocalDay(fromRaw);
-  const to = parseLocalDay(toRaw, true);
+type LogRow = {
+  id:string; providerMessageId:string; recipientPhone:string; customerName:string|null;
+  campaignName:string|null; templateName:string|null; type:string; text:string; status:string;
+  error:string|null; createdAt:Date; sentAt:Date|null; deliveredAt:Date|null; readAt:Date|null; failedAt:Date|null;
+};
 
-  const [messages, campaignRecipients] = await Promise.all([
-    prisma.whatsAppMessage.findMany({
-      where: { shop: session.shop, direction: "OUTBOUND", conversation: { isDemo: false } },
-      orderBy: { createdAt: "desc" },
-      take: 250,
-      select: {
-        id: true,
-        type: true,
-        text: true,
-        status: true,
-        whatsappMessageId: true,
-        createdAt: true,
-        updatedAt: true,
-        conversation: { select: { phoneNumber: true, customerName: true } },
-      },
-    }),
-    prisma.whatsAppCampaignRecipient.findMany({
-      where: { shop: session.shop },
-      orderBy: { queuedAt: "desc" },
-      take: 250,
-      select: {
-        id: true,
-        phoneNumber: true,
-        customerName: true,
-        status: true,
-        whatsappMessageId: true,
-        error: true,
-        queuedAt: true,
-        sentAt: true,
-        deliveredAt: true,
-        readAt: true,
-        failedAt: true,
-        campaign: { select: { name: true, templateName: true } },
-      },
-    }),
-  ]);
-
-  const recipientsByMessageId = new Map<string, (typeof campaignRecipients)[number]>();
-  for (const recipient of campaignRecipients) {
-    if (recipient.whatsappMessageId) recipientsByMessageId.set(recipient.whatsappMessageId, recipient);
-  }
-  const providerIds = [...new Set([
-    ...messages.map((message) => message.whatsappMessageId),
-    ...campaignRecipients.map((recipient) => recipient.whatsappMessageId),
-  ].filter((value): value is string => Boolean(value)))];
-  const events = providerIds.length
-    ? await prisma.whatsAppMessageStatusEvent.findMany({
-        where: { shop: session.shop, whatsappMessageId: { in: providerIds } },
-        orderBy: [{ eventAt: "desc" }, { receivedAt: "desc" }],
-        select: { whatsappMessageId: true, status: true, eventAt: true },
-      })
-    : [];
-  const latestStatusById = new Map<string, (typeof events)[number]>();
-  const eventTimesById = new Map<string, { deliveredAt: Date | null; readAt: Date | null; failedAt: Date | null }>();
-  for (const event of events) {
-    if (!latestStatusById.has(event.whatsappMessageId)) latestStatusById.set(event.whatsappMessageId, event);
-    const times = eventTimesById.get(event.whatsappMessageId) ?? { deliveredAt: null, readAt: null, failedAt: null };
-    if (event.status === "DELIVERED" && !times.deliveredAt) times.deliveredAt = event.eventAt;
-    if (event.status === "READ" && !times.readAt) times.readAt = event.eventAt;
-    if (event.status === "FAILED" && !times.failedAt) times.failedAt = event.eventAt;
-    eventTimesById.set(event.whatsappMessageId, times);
-  }
-
-  const usedRecipientIds = new Set<string>();
-  const rows = messages.map((message) => {
-    const providerId = message.whatsappMessageId ?? "";
-    const recipient = providerId ? recipientsByMessageId.get(providerId) : undefined;
-    if (recipient) usedRecipientIds.add(recipient.id);
-    const latestEvent = providerId ? latestStatusById.get(providerId) : undefined;
-    const eventTimes = providerId ? eventTimesById.get(providerId) : undefined;
-    return {
-      id: message.id,
-      providerMessageId: providerId,
-      recipientPhone: message.conversation.phoneNumber,
-      customerName: message.conversation.customerName,
-      campaignName: recipient?.campaign.name ?? null,
-      templateName: recipient?.campaign.templateName ?? null,
-      type: message.type,
-      text: message.text,
-      status: latestEvent?.status ?? recipient?.status ?? message.status,
-      error: recipient?.error ?? null,
-      createdAt: message.createdAt,
-      sentAt: recipient?.sentAt ?? null,
-      deliveredAt: recipient?.deliveredAt ?? eventTimes?.deliveredAt ?? null,
-      readAt: recipient?.readAt ?? eventTimes?.readAt ?? null,
-      failedAt: recipient?.failedAt ?? eventTimes?.failedAt ?? null,
-    };
-  });
-
-  for (const recipient of campaignRecipients) {
-    if (usedRecipientIds.has(recipient.id)) continue;
-    const eventTimes = recipient.whatsappMessageId
-      ? eventTimesById.get(recipient.whatsappMessageId)
-      : undefined;
-    rows.push({
-      id: recipient.id,
-      providerMessageId: recipient.whatsappMessageId ?? "",
-      recipientPhone: recipient.phoneNumber,
-      customerName: recipient.customerName,
-      campaignName: recipient.campaign.name,
-      templateName: recipient.campaign.templateName,
-      type: "TEMPLATE",
-      text: "",
-      status: recipient.whatsappMessageId
-        ? latestStatusById.get(recipient.whatsappMessageId)?.status ?? recipient.status
-        : recipient.status,
-      error: recipient.error,
-      createdAt: recipient.queuedAt,
-      sentAt: recipient.sentAt,
-      deliveredAt: recipient.deliveredAt ?? eventTimes?.deliveredAt ?? null,
-      readAt: recipient.readAt ?? eventTimes?.readAt ?? null,
-      failedAt: recipient.failedAt ?? eventTimes?.failedAt ?? null,
+export const loader = async ({request}:LoaderFunctionArgs) => {
+  const {session}=await authenticate.admin(request);
+  const url=new URL(request.url);
+  const source=url.searchParams.get("source")==="messages"?"messages":"campaign";
+  const search=(url.searchParams.get("q")??"").trim().slice(0,120);
+  const statusFilter=(url.searchParams.get("status")??"").toUpperCase().slice(0,40);
+  const fromRaw=url.searchParams.get("from")??"";
+  const toRaw=url.searchParams.get("to")??"";
+  const from=parseLocalDay(fromRaw),to=parseLocalDay(toRaw,true);
+  const beforeRaw=url.searchParams.get("before")??"";
+  const beforeId=(url.searchParams.get("beforeId")??"").slice(0,128);
+  const before=beforeRaw?new Date(beforeRaw):null;
+  const cursor=before && Number.isFinite(before.getTime()) && beforeId?before:null;
+  const dates={...(from?{gte:from}:{}),...(to?{lte:to}:{})};
+  const match={contains:search,...(process.env.DATABASE_URL?.startsWith("postgres")?{mode:"insensitive" as const}:{})};
+  let rows:LogRow[]=[];
+  if(source==="campaign"){
+    const recipients=await prisma.whatsAppCampaignRecipient.findMany({
+      where:{shop:session.shop,...(statusFilter?{status:statusFilter}:{}),queuedAt:dates,
+        AND:[
+          ...(cursor?[{OR:[{queuedAt:{lt:cursor}},{queuedAt:cursor,id:{lt:beforeId}}]}]:[]),
+          ...(search?[{OR:[{phoneNumber:match},{customerName:match},{whatsappMessageId:match},{error:match},{campaign:{name:match}},{campaign:{templateName:match}}]}]:[]),
+        ]},
+      orderBy:[{queuedAt:"desc"},{id:"desc"}],take:51,
+      select:{id:true,phoneNumber:true,customerName:true,status:true,whatsappMessageId:true,error:true,queuedAt:true,sentAt:true,deliveredAt:true,readAt:true,failedAt:true,campaign:{select:{name:true,templateName:true}}},
+    });
+    rows=recipients.map(r=>({id:r.id,providerMessageId:r.whatsappMessageId??"",recipientPhone:r.phoneNumber,customerName:r.customerName,campaignName:r.campaign.name,templateName:r.campaign.templateName,type:"TEMPLATE",text:"",status:r.status,error:r.error??(r.status==="FAILED"?"Historical failure: provider reason was not recorded.":null),createdAt:r.queuedAt,sentAt:r.sentAt,deliveredAt:r.deliveredAt,readAt:r.readAt,failedAt:r.failedAt}));
+  }else{
+    const messages=await prisma.whatsAppMessage.findMany({
+      where:{shop:session.shop,direction:"OUTBOUND",conversation:{isDemo:false},...(statusFilter?{status:statusFilter}:{}),createdAt:dates,
+        AND:[
+          ...(cursor?[{OR:[{createdAt:{lt:cursor}},{createdAt:cursor,id:{lt:beforeId}}]}]:[]),
+          ...(search?[{OR:[{text:match},{whatsappMessageId:match},{providerError:match},{conversation:{phoneNumber:match}},{conversation:{customerName:match}}]}]:[]),
+        ]},
+      orderBy:[{createdAt:"desc"},{id:"desc"}],take:51,
+      select:{id:true,type:true,text:true,status:true,whatsappMessageId:true,clientRequestId:true,providerError:true,createdAt:true,conversation:{select:{phoneNumber:true,customerName:true}}},
+    });
+    const ids=messages.map(m=>m.whatsappMessageId).filter((v):v is string=>Boolean(v));
+    const recipientIds=messages.map(m=>/^campaign-recipient:([^:]+)(?::attempt-\d+)?$/.exec(m.clientRequestId??"")?.[1]).filter((v):v is string=>Boolean(v));
+    const [events,recipients]=await Promise.all([
+      ids.length?prisma.whatsAppMessageStatusEvent.findMany({where:{shop:session.shop,whatsappMessageId:{in:ids}},select:{whatsappMessageId:true,status:true,eventAt:true,providerError:true}}):[],
+      recipientIds.length?prisma.whatsAppCampaignRecipient.findMany({where:{shop:session.shop,id:{in:recipientIds}},select:{id:true,campaign:{select:{name:true,templateName:true}}}}):[],
+    ]);
+    const byRecipient=new Map(recipients.map(r=>[r.id,r]));
+    const byMessage=new Map<string,typeof events>();
+    for(const event of events){const existing=byMessage.get(event.whatsappMessageId)??[];existing.push(event);byMessage.set(event.whatsappMessageId,existing);}
+    rows=messages.map(m=>{
+      const r=byRecipient.get(/^campaign-recipient:([^:]+)(?::attempt-\d+)?$/.exec(m.clientRequestId??"")?.[1]??"");
+      const history=byMessage.get(m.whatsappMessageId??"")??[];
+      const at=(status:string)=>history.find(e=>e.status===status)?.eventAt??null;
+      const reason=m.providerError??history.find(e=>e.status==="FAILED")?.providerError??(m.status==="FAILED"?"Historical failure: provider reason was not recorded.":null);
+      return {id:m.id,providerMessageId:m.whatsappMessageId??"",recipientPhone:m.conversation.phoneNumber,customerName:m.conversation.customerName,campaignName:r?.campaign.name??null,templateName:r?.campaign.templateName??null,type:m.type,text:m.text,status:m.status,error:reason,createdAt:m.createdAt,sentAt:at("SENT"),deliveredAt:at("DELIVERED"),readAt:at("READ"),failedAt:at("FAILED")};
     });
   }
-
-  const filtered = rows
-    .filter((row) => !statusFilter || row.status.toUpperCase() === statusFilter)
-    .filter((row) => !from || row.createdAt >= from)
-    .filter((row) => !to || row.createdAt <= to)
-    .filter((row) => !search || [
-      row.recipientPhone,
-      row.customerName ?? "",
-      row.providerMessageId,
-      row.campaignName ?? "",
-      row.templateName ?? "",
-      row.text,
-      row.error ?? "",
-    ].some((part) => part.toLowerCase().includes(search)))
-    .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
-    .slice(0, 250);
-
-  return {
-    filters: { q: search, status: statusFilter, from: fromRaw, to: toRaw },
-    rows: filtered.map((row) => ({
-      ...row,
-      createdAt: row.createdAt.toISOString(),
-      sentAt: row.sentAt?.toISOString() ?? null,
-      deliveredAt: row.deliveredAt?.toISOString() ?? null,
-      readAt: row.readAt?.toISOString() ?? null,
-      failedAt: row.failedAt?.toISOString() ?? null,
-    })),
-    totalRows: filtered.length,
-  };
+  const hasMore=rows.length>50;
+  rows=rows.slice(0,50);
+  const last=rows[rows.length-1];
+  const params=new URLSearchParams({source,q:search,status:statusFilter,from:fromRaw,to:toRaw});
+  const latestUrl="/app/logs?"+params.toString();
+  if(last){params.set("before",last.createdAt.toISOString());params.set("beforeId",last.id);}
+  return {filters:{source,q:search,status:statusFilter,from:fromRaw,to:toRaw},rows:rows.map(r=>({...r,createdAt:r.createdAt.toISOString(),sentAt:r.sentAt?.toISOString()??null,deliveredAt:r.deliveredAt?.toISOString()??null,readAt:r.readAt?.toISOString()??null,failedAt:r.failedAt?.toISOString()??null})),totalRows:rows.length,latestUrl,nextUrl:hasMore?"/app/logs?"+params.toString():null,olderPage:Boolean(cursor)};
 };
 
 const localDateTime = (value: string | null) =>
@@ -181,7 +95,7 @@ export default function MessageLogsPage() {
   const revalidator = useRevalidator();
 
   useEffect(() => {
-    if (revalidator.state !== "idle") return;
+    if (revalidator.state !== "idle" || data.olderPage) return;
     const refreshWhenVisible = () => {
       if (document.visibilityState === "visible" && revalidator.state === "idle") {
         void revalidator.revalidate();
@@ -193,7 +107,7 @@ export default function MessageLogsPage() {
       window.clearInterval(interval);
       document.removeEventListener("visibilitychange", refreshWhenVisible);
     };
-  }, [revalidator]);
+  }, [revalidator, data.olderPage]);
 
   const cell = { padding: 10, borderTop: "1px solid var(--bc-border)", verticalAlign: "top" } as const;
   const muted = { color: "var(--bc-muted)", fontSize: 12 } as const;
@@ -205,23 +119,24 @@ export default function MessageLogsPage() {
           <p style={muted}>Provider message IDs and delivery/read updates received through the connected Meta WhatsApp Cloud API.</p>
         </header>
         <Form method="get" style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "end", padding: 14, border: "1px solid var(--bc-border)", borderRadius: 10, background: "var(--bc-surface)" }}>
-          <label style={{ display: "grid", gap: 5, fontSize: 13 }}>Search recipient, campaign or provider ID
+          <label style={{display:"grid",gap:5,fontSize:13}}>View<select name="source" defaultValue={data.filters.source}><option value="campaign">Campaign recipients</option><option value="messages">All outbound messages / attempts</option></select></label>
+          <label style={{ display: "grid", gap: 5, fontSize: 13 }}>Search
             <input type="search" name="q" defaultValue={data.filters.q} placeholder="Phone, campaign, text or message ID" />
           </label>
           <label style={{ display: "grid", gap: 5, fontSize: 13 }}>Status
             <select name="status" defaultValue={data.filters.status}>
               <option value="">All statuses</option>
-              {["PENDING","SENT","DELIVERED","READ","FAILED","SKIPPED","CANCELLED","NEEDS_REVIEW"].map(status => <option key={status} value={status}>{status}</option>)}
+              {["QUEUED","PROCESSING","PENDING","SENT","DELIVERED","READ","FAILED","SKIPPED","CANCELLED","NEEDS_REVIEW"].map(status => <option key={status} value={status}>{status}</option>)}
             </select>
           </label>
           <label style={{ display: "grid", gap: 5, fontSize: 13 }}>From<input type="date" name="from" defaultValue={data.filters.from} /></label>
           <label style={{ display: "grid", gap: 5, fontSize: 13 }}>To<input type="date" name="to" defaultValue={data.filters.to} /></label>
           <button className="bc-button bc-button-primary" type="submit" disabled={navigation.state !== "idle"}>{navigation.state === "idle" ? "Apply filters" : "Applying…"}</button>
-          <a href="/app/logs" className="bc-button" style={{ textDecoration: "none" }}>Clear</a>
+          <Link to="/app/logs" className="bc-button" style={{ textDecoration: "none" }}>Clear</Link>
         </Form>
         <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
-          <strong>{data.totalRows.toLocaleString("en-IN")} matching records</strong>
-          <span style={muted}>Showing the latest matching provider sends and campaign recipient attempts (up to 250 rows). Delivery statuses refresh automatically every 20 seconds while this page is open.</span>
+          <strong>{data.totalRows.toLocaleString("en-IN")} records on this page</strong>
+          <span style={muted}>Filtered in the database. 50 records per page; the latest page refreshes automatically. Campaign recipients show queue status; outbound messages show individual attempts and message bodies.</span>
         </div>
         <div style={{ overflowX: "auto", border: "1px solid var(--bc-border)", borderRadius: 10, background: "var(--bc-surface)" }}>
           <table style={{ width: "100%", minWidth: 1280, borderCollapse: "collapse" }}>
@@ -243,6 +158,7 @@ export default function MessageLogsPage() {
             </tbody>
           </table>
         </div>
+        <div style={{display:"flex",gap:10,justifyContent:"flex-end"}}>{data.olderPage && <Link className="bc-button" to={data.latestUrl}>Newest records</Link>}{data.nextUrl && <Link className="bc-button" to={data.nextUrl}>Older records</Link>}</div>
       </section>
     </s-page>
   );

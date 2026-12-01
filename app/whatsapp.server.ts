@@ -17,6 +17,8 @@ export class WhatsAppApiError extends Error {
   constructor(
     readonly status: number,
     readonly code?: number,
+    readonly providerError?: string,
+    readonly explicitlyRejected = false,
   ) {
     super("WhatsApp API request failed");
   }
@@ -75,6 +77,47 @@ export const isWhatsAppInboxSendingEnabled = () =>
 
 export const isWhatsAppCampaignSendingEnabled = () =>
   requiredEnvironment("WHATSAPP_CAMPAIGN_SENDING_ENABLED") === "true";
+
+// Database switches are shop-scoped and persist across deployments. Environment
+// values are defaults; WHATSAPP_EMERGENCY_STOP is a separate global kill switch.
+export const getWhatsAppDeliverySettings = async (database: PrismaClient, shop: string) => {
+  const stored = await database.whatsAppDeliverySettings.findUnique({ where: { shop } });
+  const configured = getConfiguredWhatsAppShop() === shop.toLowerCase();
+  const emergencyStopped = process.env.WHATSAPP_EMERGENCY_STOP === "true";
+  const master = configured && !emergencyStopped && (stored?.masterEnabled ?? true);
+  return {
+    configured,
+    emergencyStopped,
+    master,
+    campaign: master && (stored?.campaignEnabled ?? isWhatsAppCampaignSendingEnabled()),
+    inbox: master && (stored?.inboxEnabled ?? isWhatsAppInboxSendingEnabled()),
+    campaignPreference: stored?.campaignEnabled ?? isWhatsAppCampaignSendingEnabled(),
+    inboxPreference: stored?.inboxEnabled ?? isWhatsAppInboxSendingEnabled(),
+    masterPreference: stored?.masterEnabled ?? true,
+    lastWorkerAt: stored?.lastWorkerAt ?? null,
+    lastWorkerResult: stored?.lastWorkerResult ?? null,
+  };
+};
+
+export const formatWhatsAppProviderError = (value: unknown): string | null => {
+  if (!isRecord(value)) return null;
+  const data = isRecord(value.error_data) ? value.error_data : null;
+  const parts = [
+    typeof value.code === "number" ? "Meta " + value.code : null,
+    typeof value.error_subcode === "number" ? "subcode " + value.error_subcode : null,
+    typeof value.title === "string" ? value.title : typeof value.error_user_title === "string" ? value.error_user_title : null,
+    typeof value.message === "string" ? value.message : null,
+    typeof data?.details === "string" ? data.details : null,
+  ].filter((part): part is string => Boolean(part));
+  return parts.length ? [...new Set(parts)].join(" | ").slice(0, 2000) : null;
+};
+
+// Retry only explicit Meta throttling rejections, never ambiguous transport/5xx
+// outcomes, recipient policy restrictions or post-acceptance delivery failures.
+export const isRetryableWhatsAppRejection = (error: unknown) =>
+  error instanceof WhatsAppApiError && error.explicitlyRejected &&
+  error.status >= 400 && error.status < 500 &&
+  [4, 17, 130429, 131056, 80008].includes(error.code ?? -1);
 
 export const createPendingWhatsAppConversationMessage = async (
   database: PrismaClient,
@@ -173,7 +216,7 @@ export const sendWhatsAppApiRequest = async (
   const providerCode =
     typeof providerError?.code === "number" ? providerError.code : undefined;
   if (!response.ok || providerError) {
-    throw new WhatsAppApiError(response.status, providerCode);
+    throw new WhatsAppApiError(response.status, providerCode, formatWhatsAppProviderError(providerError) ?? undefined, Boolean(providerError));
   }
   const messages =
     isRecord(body) && Array.isArray(body.messages) ? body.messages : [];
@@ -225,7 +268,7 @@ export const recordWhatsAppMessageAccepted = async (
         shop: message.shop,
         status: { in: [...transition.allowed] },
       },
-      data: { status: transition.status },
+      data: { status: transition.status, ...(transition.status === "FAILED" ? { providerError: recordedStatus.providerError } : {}) },
     });
   }
 };
@@ -253,7 +296,7 @@ export const sendAndPersistWhatsAppMessage = async (
   } catch (error) {
     await database.whatsAppMessage.updateMany({
       where: { id: pendingMessage.messageId, shop: input.shop },
-      data: { status: "FAILED" },
+      data: { status: "FAILED", providerError: error instanceof WhatsAppApiError ? error.providerError ?? whatsAppApiErrorMessage(error) : "Unexpected send error; verify outcome before retry." },
     });
     return { pendingMessage, whatsappMessageId: null, error };
   }

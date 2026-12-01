@@ -157,6 +157,7 @@ model WhatsAppCampaignRecipient {
   whatsappMessageId String?
   error String?
   attempts Int @default(0)
+  nextAttemptAt DateTime?
   queuedAt DateTime @default(now())
   sentAt DateTime?
   deliveredAt DateTime?
@@ -165,6 +166,7 @@ model WhatsAppCampaignRecipient {
   updatedAt DateTime @updatedAt
   campaign WhatsAppCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
   @@unique([campaignId, phoneNumber])
+  @@index([campaignId, status, nextAttemptAt])
   @@index([shop, status, queuedAt])
   @@index([shop, whatsappMessageId])
 }
@@ -207,6 +209,7 @@ model WhatsAppMessage {
   status            String
   whatsappMessageId String?
   clientRequestId   String?
+  providerError     String?
   createdAt         DateTime             @default(now())
   updatedAt         DateTime             @updatedAt
   conversation      WhatsAppConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
@@ -223,6 +226,7 @@ model WhatsAppMessageStatusEvent {
   whatsappMessageId String
   status            String
   eventAt           DateTime
+  providerError     String?
   receivedAt        DateTime @default(now())
 
   @@unique([shop, whatsappMessageId, status])
@@ -259,4 +263,13 @@ model ShopifySyncJob {
   updatedAt          DateTime  @updatedAt
 
   @@index([shop, status, updatedAt])
+}
+
+model WhatsAppDeliverySettings {
+  shop String @id
+  masterEnabled Boolean @default(true)
+  campaignEnabled Boolean?
+  inboxEnabled Boolean?
+  lastWorkerAt DateTime?
+  lastWorkerResult String?
 }

@@ -115,6 +115,18 @@ try {
     assert.equal(isWhatsAppCampaignSendingEnabled(), false);
   });
 
+  await check("persistent sending gates and retry classification", async () => {
+    const {getWhatsAppDeliverySettings,formatWhatsAppProviderError,isRetryableWhatsAppRejection,WhatsAppApiError}=whatsappServer;
+    await prisma.whatsAppDeliverySettings.upsert({where:{shop},create:{shop,masterEnabled:false,campaignEnabled:true,inboxEnabled:true},update:{masterEnabled:false,campaignEnabled:true,inboxEnabled:true}});
+    assert.equal((await getWhatsAppDeliverySettings(prisma,shop)).campaign,false);
+    assert.equal((await getWhatsAppDeliverySettings(prisma,shop)).inbox,false);
+    await prisma.whatsAppDeliverySettings.deleteMany({where:{shop}});
+    assert.equal(isRetryableWhatsAppRejection(new WhatsAppApiError(429,130429,"Meta throttle",true)),true);
+    assert.equal(isRetryableWhatsAppRejection(new WhatsAppApiError(500,130429,"Unknown outcome",true)),false);
+    assert.equal(isRetryableWhatsAppRejection(new WhatsAppApiError(400,131049,"Policy limit",true)),false);
+    assert.match(formatWhatsAppProviderError({code:131049,title:"Marketing limit",error_data:{details:"Not delivered"}}),/131049.*Not delivered/);
+  });
+
   await check("campaign worker requires its own secret and remains disabled by default", async () => {
     const unauthorized = await campaignWorkerAction({
       request: new Request("https://local.test/api/campaign-worker", {

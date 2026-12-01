@@ -6,7 +6,7 @@ import { useAppBridge } from "@shopify/app-bridge-react";
 import { authenticate } from "../shopify.server";
 import prisma from "../db.server";
 import { normalizeE164Phone, getWhatsAppTemplateRequirements } from "../whatsapp-shared";
-import { getConfiguredWhatsAppShop, isWhatsAppCampaignSendingEnabled, getWhatsAppConfig, getWhatsAppBusinessAccountId, WhatsAppApiError, whatsAppApiErrorMessage } from "../whatsapp.server";
+import { getConfiguredWhatsAppShop, getWhatsAppDeliverySettings, getWhatsAppConfig, getWhatsAppBusinessAccountId, WhatsAppApiError, whatsAppApiErrorMessage } from "../whatsapp.server";
 import { parseShopifyOrderCsv } from "../shopify-order-csv.server";
 import { buildUpdatedAtSearchQuery, getIncrementalSyncSince } from "../shopify-sync.shared";
 
@@ -476,9 +476,16 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     prisma.shopifyCustomerMirror.count({ where: customerWhere }),
     prisma.shopifyCustomerMirror.count({ where: { ...customerWhere, whatsappOptIn: true } }),
     prisma.shopifyOrderMirror.count({ where: { shop: session.shop } }),
-    prisma.whatsAppCampaign.findMany({ where: { shop: session.shop }, orderBy: { createdAt: "desc" }, take: 50, include: { recipients: { select: { status: true } } } }),
+    prisma.whatsAppCampaign.findMany({ where: { shop: session.shop }, orderBy: { createdAt: "desc" }, take: 50 }),
     prisma.shopifySyncJob.findUnique({ where: { id: session.shop } }),
   ]);
+  const statusCounts = campaigns.length ? await prisma.whatsAppCampaignRecipient.groupBy({by:["campaignId","status"],where:{shop:session.shop,campaignId:{in:campaigns.map(c=>c.id)}},_count:{_all:true}}) : [];
+  const countsByCampaign = new Map<string,Record<string,number>>();
+  for (const item of statusCounts) {
+    const counts = countsByCampaign.get(item.campaignId) ?? {};
+    counts[item.status] = item._count._all;
+    countsByCampaign.set(item.campaignId, counts);
+  }
   return {
     filters,
     search: filters.search,
@@ -494,10 +501,10 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       templateId:c.templateId,templateName:c.templateName,templateLanguage:c.templateLanguage,
       templateComponents:c.templateComponents,variableMappingJson:c.variableMappingJson,
       audienceCriteriaJson:c.audienceCriteriaJson,mediaUrl:c.mediaUrl,
-      counts:c.recipients.reduce((acc,r)=>({...acc,[r.status]:(acc[r.status]??0)+1}),{} as Record<string,number>)
+      counts:countsByCampaign.get(c.id) ?? {}
     })),
     syncJob,
-    campaignSendingEnabled: isWhatsAppCampaignSendingEnabled(),
+    campaignSendingEnabled: (await getWhatsAppDeliverySettings(prisma, session.shop)).campaign,
   };
 };
 
@@ -1046,13 +1053,13 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (!campaign) return json({ error: "Campaign not found for this Shopify store." }, 404);
 
     if (intent === "send-now") {
-      if (!isWhatsAppCampaignSendingEnabled()) {
+      if (!(await getWhatsAppDeliverySettings(prisma, session.shop)).campaign) {
         return json({ error: "WhatsApp campaign sending is currently disabled on the server." }, 403);
       }
       if (getConfiguredWhatsAppShop() !== session.shop.toLowerCase()) {
         return json({ error: "WhatsApp is not configured for this Shopify store." }, 403);
       }
-      if (!["DRAFT", "QUEUED", "SCHEDULED", "PAUSED"].includes(campaign.status)) {
+      if (!["DRAFT", "QUEUED", "SCHEDULED", "PAUSED", "SENDING"].includes(campaign.status)) {
         return json({ error: "This campaign cannot be started from its current status." }, 409);
       }
       const queuedCount = await prisma.whatsAppCampaignRecipient.count({
@@ -1066,7 +1073,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       if (workerSecret.length < 32) {
         return json({ error: "The live campaign worker is not configured. No messages were started." }, 503);
       }
-      const workerUrl = "https://bowchika-connect.onrender.com/api/campaign-worker";
+      const configuredUrl = process.env.SHOPIFY_APP_URL?.trim();
+      if (!configuredUrl || !configuredUrl.startsWith("https://")) return json({error:"Configure the trusted HTTPS application URL before sending."},503);
+      const workerUrl = new URL("/api/campaign-worker", configuredUrl).toString();
       try {
         const healthResponse = await fetch(workerUrl, {
           method: "GET",
@@ -1121,7 +1130,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       });
 
       return json({
-        success: `Send started for ${queuedCount} queued recipients. The live worker has been triggered for this campaign; remaining recipients will continue in automatic batches.`,
+        success: `Campaign saved for background delivery (${queuedCount} queued). The worker was requested; monitor progress in Campaign management. Closing this page does not delete the queue.`,
         campaignId,
       });
     }
@@ -1816,7 +1825,7 @@ export default function CampaignCenter() {
       <td style={{padding:10,minWidth:240}}>
         <div style={{display:"flex",gap:6,flexWrap:"wrap",marginBottom:8}}>
           <button type="button" style={style} onClick={()=>reuseCampaign(c)}>Duplicate</button>
-          {data.campaignSendingEnabled && ["DRAFT","QUEUED","SCHEDULED","PAUSED"].includes(c.status) && Number(c.counts.QUEUED ?? 0) > 0 && <button type="button" style={{...style,background:"#067647",color:"white",borderColor:"#067647"}} disabled={controlFetcher.state!=="idle"} onClick={()=>setPendingCampaignAction({intent:"send-now",campaignId:c.id,campaignName:c.name,queuedCount:Number(c.counts.QUEUED ?? 0),scheduledAt:c.scheduledAt})}>Send now</button>}
+          {data.campaignSendingEnabled && ["DRAFT","QUEUED","SCHEDULED","PAUSED","SENDING"].includes(c.status) && Number(c.counts.QUEUED ?? 0) > 0 && <button type="button" style={{...style,background:"#067647",color:"white",borderColor:"#067647"}} disabled={controlFetcher.state!=="idle"} onClick={()=>setPendingCampaignAction({intent:"send-now",campaignId:c.id,campaignName:c.name,queuedCount:Number(c.counts.QUEUED ?? 0),scheduledAt:c.scheduledAt})}>{c.status==="SENDING"?"Resume queued":"Send now"}</button>}
           {["QUEUED","SCHEDULED","SENDING"].includes(c.status) && <controlFetcher.Form method="post"><input type="hidden" name="intent" value="pause-campaign"/><input type="hidden" name="campaignId" value={c.id}/><button type="submit" style={style} disabled={controlFetcher.state!=="idle"}>Pause</button></controlFetcher.Form>}
           {c.status==="PAUSED" && <controlFetcher.Form method="post"><input type="hidden" name="intent" value="resume-campaign"/><input type="hidden" name="campaignId" value={c.id}/><button type="submit" style={style} disabled={controlFetcher.state!=="idle"}>Resume</button></controlFetcher.Form>}
           {["QUEUED","SCHEDULED","SENDING","PAUSED","PREPARING"].includes(c.status) && <button type="button" style={style} disabled={controlFetcher.state!=="idle"} onClick={()=>setPendingCampaignAction({intent:"cancel-campaign",campaignId:c.id,campaignName:c.name})}>Cancel</button>}
@@ -1836,7 +1845,7 @@ export default function CampaignCenter() {
     <p role="status" style={{fontSize:12,marginTop:20,color:data.campaignSendingEnabled?"#067647":"#b42318"}}>
       {data.campaignSendingEnabled
         ? "WhatsApp campaign sending is ON. Send now starts the selected campaign immediately; scheduled campaigns otherwise wait for their scheduled time."
-        : "WhatsApp campaign sending is OFF. Campaigns can be saved, but no messages will be sent until sending is enabled on the server."}
+        : "WhatsApp campaign sending is OFF. Campaigns can be saved. Enable campaign sending in Settings to allow background delivery."}
     </p>
     {pendingCampaignAction && (
       <div

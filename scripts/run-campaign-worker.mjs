@@ -20,13 +20,15 @@ if (url.protocol !== "https:" || url.hostname !== "bowchika-connect.onrender.com
 }
 
 try {
+  const deadline = Date.now() + 10 * 60_000;
+  do {
   const response = await fetch(url, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${secret}`,
       Accept: "application/json",
     },
-    signal: AbortSignal.timeout(15 * 60 * 1000),
+    signal: AbortSignal.timeout(3 * 60 * 1000),
   });
   const bodyText = await response.text();
   let body;
@@ -43,7 +45,10 @@ try {
     disabled: body.disabled === true,
     processed: Number(body.processed ?? 0),
     campaigns: Number(body.campaigns ?? 0),
+    dueCount: Number(body.dueCount ?? 0),
   }));
+  if (body.disabled || !body.dueCount || !body.processed || Date.now() >= deadline) break;
+  } while (Date.now() < deadline);
 } catch (error) {
   console.error(error instanceof Error ? error.message : "Campaign worker request failed.");
   process.exit(1);

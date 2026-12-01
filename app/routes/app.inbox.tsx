@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import {
   Link,
+  Form,
   useFetcher,
   useLoaderData,
   useNavigate,
@@ -30,7 +31,7 @@ import {
   getWhatsAppConfig,
   sendAndPersistWhatsAppMessage,
   getWhatsAppTestRecipient,
-  isWhatsAppInboxSendingEnabled,
+  getWhatsAppDeliverySettings,
   isWhatsAppTestSendingEnabled,
   isWhatsAppWebhookConfigurationComplete,
   whatsAppApiErrorMessage,
@@ -52,10 +53,17 @@ const formText = (formData: FormData, key: string) =>
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const { session } = await authenticate.admin(request);
-  const selectedId = new URL(request.url).searchParams.get("conversation");
+  const url=new URL(request.url);
+  const selectedId=url.searchParams.get("conversation");
+  const conversationSearch=(url.searchParams.get("q")??"").trim().slice(0,120);
+  const beforeRaw=url.searchParams.get("before")??"";
+  const beforeId=(url.searchParams.get("beforeId")??"").slice(0,128);
+  const before=beforeRaw?new Date(beforeRaw):null;
+  const cursor=before && Number.isFinite(before.getTime()) && beforeId?before:null;
+  const match={contains:conversationSearch,...(process.env.DATABASE_URL?.startsWith("postgres")?{mode:"insensitive" as const}:{})};
   const [conversations, approvedTemplates] = await Promise.all([
     prisma.whatsAppConversation.findMany({
-      where: { shop: session.shop, isDemo: false },
+      where: { shop: session.shop, isDemo: false, ...(conversationSearch?{OR:[{customerName:match},{phoneNumber:match}]}:{}) },
       orderBy: { lastMessageAt: "desc" },
       take: 100,
       select: {
@@ -81,16 +89,17 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   ]);
   const selectedConversation =
     conversations.find((conversation) => conversation.id === selectedId) ??
-    conversations[0] ??
-    null;
+    (selectedId ? await prisma.whatsAppConversation.findFirst({where:{id:selectedId,shop:session.shop,isDemo:false},select:{id:true,phoneNumber:true,customerName:true,lastMessageAt:true,lastInboundAt:true,unreadCount:true}}):null) ??
+    conversations[0] ?? null;
   const messages = selectedConversation
     ? await prisma.whatsAppMessage.findMany({
         where: {
           shop: session.shop,
           conversationId: selectedConversation.id,
+          ...(cursor?{OR:[{createdAt:{lt:cursor}},{createdAt:cursor,id:{lt:beforeId}}]}:{}),
         },
-        orderBy: { createdAt: "desc" },
-        take: 500,
+        orderBy: [{createdAt:"desc"},{id:"desc"}],
+        take: 51,
         select: {
           id: true,
           direction: true,
@@ -101,7 +110,14 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         },
       })
     : [];
+  const hasOlder=messages.length>50;
+  if(hasOlder) messages.pop();
   messages.reverse();
+  const oldest=messages[0];
+  const historyParams=new URLSearchParams({conversation:selectedConversation?.id??"",q:conversationSearch});
+  const latestHistoryUrl="/app/inbox?"+historyParams.toString();
+  if(oldest){historyParams.set("before",oldest.createdAt.toISOString());historyParams.set("beforeId",oldest.id);}
+  const olderHistoryUrl=hasOlder?"/app/inbox?"+historyParams.toString():null;
 
   let metaConfigured = true;
   try {
@@ -137,8 +153,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         select: { id: true, lastInboundAt: true, isDemo: true },
       })
     : null;
+  const delivery = await getWhatsAppDeliverySettings(prisma, session.shop);
   const testSendingReady =
-    isWhatsAppTestSendingEnabled() &&
+    delivery.master && isWhatsAppTestSendingEnabled() &&
     isWhatsAppWebhookConfigurationComplete() &&
     metaConfigured &&
     tenantBound &&
@@ -151,6 +168,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     conversations,
     selectedConversation,
     messages,
+    conversationSearch, olderHistoryUrl, latestHistoryUrl, olderPage:Boolean(cursor),
     approvedTemplates: approvedTemplates.map((template) => {
       try {
         return {
@@ -174,12 +192,12 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       testRecipientConversation?.isDemo === false,
     testSendingReady,
     // Keep the UI's explicit live-sending switch in sync with the server gate.
-    inboxSendingOptIn: isWhatsAppInboxSendingEnabled(),
+    inboxSendingOptIn: delivery.inbox,
     // Outbound Cloud API sends only need valid credentials and the correct shop.
     // Webhook verification is required for inbound messages and delivery-status updates,
     // but must not block a customer-initiated template send.
     inboxSendingReady:
-      isWhatsAppInboxSendingEnabled() &&
+      delivery.inbox &&
       metaConfigured &&
       tenantBound,
     now: new Date().toISOString(),
@@ -318,7 +336,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   }
 
 
-  const inboxSending = isWhatsAppInboxSendingEnabled();
+  const delivery = await getWhatsAppDeliverySettings(prisma, session.shop);
+  if (!delivery.master) return json({ error: "WhatsApp sending is turned off in Settings." }, 403);
+  const inboxSending = delivery.inbox;
   if (isStartNewChat && !inboxSending) {
     return json({ error: "Starting new chats is disabled for live sending." }, 403);
   }
@@ -400,6 +420,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
   let sendResult;
   try {
+    const latestDelivery = await getWhatsAppDeliverySettings(prisma, session.shop);
+    if (!latestDelivery.master || (inboxSending && !latestDelivery.inbox)) return json({ error: "WhatsApp sending was turned off in Settings." }, 403);
     sendResult = await sendAndPersistWhatsAppMessage(
       prisma,
       config,
@@ -611,6 +633,7 @@ export default function InboxPage() {
     conversations,
     selectedConversation,
     messages,
+    conversationSearch, olderHistoryUrl, latestHistoryUrl, olderPage,
     approvedTemplates,
     testRecipientPhone,
     testRecipientHasInbound,
@@ -693,7 +716,7 @@ export default function InboxPage() {
     if (!newChatOpen && dialog.open) dialog.close();
   }, [newChatOpen]);
   useEffect(() => {
-    if (revalidator.state !== "idle") return;
+    if (revalidator.state !== "idle" || olderPage) return;
 
     const refreshWhenVisible = () => {
       if (
@@ -709,7 +732,7 @@ export default function InboxPage() {
       window.clearInterval(interval);
       document.removeEventListener("visibilitychange", refreshWhenVisible);
     };
-  }, [revalidator]);
+  }, [revalidator, olderPage]);
 
   const selectedTemplate = approvedTemplates.find(
     (templateOption) => templateOption.id === templateId,
@@ -884,6 +907,7 @@ export default function InboxPage() {
                 </dialog>,
                 document.body,
               )}
+            <Form method="get" style={{display:"flex",gap:6,padding:8}}><input name="q" type="search" defaultValue={conversationSearch} placeholder="Search name or phone" aria-label="Search conversations" style={{minWidth:0,flex:1}}/><button className="bc-button" type="submit">Search</button></Form>
             {conversations.length === 0 ? (
               <p className="bc-empty-state">
                 No real WhatsApp conversations yet. Incoming messages will appear here after the Meta webhook is connected.
@@ -892,7 +916,7 @@ export default function InboxPage() {
               conversations.map((conversation) => (
                 <Link
                   key={conversation.id}
-                  to={`/app/inbox?conversation=${encodeURIComponent(conversation.id)}`}
+                  to={`/app/inbox?conversation=${encodeURIComponent(conversation.id)}&q=${encodeURIComponent(conversationSearch)}`}
                   className={`bc-conversation${selectedConversation?.id === conversation.id ? " is-selected" : ""}`}
                 >
                   <span className="bc-conversation-top">
@@ -944,6 +968,7 @@ export default function InboxPage() {
                 </header>
 
                 <div className="bc-message-history" aria-live="polite">
+                  <div style={{display:"flex",gap:8,justifyContent:"center"}}>{olderPage && <Link className="bc-button" to={latestHistoryUrl}>Latest messages</Link>}{olderHistoryUrl && <Link className="bc-button" to={olderHistoryUrl}>Earlier messages</Link>}</div>
                   {messages.map((message) => (
                     <article
                       key={message.id}

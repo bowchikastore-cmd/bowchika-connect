@@ -3,6 +3,7 @@ import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
 import {
   getConfiguredWhatsAppShop,
+  formatWhatsAppProviderError,
   getWhatsAppBusinessAccountId,
   getWhatsAppPhoneNumberId,
   getWhatsAppWebhookVerifyToken,
@@ -291,6 +292,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         const transition = getWhatsAppStatusTransition(statusEvent.status);
         if (!transition) continue;
         const eventAt = parseEventDate(statusEvent.timestamp);
+        const providerError = transition.status === "FAILED" ? (asRecords(statusEvent.errors).map(formatWhatsAppProviderError).filter(Boolean).join(" ; ").slice(0, 2000) || null) : null;
         const applyStatusTransition = async (transaction: Prisma.TransactionClient) => {
           await transaction.whatsAppMessage.updateMany({
             where: {
@@ -298,13 +300,13 @@ export const action = async ({ request }: ActionFunctionArgs) => {
               whatsappMessageId,
               status: { in: [...transition.allowed] },
             },
-            data: { status: transition.status },
+            data: { status: transition.status, ...(providerError ? { providerError } : {}) },
           });
-          const campaignStatusData: { status: string; deliveredAt?: Date; readAt?: Date; failedAt?: Date } = {
+          const campaignStatusData: { status: string; deliveredAt?: Date; readAt?: Date; failedAt?: Date; error?: string } = {
             status: transition.status,
             ...(transition.status === "DELIVERED" ? { deliveredAt: eventAt } : {}),
             ...(transition.status === "READ" ? { readAt: eventAt } : {}),
-            ...(transition.status === "FAILED" ? { failedAt: eventAt } : {}),
+            ...(transition.status === "FAILED" ? { failedAt: eventAt, ...(providerError ? { error: providerError } : {}) } : {}),
           };
           await transaction.whatsAppCampaignRecipient.updateMany({
             where: { shop, whatsappMessageId, status: { in: [...transition.allowed] } },
@@ -314,7 +316,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         try {
           await prisma.$transaction(async (transaction) => {
             await transaction.whatsAppMessageStatusEvent.create({
-              data: { shop, whatsappMessageId, status: transition.status, eventAt },
+              data: { shop, whatsappMessageId, status: transition.status, eventAt, providerError },
             });
             await applyStatusTransition(transaction);
           });
@@ -322,7 +324,10 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           if (!isUniqueConstraintError(error)) throw error;
           // Duplicate webhook event: the failed transaction is rolled back.
           // Apply the idempotent status transition in a fresh transaction.
-          await prisma.$transaction((transaction) => applyStatusTransition(transaction));
+          await prisma.$transaction(async (transaction) => {
+            if (providerError) await transaction.whatsAppMessageStatusEvent.updateMany({ where: { shop, whatsappMessageId, status: transition.status, providerError: null }, data: { providerError } });
+            await applyStatusTransition(transaction);
+          });
         }
       }
     }
