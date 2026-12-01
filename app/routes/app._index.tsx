@@ -163,112 +163,195 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 
 export default function Dashboard() {
   const data = useLoaderData<typeof loader>();
-  const cardStyle = {
-    border: "1px solid var(--bc-border)",
-    borderRadius: 10,
-    padding: 16,
-    background: "var(--bc-surface)",
-    minWidth: 0,
-  } as const;
-  const muted = { color: "var(--bc-muted)", fontSize: 12 } as const;
+  const sentBase = data.sentMessageCount;
+  const deliveryRate = sentBase > 0 ? Math.round((data.deliveredMessageCount / sentBase) * 100) : null;
+  const readRate = sentBase > 0 ? Math.round((data.readMessageCount / sentBase) * 100) : null;
+  const failureRate = data.outboundMessageCount > 0
+    ? Math.round((data.failedMessageCount / data.outboundMessageCount) * 100)
+    : null;
   const metrics = [
-    { label: "Shopify customers", value: data.customerCount.toLocaleString("en-IN"), note: "Synced customer records" },
-    { label: "Shopify orders", value: data.orderCount.toLocaleString("en-IN"), note: "Synced order records" },
-    { label: "WhatsApp opt-ins", value: data.optedInCustomerCount.toLocaleString("en-IN"), note: "Current subscribed customers" },
-    { label: "Campaigns", value: data.campaignCount.toLocaleString("en-IN"), note: "Created in selected period" },
-    { label: "Messages sent", value: data.sentMessageCount.toLocaleString("en-IN"), note: "Accepted by Meta in selected period" },
-    { label: "Delivered", value: data.deliveredMessageCount.toLocaleString("en-IN"), note: "Delivered or read" },
-    { label: "Read", value: data.readMessageCount.toLocaleString("en-IN"), note: "Confirmed read status" },
-    { label: "Failed", value: data.failedMessageCount.toLocaleString("en-IN"), note: "Failed outbound messages" },
-    { label: "Unread conversations", value: data.unreadConversationCount.toLocaleString("en-IN"), note: data.unreadTotal.toLocaleString("en-IN") + " unread messages" },
+    { label: "Shopify customers", value: data.customerCount, note: "Synced customer records", tone: "green" },
+    { label: "Shopify orders", value: data.orderCount, note: "Synced order records", tone: "neutral" },
+    { label: "WhatsApp opt-ins", value: data.optedInCustomerCount, note: "Current subscribed customers", tone: "green" },
+    { label: "Campaigns", value: data.campaignCount, note: "Created in selected period", tone: "neutral" },
+    { label: "Messages sent", value: data.sentMessageCount, note: "Accepted by Meta in selected period", tone: "blue" },
+    { label: "Delivered", value: data.deliveredMessageCount, note: "Delivered or read", tone: "green" },
+    { label: "Read", value: data.readMessageCount, note: "Confirmed read status", tone: "blue" },
+    { label: "Failed", value: data.failedMessageCount, note: "Failed outbound messages", tone: "red" },
+    { label: "Unread conversations", value: data.unreadConversationCount, note: data.unreadTotal.toLocaleString("en-IN") + " unread messages", tone: "amber" },
+  ];
+  const syncReady = data.syncJob?.status === "COMPLETED" && Boolean(data.syncJob.completedAt);
+  const healthItems = [
+    { label: "Shopify customer and order sync", detail: data.syncJob?.completedAt ? "Last complete " + new Date(data.syncJob.completedAt).toLocaleString("en-IN") : "Initial sync not completed", state: syncReady ? "ready" : data.syncJob?.status === "RUNNING" ? "working" : "attention" },
+    { label: "Meta webhook", detail: data.webhookVerified ? "Verified for the configured WhatsApp number" : "Not verified or configured number does not match", state: data.webhookVerified ? "ready" : "attention" },
+    { label: "Campaign sending", detail: data.campaignSendingEnabled ? "Enabled" : "Safely disabled", state: data.campaignSendingEnabled ? "ready" : "off" },
+    { label: "Inbox sending", detail: data.inboxSendingEnabled ? "Enabled" : "Safely disabled", state: data.inboxSendingEnabled ? "ready" : "off" },
   ];
 
   return (
     <s-page heading="Bowchika Connect Dashboard">
-      <section style={{ display: "grid", gap: 18, maxWidth: 1400, margin: "0 auto" }}>
-        <header>
-          <h1 style={{ margin: "0 0 6px" }}>Dashboard</h1>
-          <p style={muted}>Live Shopify, WhatsApp and campaign activity from Bowchika Connect.</p>
+      <div className="bc-dashboard">
+        <header className="bc-dashboard-hero">
+          <div>
+            <div className="bc-dashboard-eyebrow">BOWCHIKA CONNECT / OVERVIEW</div>
+            <h1 className="bc-dashboard-title">Your workspace, at a glance.</h1>
+            <p className="bc-dashboard-subtitle">Live customer, campaign and WhatsApp activity from your store.</p>
+          </div>
+          <div className="bc-dashboard-hero-actions">
+            <span className="bc-dashboard-live"><span /> Live database</span>
+            <Link className="bc-button bc-button-primary" to="/app/campaigns">Open campaign center</Link>
+          </div>
         </header>
-        <Form method="get" style={{ display: "flex", gap: 10, alignItems: "end", flexWrap: "wrap", padding: 14, border: "1px solid var(--bc-border)", borderRadius: 10, background: "var(--bc-surface)" }}>
-          <label style={{ display: "grid", gap: 5, fontSize: 13 }}>From<input type="date" name="from" defaultValue={data.from} /></label>
-          <label style={{ display: "grid", gap: 5, fontSize: 13 }}>To<input type="date" name="to" defaultValue={data.to} /></label>
-          <button className="bc-button bc-button-primary" type="submit">Apply date range</button>
-          <span style={muted}>Message and campaign metrics use this period; customer and order totals are all-time.</span>
+
+        <Form method="get" className="bc-dashboard-toolbar">
+          <div className="bc-dashboard-toolbar-label">
+            <strong>Reporting period</strong>
+            <span>Campaign and message activity · India Standard Time</span>
+          </div>
+          <div className="bc-dashboard-date-fields">
+            <label>From<input type="date" name="from" defaultValue={data.from} /></label>
+            <span className="bc-dashboard-date-separator">to</span>
+            <label>To<input type="date" name="to" defaultValue={data.to} /></label>
+            <button className="bc-button bc-button-primary" type="submit">Apply range</button>
+          </div>
+          <div className="bc-dashboard-toolbar-note">Customer and order totals are all-time.</div>
         </Form>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(180px,1fr))", gap: 12 }}>
-          {metrics.map((metric) => (
-            <article key={metric.label} style={cardStyle}>
-              <div style={muted}>{metric.label}</div>
-              <strong style={{ display: "block", marginTop: 7, fontSize: 25, color: "var(--bc-heading)" }}>{metric.value}</strong>
-              <div style={{ ...muted, marginTop: 5 }}>{metric.note}</div>
+
+        <section className="bc-dashboard-kpis" aria-label="Store and messaging metrics">
+          {metrics.map((metric, index) => (
+            <article
+              key={metric.label}
+              className="bc-dashboard-metric"
+              data-tone={metric.tone}
+              style={{ animationDelay: (index * 45) + "ms" }}
+            >
+              <span className="bc-dashboard-metric-label">{metric.label}</span>
+              <strong className="bc-dashboard-metric-value">{metric.value.toLocaleString("en-IN")}</strong>
+              <span className="bc-dashboard-metric-note">{metric.note}</span>
             </article>
           ))}
-        </div>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(260px,1fr))", gap: 12 }}>
-          <article style={cardStyle}>
-            <h2 style={{ marginTop: 0, fontSize: 16 }}>Integration health</h2>
-            <p style={muted}>Shopify store: <strong>{data.shop}</strong></p>
-            <p style={muted}>Approved WhatsApp templates: <strong>{data.approvedTemplateCount}</strong></p>
-            <p style={muted}>Conversations: <strong>{data.conversationCount}</strong></p>
-            <p style={muted}>Meta webhook: <strong>{data.webhookVerified ? "Verified" : "Not verified / phone mismatch"}</strong></p>
-            <p style={muted}>Campaign sending: <strong>{data.campaignSendingEnabled ? "Enabled" : "Disabled"}</strong></p>
-            <p style={muted}>Inbox sending: <strong>{data.inboxSendingEnabled ? "Enabled" : "Disabled"}</strong></p>
-            {data.webhookVerifiedAt && <p style={muted}>Verified at: {new Date(data.webhookVerifiedAt).toLocaleString("en-IN")}</p>}
-          </article>
-          <article style={cardStyle}>
-            <h2 style={{ marginTop: 0, fontSize: 16 }}>Shopify data sync</h2>
-            {data.syncJob ? (
-              <>
-                <p style={muted}>Status: <strong>{data.syncJob.status}</strong></p>
-                <p style={muted}>Customers processed: <strong>{data.syncJob.customersProcessed.toLocaleString("en-IN")}</strong></p>
-                <p style={muted}>Orders processed: <strong>{data.syncJob.ordersProcessed.toLocaleString("en-IN")}</strong></p>
-                <p style={muted}>Last completed: <strong>{data.syncJob.completedAt ? new Date(data.syncJob.completedAt).toLocaleString("en-IN") : "Not completed"}</strong></p>
-                {data.syncJob.lastError && <p role="alert" style={{ color: "var(--bc-danger)", fontSize: 12 }}>{data.syncJob.lastError}</p>}
-              </>
-            ) : <p style={muted}>No Shopify sync job has been recorded yet.</p>}
-          </article>
-        </div>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(320px,1fr))", gap: 12 }}>
-          <article style={cardStyle}>
-            <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "center" }}>
-              <h2 style={{ margin: 0, fontSize: 16 }}>Recent campaigns</h2>
-              <Link to="/app/campaigns">Open campaigns</Link>
-            </div>
-            {data.recentCampaigns.length === 0 ? <p style={muted}>No campaigns have been created yet.</p> : data.recentCampaigns.map((campaign) => (
-              <div key={campaign.id} style={{ borderTop: "1px solid var(--bc-border)", padding: "11px 0" }}>
-                <strong>{campaign.name}</strong>
-                <div style={muted}>{campaign.status} · {campaign.audienceCount} recipients · {campaign.scheduledAt ? new Date(campaign.scheduledAt).toLocaleString("en-IN") : "Immediate"}</div>
-                <div style={muted}>{Object.entries(campaign.counts).map(([status, count]) => status + ": " + count).join(" · ") || "No recipient records"}</div>
+        </section>
+
+        <section className="bc-dashboard-grid" aria-label="Performance and integration status">
+          <article className="bc-dashboard-panel">
+            <div className="bc-dashboard-panel-heading">
+              <div>
+                <div className="bc-dashboard-eyebrow">MESSAGING PERFORMANCE</div>
+                <h2>Delivery overview</h2>
               </div>
-            ))}
-          </article>
-          <article style={cardStyle}>
-            <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "center" }}>
-              <h2 style={{ margin: 0, fontSize: 16 }}>Recent outbound messages</h2>
-              <Link to="/app/logs">Open message logs</Link>
+              <span className="bc-dashboard-period">{data.from} — {data.to}</span>
             </div>
-            {data.recentMessages.length === 0 ? <p style={muted}>No outbound WhatsApp messages are recorded for this period.</p> : data.recentMessages.map((message) => (
-              <div key={message.id} style={{ borderTop: "1px solid var(--bc-border)", padding: "11px 0" }}>
-                <strong>{message.customerName || message.phoneNumber}</strong>
-                <div style={muted}>{message.phoneNumber} · {message.type} · {message.status} · {new Date(message.createdAt).toLocaleString("en-IN")}</div>
-                <div style={{ fontSize: 13, overflowWrap: "anywhere" }}>{message.text.slice(0, 180)}{message.text.length > 180 ? "…" : ""}</div>
-                {message.whatsappMessageId && <div style={muted}>Provider message ID: {message.whatsappMessageId}</div>}
+            <div className="bc-dashboard-performance-top">
+              <div>
+                <span className="bc-dashboard-metric-label">Messages accepted by Meta</span>
+                <strong>{data.sentMessageCount.toLocaleString("en-IN")}</strong>
               </div>
-            ))}
+              <div>
+                <span className="bc-dashboard-metric-label">Delivery rate</span>
+                <strong>{deliveryRate === null ? "—" : deliveryRate + "%"}</strong>
+              </div>
+            </div>
+            <div className="bc-dashboard-progress-list">
+              <div className="bc-dashboard-progress-item">
+                <div><span>Delivered or read</span><strong>{data.deliveredMessageCount.toLocaleString("en-IN")}</strong></div>
+                <div className="bc-dashboard-progress-track"><span className="is-green" style={{ width: (deliveryRate ?? 0) + "%" }} /></div>
+              </div>
+              <div className="bc-dashboard-progress-item">
+                <div><span>Read</span><strong>{data.readMessageCount.toLocaleString("en-IN")} <small>{readRate === null ? "—" : readRate + "%"}</small></strong></div>
+                <div className="bc-dashboard-progress-track"><span className="is-blue" style={{ width: (readRate ?? 0) + "%" }} /></div>
+              </div>
+              <div className="bc-dashboard-progress-item">
+                <div><span>Failed outbound messages</span><strong>{data.failedMessageCount.toLocaleString("en-IN")} <small>{failureRate === null ? "—" : failureRate + "%"}</small></strong></div>
+                <div className="bc-dashboard-progress-track"><span className="is-red" style={{ width: (failureRate ?? 0) + "%" }} /></div>
+              </div>
+            </div>
+            <p className="bc-dashboard-footnote">Rates are calculated from stored message statuses in the selected period. No activity is represented as a dash.</p>
           </article>
-        </div>
-        <nav style={{ display: "flex", gap: 14, flexWrap: "wrap" }}>
-          <Link to="/app/campaigns">Manage campaigns</Link>
-          <Link to="/app/inbox">Open inbox</Link>
-          <Link to="/app/logs">View all message logs</Link>
-          <Link to="/app/settings">Integration settings</Link>
-        </nav>
-      </section>
+
+          <article className="bc-dashboard-panel">
+            <div className="bc-dashboard-panel-heading">
+              <div>
+                <div className="bc-dashboard-eyebrow">SYSTEM STATUS</div>
+                <h2>Integration health</h2>
+              </div>
+              <span className="bc-dashboard-health-count">{data.approvedTemplateCount.toLocaleString("en-IN")} templates</span>
+            </div>
+            <div className="bc-dashboard-health-list">
+              {healthItems.map((item) => (
+                <div className="bc-dashboard-health-item" key={item.label}>
+                  <span className="bc-dashboard-health-dot" data-state={item.state} />
+                  <div><strong>{item.label}</strong><span>{item.detail}</span></div>
+                  <span className="bc-dashboard-health-state" data-state={item.state}>
+                    {item.state === "ready" ? "Ready" : item.state === "working" ? "Syncing" : item.state === "off" ? "Off" : "Check"}
+                  </span>
+                </div>
+              ))}
+            </div>
+            {data.syncJob?.lastError && <p className="bc-dashboard-alert" role="alert">{data.syncJob.lastError}</p>}
+            <div className="bc-dashboard-health-footer">
+              <span>{data.conversationCount.toLocaleString("en-IN")} conversations</span>
+              <span>{data.unreadTotal.toLocaleString("en-IN")} unread messages</span>
+              <Link to="/app/settings">View settings</Link>
+            </div>
+          </article>
+        </section>
+
+        <section className="bc-dashboard-grid" aria-label="Recent workspace activity">
+          <article className="bc-dashboard-panel">
+            <div className="bc-dashboard-panel-heading">
+              <div><div className="bc-dashboard-eyebrow">CAMPAIGN ACTIVITY</div><h2>Recent campaigns</h2></div>
+              <Link to="/app/campaigns">View all <span aria-hidden="true">→</span></Link>
+            </div>
+            <div className="bc-dashboard-mini-stats">
+              <div><strong>{data.activeCampaignCount.toLocaleString("en-IN")}</strong><span>Active in period</span></div>
+              <div><strong>{data.scheduledCampaignCount.toLocaleString("en-IN")}</strong><span>Scheduled in period</span></div>
+              <div><strong>{data.campaignCount.toLocaleString("en-IN")}</strong><span>In period</span></div>
+            </div>
+            {data.recentCampaigns.length === 0 ? (
+              <div className="bc-dashboard-empty">No campaigns have been created yet.</div>
+            ) : (
+              <div className="bc-dashboard-activity-list">
+                {data.recentCampaigns.map((campaign) => (
+                  <div className="bc-dashboard-activity-item" key={campaign.id}>
+                    <div className="bc-dashboard-activity-copy">
+                      <strong>{campaign.name}</strong>
+                      <span>{campaign.audienceCount.toLocaleString("en-IN")} recipients · {campaign.scheduledAt ? new Date(campaign.scheduledAt).toLocaleString("en-IN") : "Immediate"}</span>
+                      <small>{Object.entries(campaign.counts).map(([status, count]) => status + ": " + count).join(" · ") || "No recipient records"}</small>
+                    </div>
+                    <span className="bc-dashboard-status" data-status={campaign.status}>{campaign.status}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </article>
+
+          <article className="bc-dashboard-panel">
+            <div className="bc-dashboard-panel-heading">
+              <div><div className="bc-dashboard-eyebrow">WHATSAPP ACTIVITY</div><h2>Recent outbound messages</h2></div>
+              <Link to="/app/logs">View logs <span aria-hidden="true">→</span></Link>
+            </div>
+            {data.recentMessages.length === 0 ? (
+              <div className="bc-dashboard-empty">No outbound WhatsApp messages are recorded for this period.</div>
+            ) : (
+              <div className="bc-dashboard-activity-list">
+                {data.recentMessages.map((message) => (
+                  <div className="bc-dashboard-activity-item" key={message.id}>
+                    <div className="bc-dashboard-activity-copy">
+                      <strong>{message.customerName || message.phoneNumber}</strong>
+                      <span>{message.phoneNumber} · {message.type} · {new Date(message.createdAt).toLocaleString("en-IN")}</span>
+                      <small>{message.text.slice(0, 140)}{message.text.length > 140 ? "…" : ""}</small>
+                    </div>
+                    <span className="bc-dashboard-status" data-status={message.status}>{message.status}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </article>
+        </section>
+      </div>
     </s-page>
   );
 }
-
 export function ErrorBoundary() {
   return boundary.error(useRouteError());
 }
