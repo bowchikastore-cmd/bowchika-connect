@@ -1029,7 +1029,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
       const queued = await prisma.whatsAppCampaign.updateMany({
         where: { id: campaignId, shop: session.shop, status: campaign.status },
-        data: { status: "QUEUED", scheduledAt: null },
+        data: { status: "SENDING", scheduledAt: null },
       });
       if (!queued.count) {
         return json({ error: "This campaign changed while you were starting it. Refresh and try again." }, 409);
