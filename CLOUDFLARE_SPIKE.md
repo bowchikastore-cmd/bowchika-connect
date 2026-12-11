@@ -8,7 +8,7 @@ The build preserves React Router 7.18.2 and uses the Cloudflare Vite plugin with
 
 On December 11, 2026, the Worker served the server-rendered landing page, emitted the React Router client entry, and served the client script and store mark. It returned `410` for an unauthenticated `/app` request, `404` for an unconfigured campaign endpoint, and `403` for an unsigned WhatsApp request. This staging version was uploaded through the Workers API with its static files packaged into a module. The CLI build emits native Workers Static Assets for authenticated CLI deployment. [Cloudflare staging Worker](https://bowchika-connect-staging.bowchika-global.workers.dev/)
 
-An isolated hosted probe used a read-only role on the empty `bowchika_cloudflare_smoke` database in Neon staging. A Neon HTTP query succeeded. Prisma interactive transactions failed with both direct Neon and direct node-postgres connections. The probe's public endpoint was disabled after testing. Hyperdrive is the next database path to verify with caching disabled for transactional and consent data.
+An isolated hosted probe used a read-only role on the empty `bowchika_cloudflare_smoke` database in Neon staging. With all generated modules uploaded, node-postgres and Prisma both completed transactions through Hyperdrive. Earlier API uploads had omitted Prisma's generated loader, so those Prisma connectivity results were inconclusive. The application now uses the Hyperdrive binding and creates a request-scoped Prisma client. Hyperdrive query caching is disabled on the staging configuration.
 
 ## Reproduce locally
 
@@ -24,6 +24,8 @@ npx cf deploy --dry-run --prebuilt
 ```
 
 The smoke test exercises rendering, client and static assets, and access guards in local `workerd`. The final command validates deployment packaging. Its output reports the compressed upload size and configured bindings.
+
+Set `BOWCHIKA_STAGING_HYPERDRIVE_ID` to the isolated test configuration before the Cloudflare build when deploying staging via the CLI. The Shopify staging credentials and the production database binding must be configured separately before testing embedded authentication and planning the cutover.
 
 ## Production cutover
 

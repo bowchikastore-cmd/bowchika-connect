@@ -8,8 +8,10 @@ const runtime = serverBuild.entry.module as ServerBuild["entry"]["module"] & {
   withRequestPrisma: typeof withRequestPrisma;
 };
 
+type Bindings = { HYPERDRIVE?: { connectionString: string } };
+
 export default {
-  fetch(request: Request) {
-    return runtime.withRequestPrisma(() => handleRequest(request));
+  fetch(request: Request, env: Bindings) {
+    return runtime.withRequestPrisma(env.HYPERDRIVE?.connectionString, () => handleRequest(request));
   },
 };

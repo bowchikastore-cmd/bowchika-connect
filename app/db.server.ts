@@ -1,22 +1,21 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { PrismaClient } from "@prisma/client";
-import { PrismaNeon } from "@prisma/adapter-neon";
+import { PrismaPg } from "@prisma/adapter-pg";
 
-const clients = new AsyncLocalStorage<{ client?: PrismaClient }>();
+const clients = new AsyncLocalStorage<{ connectionString?: string; client?: PrismaClient }>();
 
 export function getRequestPrisma() {
   const request = clients.getStore();
   if (!request) throw new Error("Prisma requires a Worker request context.");
   if (!request.client) {
-    const connectionString = process.env.DATABASE_URL;
-    if (!connectionString) throw new Error("Worker database configuration is missing.");
-    request.client = new PrismaClient({ adapter: new PrismaNeon({ connectionString }) });
+    if (!request.connectionString) throw new Error("The Worker Hyperdrive binding is missing.");
+    request.client = new PrismaClient({ adapter: new PrismaPg({ connectionString: request.connectionString }) });
   }
   return request.client;
 }
 
-export function withRequestPrisma<T>(callback: () => Promise<T>) {
-  const request: { client?: PrismaClient } = {};
+export function withRequestPrisma<T>(connectionString: string | undefined, callback: () => Promise<T>) {
+  const request: { connectionString?: string; client?: PrismaClient } = { connectionString };
   return clients.run(request, async () => {
     try {
       return await callback();
