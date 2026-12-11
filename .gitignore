@@ -82,3 +82,7 @@ id_rsa
 id_dsa
 id_ecdsa
 id_ed25519
+# Local Cloudflare build output and runtime bindings
+.cloudflare/
+.dev.vars
+.dev.vars.*
