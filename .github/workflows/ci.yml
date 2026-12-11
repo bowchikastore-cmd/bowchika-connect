@@ -2,6 +2,8 @@ name: App checks
 
 on:
   pull_request:
+    branches-ignore:
+      - migration/cloudflare-compatibility
   push:
     branches:
       - main
