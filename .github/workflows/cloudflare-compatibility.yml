@@ -1,0 +1,61 @@
+name: Cloudflare compatibility spike (no deployment)
+on:
+  push:
+    branches: [migration/cloudflare-compatibility]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  dry-run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CI: "true"
+      SHOPIFY_API_KEY: cf-test-placeholder
+      SHOPIFY_API_SECRET: cf-test-placeholder-secret
+      SHOPIFY_APP_URL: https://staging.example.invalid
+      SCOPES: read_customers,read_orders
+      DATABASE_URL: postgresql://test:test@127.0.0.1:5432/test
+      DATABASE_URL_UNPOOLED: postgresql://test:test@127.0.0.1:5432/test
+      WHATSAPP_EMERGENCY_STOP: "true"
+      WHATSAPP_CAMPAIGN_SENDING_ENABLED: "false"
+      WHATSAPP_INBOX_SENDING_ENABLED: "false"
+      CAMPAIGN_WORKER_SECRET: local-ci-health-secret-not-for-production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install pinned application dependencies
+        run: npm ci --include=dev
+      - name: Install Cloudflare CLI and matching Prisma edge adapter
+        run: |
+          npm install --global cf@1.0.0
+          cf --version
+          npm install --save-exact @prisma/adapter-neon@6.19.3
+      - name: Prepare isolated edge candidate
+        run: node scripts/prepare-cloudflare-spike.mjs
+      - name: Generate edge Prisma client
+        run: npx prisma generate --schema prisma/postgresql/schema.prisma
+      - name: Configure Cloudflare in disposable CI checkout
+        run: cf init .
+      - name: Build actual React Router app for Workers
+        run: cf build
+      - name: Validate deployment output without uploading
+        run: cf deploy --dry-run
+      - name: Record candidate configuration and dependency changes
+        if: always()
+        run: |
+          mkdir -p /tmp/cloudflare-review
+          git diff -- package.json package-lock.json app/db.server.ts app/entry.server.tsx prisma/postgresql/schema.prisma vite.config.ts > /tmp/cloudflare-review/candidate.diff
+          for f in cloudflare.config.ts react-router.config.ts workers/app.ts; do
+            if [ -f "$f" ]; then cp "$f" /tmp/cloudflare-review/; fi
+          done
+      - name: Save migration review artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloudflare-compatibility-review
+          path: /tmp/cloudflare-review/
+          retention-days: 7
