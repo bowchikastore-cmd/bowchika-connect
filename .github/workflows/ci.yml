@@ -43,6 +43,8 @@ jobs:
         run: node --check scripts/run-campaign-worker.mjs
       - name: WhatsApp safety and webhook tests
         run: npx vite-node app/whatsapp-safety.test.mjs
+      - name: FASTRR capture and concurrent receipt tests
+        run: npx vite-node app/fastrr-webhook.test.mjs
       - name: Shopify sync checkpoint tests
         run: npx vite-node app/shopify-sync.test.mjs
       - name: Incremental Shopify sync checkpoint tests
@@ -96,6 +98,8 @@ jobs:
         run: npx prisma migrate status --schema prisma/postgresql/schema.prisma
       - name: Typecheck against PostgreSQL generated client
         run: npm run typecheck
+      - name: FASTRR capture and concurrent receipt tests
+        run: npx vite-node app/fastrr-webhook.test.mjs
       - name: Shopify sync checkpoint tests against PostgreSQL
         run: npx vite-node app/shopify-sync.test.mjs
       - name: Build against PostgreSQL generated client

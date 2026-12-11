@@ -278,3 +278,16 @@ model WhatsAppDeliverySettings {
   lastWorkerAt DateTime?
   lastWorkerResult String?
 }
+
+model FastrrWebhookReceipt {
+  id              String   @id
+  shop            String
+  source          String
+  shapeJson       String
+  payloadBytes    Int
+  deliveries      Int      @default(1)
+  firstReceivedAt DateTime @default(now())
+  lastReceivedAt  DateTime @default(now())
+
+  @@index([shop, source, lastReceivedAt])
+}
