@@ -1,8 +1,14 @@
-# Cloudflare runtime compatibility spike
+# Bowchika Connect Cloudflare migration
 
-This experiment targets the isolated Cloudflare branch. The repository's `main` production deployment path continues to use the existing Node runtime and Shopify configuration. The spike uses only dummy Shopify credentials and forces the emergency stop. Its CI runs a local Workers runtime and the Cloudflare CLI dry run.
+The migration branch starts at `b5a04ac`, the current Render release. It packages that app for Cloudflare Workers. The staging Worker uses placeholder Shopify credentials and an active sending emergency stop. Render continues to serve the installed Shopify app and the scheduled campaign endpoint.
 
-The original `cf init` workflow first rejected the root workspace. After removal of the workspace marker in an experimental checkout, detection rejected React Router 7.18.2 because automatic setup requires 8.5.1 or later. This branch preserves React Router 7 by explicitly building React Router and packaging its SSR output and client assets with the Cloudflare Vite plugin. The plugin needs Vite 7 or 8, so the spike pins Vite 7. The Workers bundle selects React 18's Web Streams renderer and Prisma's generated WASM client. The database client is created inside each Worker request and the existing Shopify Prisma adapter is initialized lazily per request to avoid database calls during module initialization.
+The build preserves React Router 7.18.2 and uses the Cloudflare Vite plugin with Vite 7. The Workers bundle selects React 18's Web Streams renderer and Prisma's generated WASM client. Prisma and the Shopify session adapter initialize inside a Worker request.
+
+## Hosted verification
+
+On December 11, 2026, the Worker served the server-rendered landing page, emitted the React Router client entry, and served the client script and store mark. It returned `410` for an unauthenticated `/app` request, `404` for an unconfigured campaign endpoint, and `403` for an unsigned WhatsApp request. This staging version was uploaded through the Workers API with its static files packaged into a module. The CLI build emits native Workers Static Assets for authenticated CLI deployment. [Cloudflare staging Worker](https://bowchika-connect-staging.bowchika-global.workers.dev/)
+
+An isolated hosted probe used a read-only role on the empty `bowchika_cloudflare_smoke` database in Neon staging. A Neon HTTP query succeeded. Prisma interactive transactions failed with both direct Neon and direct node-postgres connections. The probe's public endpoint was disabled after testing. Hyperdrive is the next database path to verify with caching disabled for transactional and consent data.
 
 ## Reproduce locally
 
@@ -17,7 +23,14 @@ npm run test:cloudflare
 npx cf deploy --dry-run --prebuilt
 ```
 
-The smoke test exercises server-rendered HTML, React Router client assets, a public static asset and access guards in local `workerd`. It does not require Shopify, Neon or Cloudflare credentials. The deployment validation is a dry run. This experiment still needs embedded Shopify authorization and refresh against an isolated Shopify app, session persistence and interactive transactions against isolated PostgreSQL, real Workers CPU measurements, the scheduler and outbox, and a verified rollback. Cloudflare Cron and Queues are intentionally absent from the spike configuration while those checks are pending.
+The smoke test exercises rendering, client and static assets, and access guards in local `workerd`. The final command validates deployment packaging. Its output reports the compressed upload size and configured bindings.
+
+## Production cutover
+
+1. Verify Prisma transactions, session persistence and embedded Shopify authentication using the isolated test database and a Shopify test app. Measure authenticated request CPU and database usage against the current plan limits.
+2. Rehearse the Shopify app URL, OAuth callback and webhook configuration with sending disabled. Capture the current settings and verify the Neon backup and restore procedure.
+3. Confirm the current campaign scheduler and deployment endpoint. Coordinate the Shopify and Meta endpoint changes and transition the campaign scheduler with one sender enabled. Keep the Render deployment available for rollback.
+4. Check installed-app access, Neon session persistence, webhook delivery and scheduler health after switching. Roll back the endpoint configuration and restore the Render sender if acceptance checks fail.
 
 - [Cloudflare project builds](https://developers.cloudflare.com/cf/projects/)
 - [Cloudflare React Router guide](https://developers.cloudflare.com/workers/framework-guides/web-apps/react-router/)

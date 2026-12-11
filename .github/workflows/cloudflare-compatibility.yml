@@ -1,9 +1,7 @@
-name: Cloudflare compatibility spike (no deployment)
+name: Cloudflare app migration checks
 on:
   push:
-    branches: [migration/cloudflare-compatibility]
-  pull_request:
-    branches: [migration/cloudflare-compatibility]
+    branches: [migration/cloudflare-live-app]
   workflow_dispatch:
 permissions:
   contents: read
