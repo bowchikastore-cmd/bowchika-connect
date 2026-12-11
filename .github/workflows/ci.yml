@@ -45,6 +45,8 @@ jobs:
         run: npx vite-node app/whatsapp-safety.test.mjs
       - name: FASTRR capture and concurrent receipt tests
         run: npx vite-node app/fastrr-webhook.test.mjs
+      - name: FASTRR abandon-only capture and recovery preview
+        run: npx vite-node app/fastrr-recovery-preview.test.mjs
       - name: Shopify sync checkpoint tests
         run: npx vite-node app/shopify-sync.test.mjs
       - name: Incremental Shopify sync checkpoint tests
@@ -100,6 +102,8 @@ jobs:
         run: npm run typecheck
       - name: FASTRR capture and concurrent receipt tests
         run: npx vite-node app/fastrr-webhook.test.mjs
+      - name: FASTRR abandon-only capture and recovery preview
+        run: npx vite-node app/fastrr-recovery-preview.test.mjs
       - name: Shopify sync checkpoint tests against PostgreSQL
         run: npx vite-node app/shopify-sync.test.mjs
       - name: Build against PostgreSQL generated client

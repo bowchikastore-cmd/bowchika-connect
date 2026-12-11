@@ -21,10 +21,38 @@ On 2026-12-11 at 15:30:31 IST, FASTRR posted an Abandon Cart event with a 2,212-
 
 For a missing receipt, match the exact route and time in Render first. A recorded `401` points to the header or token, `415` to content type, and `503` to receipt storage. When the route has zero provider POSTs in the observed window, inspect the saved FASTRR registration, its activation state and any provider delivery trace before changing the receiver.
 
+## Abandon Cart recovery preview
+
+The staging receipt's keyed shape confirmed `cart_id`, `phone_number`, `checkout_url`, `currency`, `total_price`, `created_at`, `updated_at` and `items[].title`. The inspection used a time-limited credential and returned only recognized field names and JSON types. The earlier receipt contains no values that can be backfilled into a checkout. Confirm the provider URL format and `total_price` units with a controlled checkout before enabling those fields for live recovery.
+
+Set `FASTRR_ABANDON_CONTRACT_JSON` in an isolated deployment using the verified field names. This example uses receipt time as the abandonment time. It accepts a link for the Bowchika resume path only when the provider URL precisely matches that host, path and query parameter. Every other URL remains unavailable for recovery review. The expected resume path came from the approved template mirror and still needs a provider value to verify the match.
+
+```json
+{
+  "version": "fastrr-abandon-observed-v1",
+  "checkoutId": "/cart_id",
+  "phone": "/phone_number",
+  "phoneCountryCode": "91",
+  "currency": "/currency",
+  "itemTitle": "/items/0/title",
+  "recovery": {
+    "kind": "url",
+    "field": "/checkout_url",
+    "origin": "https://bowchika.in",
+    "path": "/",
+    "parameter": "cart-resume-id"
+  }
+}
+```
+
+The `/app/abandoned-checkouts` page uses Shopify Admin authentication and shop-scoped queries. It displays delivery receipts, mapped cart history, the configured timing and preview decisions. A checkout ID produces one durable three-step plan, with defaults of 30 minutes, 4 hours and 24 hours. New timing preferences apply to newly captured checkouts. The first snapshot and schedule survive delivery retries and out-of-order events. An operator can exclude a checkout or check due steps against the Shopify mirror and its WhatsApp suppression record. A missing safe recovery URL, uncertain or revoked consent, a later matching order, or an exclusion blocks preview eligibility. Downstream send-time verification and scheduling remain separate stage gates.
+
+The preview can use this draft first reminder after the required Meta template approval and live eligibility checks. Category **Marketing**. Body: “Hi {{1}}, you left {{2}} in your Bowchika cart. You can pick up where you left off.” The proposed button is “Resume checkout” and uses the verified recovery destination. The first reminder contains no coupon. Template submission and sending are pending approval.
+
 ## Verify and roll back
 
 1. Use the live staging service above. For a separate deployment, apply the additive Prisma migration to the isolated database, then deploy with the WhatsApp sending switches off and the emergency stop active. Confirm HTTP `404` for an unconfigured endpoint and `401` for a configured endpoint with an invalid token.
-2. Register the two webhook paths on the intended test hostname. Trigger Real Time and checkout abandonment through the provider using a synthetic customer, then record the provider delivery time and status. Verify receiver rows via the query below.
+2. Register the two webhook paths on the intended test hostname. Run a controlled synthetic abandoned checkout, then record the Abandon Cart delivery time and status. Verify receiver rows via the query below.
 3. Obtain redacted example request bodies and field definitions from FASTRR for both types. Preserve field names, data types, event discriminator, event timestamps and correlation identifiers as synthetic equivalents. Verify whether the provider includes an order/conversion event and how to generate a recovery link. Confirm consent evidence and currency units before normalizing or enabling recovery.
 4. To stop capture, disable the webhook registrations or remove the two route tokens. The migration has no changes to existing tables. Keep the receipt key and rows during application rollback so byte-identical deduplication can resume when this build is restored.
 

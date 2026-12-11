@@ -1,5 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import prisma from "./db.server";
+import { loadFastrrRecoveryContract, normalizeFastrrAbandonment } from "./fastrr-recovery-contract.server";
+import { saveFastrrRecoveryPreview } from "./fastrr-recovery-preview.server";
 
 const sourceSettings = {
   REAL_TIME: "FASTRR_REAL_TIME_WEBHOOK_TOKEN",
@@ -115,21 +117,37 @@ export async function captureFastrrWebhook(request: Request, source: Source) {
   const scope = `${shop}\0${source}\0`;
   const id = createHmac("sha256", key).update("receipt\0").update(scope).update(body).digest("hex");
 
+  const configuration = source === "ABANDON_CART" ? loadFastrrRecoveryContract() : null;
+  const normalized = configuration?.status === "ready" ?
+    normalizeFastrrAbandonment(payload, configuration.contract, { shop, id, receivedAt, key }) : null;
+  const normalizationStatus = configuration?.status === "ready"
+    ? normalized ? "CAPTURED_CHECKOUT" : "CHECKOUT_ID_OR_TIME_UNAVAILABLE"
+    : configuration?.status === "invalid" ? "INVALID_CONTRACT" : null;
+  const receiptUpdate = {
+    where: { id },
+    create: {
+      id,
+      shop,
+      source,
+      shapeJson: receiptShape(payload, key, scope),
+      payloadBytes: body.byteLength,
+      firstReceivedAt: receivedAt,
+      lastReceivedAt: receivedAt,
+      normalizationStatus,
+    },
+    update: {
+      deliveries: { increment: 1 }, lastReceivedAt: new Date(),
+      ...(normalizationStatus ? { normalizationStatus } : {}),
+    },
+    select: { id: true },
+  };
+
   try {
-    await prisma.fastrrWebhookReceipt.upsert({
-      where: { id },
-      create: {
-        id,
-        shop,
-        source,
-        shapeJson: receiptShape(payload, key, scope),
-        payloadBytes: body.byteLength,
-        firstReceivedAt: receivedAt,
-        lastReceivedAt: receivedAt,
-      },
-      update: { deliveries: { increment: 1 }, lastReceivedAt: new Date() },
-      select: { id: true },
-    });
+    if (normalized) {
+      await saveFastrrRecoveryPreview(receiptUpdate, normalized);
+    } else {
+      await prisma.fastrrWebhookReceipt.upsert(receiptUpdate);
+    }
   } catch {
     return errorResponse("Receipt storage unavailable", 503);
   }
