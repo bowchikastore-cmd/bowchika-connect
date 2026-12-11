@@ -1,8 +1,6 @@
-import { PassThrough } from "stream";
-import { renderToPipeableStream } from "react-dom/server";
-import { ServerRouter } from "react-router";
-import { createReadableStreamFromReadable } from "@react-router/node";
-import { type EntryContext } from "react-router";
+// React 18 selects its browser server renderer under Worker's module conditions.
+import * as serverRenderer from "react-dom/server";
+import { ServerRouter, type EntryContext } from "react-router";
 import { isbot } from "isbot";
 import { addDocumentResponseHeaders } from "./shopify.server";
 
@@ -15,43 +13,32 @@ export default async function handleRequest(
   reactRouterContext: EntryContext
 ) {
   addDocumentResponseHeaders(request, responseHeaders);
-  const userAgent = request.headers.get("user-agent");
-  const callbackName = isbot(userAgent ?? '')
-    ? "onAllReady"
-    : "onShellReady";
-
-  return new Promise((resolve, reject) => {
-    const { pipe, abort } = renderToPipeableStream(
-      <ServerRouter
-        context={reactRouterContext}
-        url={request.url}
-      />,
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), streamTimeout + 1000);
+  try {
+    const render = (serverRenderer as typeof serverRenderer & {
+      renderToReadableStream: (
+        element: React.ReactNode, options: { signal: AbortSignal; onError(error: unknown): void }
+      ) => Promise<ReadableStream & { allReady: Promise<void> }>;
+    }).renderToReadableStream;
+    const stream = await render(
+      <ServerRouter context={reactRouterContext} url={request.url} />,
       {
-        [callbackName]: () => {
-          const body = new PassThrough();
-          const stream = createReadableStreamFromReadable(body);
-
-          responseHeaders.set("Content-Type", "text/html");
-          resolve(
-            new Response(stream, {
-              headers: responseHeaders,
-              status: responseStatusCode,
-            })
-          );
-          pipe(body);
-        },
-        onShellError(error) {
-          reject(error);
-        },
+        signal: controller.signal,
         onError(error) {
           responseStatusCode = 500;
           console.error(error);
         },
       }
     );
-
-    // Automatically timeout the React renderer after 6 seconds, which ensures
-    // React has enough time to flush down the rejected boundary contents
-    setTimeout(abort, streamTimeout + 1000);
-  });
+    void stream.allReady.then(() => clearTimeout(timeout), () => clearTimeout(timeout));
+    if (isbot(request.headers.get("user-agent") ?? "")) await stream.allReady;
+    responseHeaders.set("Content-Type", "text/html");
+    return new Response(stream, { status: responseStatusCode, headers: responseHeaders });
+  } catch (error) {
+    clearTimeout(timeout);
+    throw error;
+  }
 }
+
+export { withRequestPrisma } from "./db.server";

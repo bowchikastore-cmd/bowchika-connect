@@ -1,30 +1,35 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { PrismaClient } from "@prisma/client";
+import { PrismaNeon } from "@prisma/adapter-neon";
 
-declare global {
-  // eslint-disable-next-line no-var
-  var prismaGlobal: PrismaClient | undefined;
-}
+const clients = new AsyncLocalStorage<{ client?: PrismaClient }>();
 
-if (process.env.NODE_ENV !== "production") {
-  const cachedClient = global.prismaGlobal;
-  const hasInboxDelegates =
-    typeof cachedClient?.whatsAppConversation !== "undefined" &&
-    typeof cachedClient.whatsAppMessage !== "undefined" &&
-    typeof cachedClient.whatsAppMessageStatusEvent !== "undefined" &&
-    typeof cachedClient.whatsAppWebhookVerification !== "undefined";
-
-  if (!hasInboxDelegates) {
-    if (cachedClient) {
-      void cachedClient
-        .$disconnect()
-        .catch(() =>
-          console.error("Failed to disconnect a stale Prisma client during refresh."),
-        );
-    }
-    global.prismaGlobal = new PrismaClient();
+export function getRequestPrisma() {
+  const request = clients.getStore();
+  if (!request) throw new Error("Prisma requires a Worker request context.");
+  if (!request.client) {
+    const connectionString = process.env.DATABASE_URL;
+    if (!connectionString) throw new Error("Worker database configuration is missing.");
+    request.client = new PrismaClient({ adapter: new PrismaNeon({ connectionString }) });
   }
+  return request.client;
 }
 
-const prisma = global.prismaGlobal ?? new PrismaClient();
+export function withRequestPrisma<T>(callback: () => Promise<T>) {
+  const request: { client?: PrismaClient } = {};
+  return clients.run(request, async () => {
+    try {
+      return await callback();
+    } finally {
+      await request.client?.$disconnect();
+    }
+  });
+}
 
-export default prisma;
+export default new Proxy({} as PrismaClient, {
+  get(_target, property) {
+    const client = getRequestPrisma();
+    const value = Reflect.get(client, property, client);
+    return typeof value === "function" ? value.bind(client) : value;
+  },
+});
