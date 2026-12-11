@@ -273,3 +273,61 @@ model WhatsAppDeliverySettings {
   lastWorkerAt DateTime?
   lastWorkerResult String?
 }
+
+model FastrrWebhookReceipt {
+  id              String   @id
+  shop            String
+  source          String
+  shapeJson       String
+  payloadBytes    Int
+  deliveries      Int      @default(1)
+  firstReceivedAt DateTime @default(now())
+  lastReceivedAt  DateTime @default(now())
+  normalizationStatus String?
+  recoveryLinkStatus String?
+
+  @@index([shop, source, lastReceivedAt])
+}
+
+model FastrrAbandonedCheckout {
+  id                  String   @id
+  shop                String
+  contractVersion     String
+  receiptId           String
+  phoneNumber         String?
+  recoveryUrl         String?
+  shopifyCustomerId   String?
+  currencyCode        String?
+  cartAmountMinor     Int?
+  itemTitle           String?
+  abandonedAt         DateTime
+  lastObservedAt      DateTime
+  excludedAt          DateTime?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+  steps               FastrrRecoveryPreviewStep[]
+
+  @@index([shop, abandonedAt, id])
+}
+
+model FastrrRecoveryPreviewStep {
+  id           String   @id @default(cuid())
+  shop         String
+  checkoutId   String
+  step         Int
+  dueAt        DateTime
+  decision     String   @default("PENDING")
+  reason       String?
+  reviewedAt   DateTime?
+  checkout     FastrrAbandonedCheckout @relation(fields: [checkoutId], references: [id], onDelete: Cascade)
+
+  @@unique([checkoutId, step])
+  @@index([shop, decision, dueAt])
+}
+
+model FastrrRecoveryPreviewSettings {
+  shop            String @id
+  firstMinutes    Int    @default(30)
+  secondMinutes   Int    @default(240)
+  thirdMinutes    Int    @default(1440)
+}
