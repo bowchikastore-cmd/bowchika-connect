@@ -28,7 +28,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
     prisma.fastrrWebhookReceipt.aggregate({ where: { shop, source }, _count: { _all: true }, _sum: { deliveries: true } }),
     prisma.fastrrWebhookReceipt.findMany({
       where: { shop, source }, orderBy: [{ lastReceivedAt: "desc" }, { id: "desc" }], take: 5,
-      select: { id: true, firstReceivedAt: true, lastReceivedAt: true, deliveries: true, payloadBytes: true, normalizationStatus: true },
+      select: { id: true, firstReceivedAt: true, lastReceivedAt: true, deliveries: true, payloadBytes: true, normalizationStatus: true, recoveryLinkStatus: true },
     }),
     prisma.fastrrAbandonedCheckout.findMany({
       where: { shop, ...cursor }, orderBy: [{ abandonedAt: "desc" }, { id: "desc" }], take: pageSize + 1,
@@ -101,6 +101,14 @@ const receiptLabels: Record<string, string> = {
   CAPTURED_CHECKOUT: "Mapped to a checkout",
   CHECKOUT_ID_OR_TIME_UNAVAILABLE: "Checkout ID or event time unavailable",
   INVALID_CONTRACT: "Mapping needs correction",
+};
+const recoveryLinkLabels: Record<string, string> = {
+  MISSING: "Recovery link missing",
+  INVALID_FORMAT: "Recovery link format rejected",
+  ORIGIN_MISMATCH: "Recovery link origin differs",
+  PATH_MISMATCH: "Recovery link path differs",
+  UNEXPECTED_PARAMETERS: "Recovery link has unexpected parameters",
+  INVALID_RESUME_ID: "Recovery code missing or invalid",
 };
 const timestamps = new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "medium", timeStyle: "short" });
 const money = new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR" });
@@ -180,7 +188,10 @@ export default function AbandonedCheckoutsPage() {
         <section style={panel} aria-labelledby="recent-abandon-receipts">
           <h2 id="recent-abandon-receipts" style={{ fontSize: 16, margin: 0 }}>Recent webhook receipts</h2>
           {data.latestReceipts.length ? <ul style={{ marginBottom: 0 }}>{data.latestReceipts.map(receipt => (
-            <li key={receipt.id}>{timestamps.format(new Date(receipt.firstReceivedAt))} IST · {receipt.payloadBytes.toLocaleString("en-IN")} bytes · {receipt.deliveries} {receipt.deliveries === 1 ? "delivery" : "deliveries"} · {receiptLabels[receipt.normalizationStatus ?? ""] ?? "Receipt only"}</li>
+            <li key={receipt.id}>
+              {timestamps.format(new Date(receipt.firstReceivedAt))} IST · {receipt.payloadBytes.toLocaleString("en-IN")} bytes · {receipt.deliveries} {receipt.deliveries === 1 ? "delivery" : "deliveries"} · {receiptLabels[receipt.normalizationStatus ?? ""] ?? "Receipt only"}
+              {receipt.recoveryLinkStatus && recoveryLinkLabels[receipt.recoveryLinkStatus] && ` · ${recoveryLinkLabels[receipt.recoveryLinkStatus]}`}
+            </li>
           ))}</ul> : <p>Waiting for the first Abandon Cart webhook.</p>}
         </section>
       </section>

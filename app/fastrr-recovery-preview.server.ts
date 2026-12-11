@@ -5,7 +5,10 @@ import type { NormalizedFastrrAbandonment } from "./fastrr-recovery-contract.ser
 export const recoveryPreviewDefaults = { firstMinutes: 30, secondMinutes: 240, thirdMinutes: 1440 };
 const previewStageMinutesLimit = 7 * 24 * 60;
 
-export async function saveFastrrRecoveryPreview(receipt: Prisma.FastrrWebhookReceiptUpsertArgs, event: NormalizedFastrrAbandonment) {
+export async function saveFastrrRecoveryPreview(
+  receipt: Prisma.FastrrWebhookReceiptUpsertArgs,
+  { recoveryLinkStatus, ...event }: NormalizedFastrrAbandonment,
+) {
   const timing = await prisma.fastrrRecoveryPreviewSettings.findUnique({ where: { shop: event.shop } }) ?? recoveryPreviewDefaults;
   const delays = [timing.firstMinutes, timing.secondMinutes, timing.thirdMinutes];
   const steps = delays.map((minutes, index) => ({
@@ -16,7 +19,11 @@ export async function saveFastrrRecoveryPreview(receipt: Prisma.FastrrWebhookRec
   // The nested create anchors the plan to the first saved cart. A batch transaction
   // leaves SQLite writers free of interleaved JavaScript callbacks while locks are held.
   await prisma.$transaction([
-    prisma.fastrrWebhookReceipt.upsert(receipt),
+    prisma.fastrrWebhookReceipt.upsert({
+      ...receipt,
+      create: { ...receipt.create, recoveryLinkStatus },
+      update: { ...receipt.update, recoveryLinkStatus },
+    }),
     prisma.fastrrAbandonedCheckout.upsert({
       where: { id: event.id },
       create: { ...event, steps: { createMany: { data: steps } } },

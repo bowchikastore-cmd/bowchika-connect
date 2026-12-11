@@ -60,16 +60,24 @@ try {
   const mapped = normalizeFastrrAbandonment(fixture, contract.contract, fakeReceipt);
   assert.equal(mapped.cartAmountMinor, 159950);
   assert.equal(mapped.recoveryUrl, checkoutUrl);
+  assert.equal(mapped.recoveryLinkStatus, "VALIDATED");
   assert.equal(mapped.phoneNumber, expectedPhone);
   assert.equal(mapped.id.length, 64);
   assert.equal(normalizeFastrrAbandonment({ ...fixture, cart_id: "gid://shopify/Cart/opaque?key=abc" }, contract.contract, fakeReceipt).id.length, 64);
   assert.equal(normalizeFastrrAbandonment({ ...fixture, phone_number: "9000000000" }, contract.contract, fakeReceipt).phoneNumber, "+919000000000");
-  for (const badLink of [
-    "https://checkout.example.invalid.evil.invalid/?cart-resume-id=verification-123",
-    "https://checkout.example.invalid/a?cart-resume-id=verification-123",
-    `${checkoutUrl}&next=https://example.invalid`, `${checkoutUrl}#fragment`, `${checkoutUrl}&cart-resume-id=second`,
-    "https://user@checkout.example.invalid/?cart-resume-id=verification-123",
-  ]) assert.equal(normalizeFastrrAbandonment({ ...fixture, checkout_url: badLink }, contract.contract, fakeReceipt).recoveryUrl, null);
+  for (const [badLink, reason] of [
+    [null, "MISSING"],
+    ["https://checkout.example.invalid.evil.invalid/?cart-resume-id=verification-123", "ORIGIN_MISMATCH"],
+    ["https://checkout.example.invalid/a?cart-resume-id=verification-123", "PATH_MISMATCH"],
+    [`${checkoutUrl}&next=https://example.invalid`, "UNEXPECTED_PARAMETERS"],
+    [`${checkoutUrl}#fragment`, "INVALID_FORMAT"],
+    [`${checkoutUrl}&cart-resume-id=second`, "INVALID_RESUME_ID"],
+    ["https://user@checkout.example.invalid/?cart-resume-id=verification-123", "INVALID_FORMAT"],
+  ]) {
+    const rejected = normalizeFastrrAbandonment({ ...fixture, checkout_url: badLink }, contract.contract, fakeReceipt);
+    assert.equal(rejected.recoveryUrl, null);
+    assert.equal(rejected.recoveryLinkStatus, reason);
+  }
   assert.ok(!JSON.stringify(mapped).includes(fixture.otp));
   assert.ok(!JSON.stringify(mapped).includes(fixture.email));
   assert.ok(!JSON.stringify(mapped).includes(fixture.billing_address.street));
@@ -87,6 +95,7 @@ try {
   const duplicates = await Promise.all(Array.from({ length: 8 }, () => post(fixture)));
   for (const duplicate of duplicates) assert.equal(duplicate.status, 200);
   assert.equal((await post({ ...fixture, fixture_abandoned_at: "2025-12-31T03:00:00Z", checkout_url: null })).status, 200);
+  assert.equal(await prisma.fastrrWebhookReceipt.count({ where: { shop, recoveryLinkStatus: "MISSING" } }), 1);
   const checkout = await prisma.fastrrAbandonedCheckout.findUniqueOrThrow({ where: { id: mapped.id } });
   assert.equal(checkout.recoveryUrl, checkoutUrl);
   const steps = await prisma.fastrrRecoveryPreviewStep.findMany({ where: { shop }, orderBy: { step: "asc" } });

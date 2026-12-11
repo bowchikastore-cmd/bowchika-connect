@@ -105,20 +105,34 @@ function phoneNumber(value: unknown, callingCode: string | undefined) {
   return null;
 }
 
-function safeRecoveryUrl(contract: RecoveryContract["recovery"], payload: unknown) {
-  if (!contract) return null;
+type RecoveryLinkStatus = "NOT_CONFIGURED" | "MISSING" | "INVALID_FORMAT" | "ORIGIN_MISMATCH" |
+  "PATH_MISMATCH" | "UNEXPECTED_PARAMETERS" | "INVALID_RESUME_ID" | "VALIDATED";
+
+function inspectRecoveryLink(contract: RecoveryContract["recovery"], payload: unknown): {
+  recoveryUrl: string | null;
+  recoveryLinkStatus: RecoveryLinkStatus;
+} {
+  const unavailable = (recoveryLinkStatus: Exclude<RecoveryLinkStatus, "VALIDATED">) => ({ recoveryUrl: null, recoveryLinkStatus });
+  if (!contract) return unavailable("NOT_CONFIGURED");
   const raw = readField(payload, contract.field);
-  if (typeof raw !== "string" || !raw || raw.length > 1024 || /[\s\\]/.test(raw)) return null;
+  if (raw == null || raw === "") return unavailable("MISSING");
+  if (typeof raw !== "string" || raw.length > 1024 || /[\s\\]/.test(raw)) return unavailable("INVALID_FORMAT");
   try {
     const url = contract.kind === "url" ? new URL(raw) : new URL(contract.path, contract.origin);
-    if (url.origin !== contract.origin || url.pathname !== contract.path || url.username || url.password || url.hash) return null;
+    if (url.username || url.password || url.hash) return unavailable("INVALID_FORMAT");
+    if (url.origin !== contract.origin) return unavailable("ORIGIN_MISMATCH");
+    if (url.pathname !== contract.path) return unavailable("PATH_MISMATCH");
     const value = contract.kind === "id" ? raw : url.searchParams.get(contract.parameter);
-    if (contract.kind === "url" && [...url.searchParams.keys()].some(key => key !== contract.parameter)) return null;
-    if (!value || !identifier.test(value) || url.searchParams.getAll(contract.parameter).length > 1) return null;
+    if (contract.kind === "url" && [...url.searchParams.keys()].some(key => key !== contract.parameter)) {
+      return unavailable("UNEXPECTED_PARAMETERS");
+    }
+    if (!value || !identifier.test(value) || url.searchParams.getAll(contract.parameter).length > 1) {
+      return unavailable("INVALID_RESUME_ID");
+    }
     url.searchParams.set(contract.parameter, value);
-    return url.toString();
+    return { recoveryUrl: url.toString(), recoveryLinkStatus: "VALIDATED" };
   } catch {
-    return null;
+    return unavailable("INVALID_FORMAT");
   }
 }
 
@@ -156,7 +170,7 @@ export function normalizeFastrrAbandonment(payload: unknown, contract: RecoveryC
     receiptId: receipt.id,
     phoneNumber: phoneNumber(readField(payload, contract.phone), contract.phoneCountryCode),
     shopifyCustomerId: typeof customer === "string" && /^gid:\/\/shopify\/Customer\/[1-9]\d{0,19}$/.test(customer) ? customer : null,
-    recoveryUrl: safeRecoveryUrl(contract.recovery, payload),
+    ...inspectRecoveryLink(contract.recovery, payload),
     currencyCode,
     cartAmountMinor: amountMinor(readField(payload, contract.amount), contract.amountUnit, currencyCode),
     itemTitle: typeof item === "string" ? item.trim().replace(/[\p{Cc}\p{Cf}]/gu, " ").slice(0, 200) || null : null,
