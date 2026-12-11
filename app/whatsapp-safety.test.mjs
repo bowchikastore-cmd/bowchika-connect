@@ -769,6 +769,59 @@ try {
     }
   });
 
+  await check("campaign worker finalizes recovered recipients without resending or starving due campaigns", async () => {
+    const originalFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls += 1;
+      throw new Error("This recovery test must not call the provider");
+    };
+    const old = new Date(Date.now() - 60 * 60 * 1000);
+    const future = new Date(Date.now() + 60 * 60 * 1000);
+    const createCampaign = (name, recipientStatus, recipientFields = {}, campaignFields = {}) =>
+      prisma.whatsAppCampaign.create({
+        data: {
+          shop, name, templateId: "local-test-template", templateName: "local_test",
+          templateLanguage: "en_US", templateComponents: "[]", audienceCount: 1,
+          status: "SENDING", createdAt: old,
+          ...campaignFields,
+          recipients: { create: { shop, phoneNumber: recipient, status: recipientStatus, ...recipientFields } },
+        },
+        include: { recipients: true },
+      });
+    try {
+      await prisma.whatsAppDeliverySettings.upsert({
+        where: { shop },
+        create: { shop, masterEnabled: true, campaignEnabled: true, inboxEnabled: false },
+        update: { masterEnabled: true, campaignEnabled: true, inboxEnabled: false },
+      });
+      // Three delayed retries used to fill all three campaign slots.
+      for (let i = 0; i < 3; i++) {
+        await createCampaign("Delayed retry " + i, "QUEUED", { nextAttemptAt: future }, { createdAt: new Date(old.getTime() - 1000 * (i + 1)) });
+      }
+      const recovered = await createCampaign("Interrupted send", "PROCESSING", { attempts: 1, updatedAt: old });
+      const terminal = await createCampaign("Last recipient already sent", "SENT");
+      const scheduled = await createCampaign("Not due", "QUEUED", {}, { status: "SCHEDULED", scheduledAt: future });
+      const response = await campaignWorkerAction({
+        request: new Request("https://local.test/api/campaign-worker", {
+          method: "POST", headers: { Authorization: "Bearer " + process.env.CAMPAIGN_WORKER_SECRET },
+        }),
+      });
+      assert.equal(response.status, 200);
+      assert.equal((await response.json()).ok, true);
+      assert.equal((await prisma.whatsAppCampaign.findUniqueOrThrow({ where: { id: recovered.id } })).status, "NEEDS_REVIEW");
+      assert.equal((await prisma.whatsAppCampaignRecipient.findUniqueOrThrow({ where: { id: recovered.recipients[0].id } })).status, "NEEDS_REVIEW");
+      assert.equal((await prisma.whatsAppCampaign.findUniqueOrThrow({ where: { id: terminal.id } })).status, "COMPLETED");
+      assert.equal((await prisma.whatsAppCampaign.findUniqueOrThrow({ where: { id: scheduled.id } })).status, "SCHEDULED");
+      assert.equal(await prisma.whatsAppCampaignRecipient.count({ where: { shop, status: "QUEUED" } }), 4);
+      assert.equal(calls, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+      await prisma.whatsAppCampaign.deleteMany({ where: { shop } });
+      await prisma.whatsAppDeliverySettings.deleteMany({ where: { shop } });
+    }
+  });
+
   assert.equal(process.env.WHATSAPP_TEST_SENDING_ENABLED, "false");
   assert.equal(process.env.WHATSAPP_LIVE_SENDING_ENABLED, "false");
   console.log(`Passed ${checked.length} safe local WhatsApp checks; no Meta message send was attempted.`);
