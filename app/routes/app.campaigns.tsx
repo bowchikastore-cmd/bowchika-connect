@@ -1694,7 +1694,7 @@ export default function CampaignCenter() {
   }, [syncState, syncData, submitSync]);
 
   const fields = [{label:"Customer first name",value:"firstName"},{label:"Customer last name",value:"lastName"},{label:"Customer full name",value:"name"},{label:"Customer email",value:"email"},{label:"Customer phone",value:"phone"},{label:"Recent order date",value:"latestOrder.orderDate"},{label:"Latest order number",value:"latestOrder.orderName"},{label:"Latest order total",value:"latestOrder.totalPrice"},{label:"Product name (latest order)",value:"latestOrder.productName"},{label:"Order count",value:"numberOfOrders"},{label:"Total spend",value:"amountSpent"},{label:"Custom text",value:"custom"}];
-  const style = {padding:10,border:"1px solid #d0d5dd",borderRadius:8,background:"white",color:"#222"} as const;
+  const style = {padding:10,border:"1px solid var(--bc-border)",borderRadius:8,background:"white",color:"#222"} as const;
   const inputStyle = { ...style, width: "100%", boxSizing: "border-box" as const };
   const nextPageParams = new URLSearchParams({
     q: data.filters.search,
@@ -1708,7 +1708,7 @@ export default function CampaignCenter() {
   });
   if (data.nextCursor) nextPageParams.set("cursor", data.nextCursor);
 
-  return <s-page heading="Customer & Campaign Center"><div style={{maxWidth:1400,margin:"0 auto",padding:20,color:"var(--bc-text, #222)"}}>
+  return <s-page inlineSize="large" heading="Customer & Campaign Center"><div style={{width:"100%",minWidth:0,boxSizing:"border-box",padding:12,color:"var(--bc-text, #222)"}}>
     <h1>Shopify customers → WhatsApp campaigns</h1>
     <p>Synced customer and order records, full-store search, bulk selection, approved template mapping and scheduled campaign drafts.</p>
     <syncFetcher.Form method="post" onSubmit={() => { autoSyncContinuation.current = null; }} style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap",marginBottom:16}}>
@@ -1725,16 +1725,16 @@ export default function CampaignCenter() {
     </syncFetcher.Form>
     {templateSyncFetcher.data?.message && <p role="status">{templateSyncFetcher.data.message}</p>}
     {templateSyncFetcher.data?.error && <p role="alert" style={{color:"#b42318"}}>{templateSyncFetcher.data.error}</p>}
-    <p style={{fontSize:13,color:"#667085",marginTop:0}}>Use incremental sync for normal daily updates. It checks Shopify customers and orders changed since the previous completed sync, with a 24-hour overlap to catch late updates safely; records are upserted by Shopify ID. A full sync is only for initial setup or deliberate reconciliation. Shopify exposes only the default recent 60-day order window unless the app receives read_all_orders approval.</p>
-    <div style={{padding:14,border:"1px solid #d0d5dd",borderRadius:8,margin:"16px 0",background:"white"}}>
+    <p style={{fontSize:13,color:"var(--bc-muted)",marginTop:0}}>Use incremental sync for normal daily updates. It checks Shopify customers and orders changed since the previous completed sync, with a 24-hour overlap to catch late updates safely; records are upserted by Shopify ID. A full sync is only for initial setup or deliberate reconciliation. Shopify exposes only the default recent 60-day order window unless the app receives read_all_orders approval.</p>
+    <div style={{padding:14,border:"1px solid var(--bc-border)",borderRadius:8,margin:"16px 0",background:"white"}}>
       <h2 style={{marginTop:0}}>Import historical Shopify orders</h2>
-      <p style={{fontSize:13,color:"#667085"}}>Upload the Shopify Orders CSV export. Bowchika Connect groups line items by Shopify order ID, matches customers by unique email/phone, and keeps existing API orders instead of duplicating or overwriting them. Unmatched orders are still stored, but remain unlinked until they can be matched.</p>
+      <p style={{fontSize:13,color:"var(--bc-muted)"}}>Upload the Shopify Orders CSV export. Bowchika Connect groups line items by Shopify order ID, matches customers by unique email/phone, and keeps existing API orders instead of duplicating or overwriting them. Unmatched orders are still stored, but remain unlinked until they can be matched.</p>
       <importFetcher.Form method="post" encType="multipart/form-data" style={{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap"}}>
         <input type="file" name="csvFile" accept=".csv,text/csv" required onChange={event=>{const selectedFile=event.currentTarget.files?.[0];setCsvFileKey(selectedFile?selectedFile.name+":"+selectedFile.size:"");}}/>
         <button type="submit" name="intent" value="preview-csv" style={style} disabled={importFetcher.state!=="idle"}>Preview CSV</button>
         {importFetcher.data?.importPreview && (importFetcher.data.importPreview.fileName+":"+importFetcher.data.importPreview.fileSize)===csvFileKey && <button type="submit" name="intent" value="import-csv" style={{...style,background:"#155eef",color:"white"}} disabled={importFetcher.state!=="idle" || importFetcher.data.importPreview.newOrders===0}>Confirm import {importFetcher.data.importPreview.newOrders.toLocaleString("en-IN")} new orders</button>}
       </importFetcher.Form>
-      {importFetcher.data?.importPreview && (importFetcher.data.importPreview.fileName+":"+importFetcher.data.importPreview.fileSize)===csvFileKey && <div role="status" style={{marginTop:12,padding:12,background:"#f2f4f7",borderRadius:8}}>
+      {importFetcher.data?.importPreview && (importFetcher.data.importPreview.fileName+":"+importFetcher.data.importPreview.fileSize)===csvFileKey && <div role="status" style={{marginTop:12,padding:12,background:"var(--bc-surface-muted)",borderRadius:8}}>
         <strong>Import preview</strong>
         <p style={{margin:"6px 0"}}>{importFetcher.data.importPreview.orders.toLocaleString("en-IN")} unique orders · {importFetcher.data.importPreview.lineItems.toLocaleString("en-IN")} line items · {importFetcher.data.importPreview.sourceRows.toLocaleString("en-IN")} CSV rows</p>
         <p style={{margin:"6px 0"}}>{importFetcher.data.importPreview.duplicates.toLocaleString("en-IN")} already in Bowchika Connect · {importFetcher.data.importPreview.newOrders.toLocaleString("en-IN")} new orders</p>
@@ -1742,13 +1742,13 @@ export default function CampaignCenter() {
       </div>}
       {importFetcher.data?.error && <p role="alert" style={{color:"#b42318"}}>{importFetcher.data.error}</p>}
       {importFetcher.data?.success && <p role="status">{importFetcher.data.success}</p>}
-      {importFetcher.data?.importStats && <p style={{fontSize:13,color:"#667085"}}>Imported line items: {importFetcher.data.importStats.importedLineItems.toLocaleString("en-IN")} · Existing orders linked: {importFetcher.data.importStats.linkedExistingOrders.toLocaleString("en-IN")} · Unmatched new orders: {importFetcher.data.importStats.unmatchedOrders.toLocaleString("en-IN")}</p>}
+      {importFetcher.data?.importStats && <p style={{fontSize:13,color:"var(--bc-muted)"}}>Imported line items: {importFetcher.data.importStats.importedLineItems.toLocaleString("en-IN")} · Existing orders linked: {importFetcher.data.importStats.linkedExistingOrders.toLocaleString("en-IN")} · Unmatched new orders: {importFetcher.data.importStats.unmatchedOrders.toLocaleString("en-IN")}</p>}
     </div>
 
     {(syncFetcher.data?.message || data.syncJob) && <p role="status">{syncFetcher.data?.message || ("Last sync: " + data.syncJob?.status + " · " + (data.syncJob?.customersProcessed ?? 0).toLocaleString("en-IN") + " customers · " + (data.syncJob?.ordersProcessed ?? 0).toLocaleString("en-IN") + " orders")}</p>}
     {syncFetcher.data?.error && <p role="alert" style={{color:"#b42318"}}>{syncFetcher.data.error}</p>}
     {data.syncJob?.lastError && !syncFetcher.data?.error && <p role="alert" style={{color:"#b42318"}}>{data.syncJob.lastError}</p>}{typeof fetcher.data?.success === "string" && <p role="status">{fetcher.data.success}</p>}{fetcher.data?.error && <p role="alert" style={{color:"#b42318"}}>{fetcher.data.error}</p>}
-    <Form method="get" style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(180px,1fr))",gap:10,marginBottom:16,padding:14,border:"1px solid #d0d5dd",borderRadius:8,background:"white"}}>
+    <Form method="get" style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(180px,1fr))",gap:10,marginBottom:16,padding:14,border:"1px solid var(--bc-border)",borderRadius:8,background:"white"}}>
       <div style={{gridColumn:"1 / -1"}}><AudienceAutocompleteField kind="customer" label="Search customers" name="q" value={query} onChange={setQuery} placeholder="Name, email, phone or order number" inputStyle={inputStyle}/></div>
       <label>Minimum orders<input name="minOrders" type="number" min="0" value={minOrders} onChange={e=>setMinOrders(e.target.value)} placeholder="e.g. 2" style={{...inputStyle,marginTop:6}}/></label>
       <label>Maximum orders<input name="maxOrders" type="number" min="0" value={maxOrders} onChange={e=>setMaxOrders(e.target.value)} placeholder="Any" style={{...inputStyle,marginTop:6}}/></label>
@@ -1761,27 +1761,27 @@ export default function CampaignCenter() {
       <label style={{display:"flex",gap:8,alignItems:"center"}}><input type="checkbox" checked={orderedOnly} onChange={e=>setOrderedOnly(e.target.checked)}/> Customers who have ordered</label>
       <input type="hidden" name="ordered" value={String(orderedOnly)}/>
       <div style={{display:"flex",gap:8,alignItems:"end"}}><button type="submit" style={{...style,background:"#155eef",color:"white"}} disabled={navigation.state !== "idle"}>{navigation.state === "idle" ? "Apply filters" : "Applying…"}</button><Link to="/app/campaigns" onClick={()=>{setQuery("");setOrderedOnly(true);setMinOrders("");setMaxOrders("");setMinSpend("");setLastOrderDays("");setProductQuery("");setCollectionQuery("");setSelected([]);setSelectAllMatching(false);}} style={{...style,textDecoration:"none"}}>Clear filters</Link></div>
-      <div style={{gridColumn:"1 / -1",fontSize:12,color:"#667085"}}>Product and collection filters use synced Shopify line-item IDs, titles and collections. Partial matches ignore uppercase/lowercase. Orders available through Shopify&apos;s standard access or the historic CSV data are included where their line-item details support the selected filter.</div>
+      <div style={{gridColumn:"1 / -1",fontSize:12,color:"var(--bc-muted)"}}>Product and collection filters use synced Shopify line-item IDs, titles and collections. Partial matches ignore uppercase/lowercase. Orders available through Shopify&apos;s standard access or the historic CSV data are included where their line-item details support the selected filter.</div>
     </Form>
     <fetcher.Form method="post" onSubmit={e=>{if(!window.confirm("Save a campaign for the selected audience? Only recipients with verified WhatsApp opt-in are eligible.")){e.preventDefault();return;}}}>
       <input type="hidden" name="intent" value="create-campaign"/><input type="hidden" name="scheduleOffsetMinutes" value={String(new Date().getTimezoneOffset())}/><input type="hidden" name="selectAllMatching" value={String(selectAllMatching)}/><input type="hidden" name="audienceSearch" value={query}/><input type="hidden" name="orderedOnly" value={String(orderedOnly)}/>
       <input type="hidden" name="minOrders" value={minOrders}/><input type="hidden" name="maxOrders" value={maxOrders}/><input type="hidden" name="minSpend" value={minSpend}/><input type="hidden" name="lastOrderDays" value={lastOrderDays}/><input type="hidden" name="productQuery" value={productQuery}/><input type="hidden" name="collectionQuery" value={collectionQuery}/>
       {selected.map(id=><input key={id} type="hidden" name="customerId" value={id}/>)}
-      <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center",marginBottom:10}}><button type="button" style={style} onClick={()=>{setSelected(data.customers.map(c=>c.id));setSelectAllMatching(true)}}>Select all matching ({data.customerCount} customers)</button><span style={{fontSize:13,color:"#667085"}}>{data.eligibleCount} Shopify WhatsApp subscribers</span><button type="button" style={style} onClick={()=>{setSelected([]);setSelectAllMatching(false)}}>Clear selection</button><strong>{selected.length} selected</strong></div>
+      <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center",marginBottom:10}}><button type="button" style={style} onClick={()=>{setSelected(data.customers.map(c=>c.id));setSelectAllMatching(true)}}>Select all matching ({data.customerCount} customers)</button><span style={{fontSize:13,color:"var(--bc-muted)"}}>{data.eligibleCount} Shopify WhatsApp subscribers</span><button type="button" style={style} onClick={()=>{setSelected([]);setSelectAllMatching(false)}}>Clear selection</button><strong>{selected.length} selected</strong></div>
       {data.nextCursor && <div style={{display:"flex",justifyContent:"flex-end",marginBottom:10}}><a href={`?${nextPageParams.toString()}`} style={{...style,textDecoration:"none"}}>Next 50 customers →</a></div>}
-      <div style={{overflowX:"auto",border:"1px solid #d0d5dd",borderRadius:8,marginBottom:20}}><table style={{borderCollapse:"collapse",width:"100%",minWidth:900}}><thead><tr>{["Select","Customer","Email","Phone","Orders","Latest order","WhatsApp consent"].map(x=><th key={x} style={{padding:10,textAlign:"left",background:"#f2f4f7"}}>{x}</th>)}</tr></thead><tbody>{data.customers.map(c=><tr key={c.id} style={{borderTop:"1px solid #eaecf0"}}><td style={{padding:10}}><input type="checkbox" checked={selected.includes(c.id)} onChange={e=>{setSelectAllMatching(false);setSelected(old=>e.target.checked?[...new Set([...old,c.id])]:old.filter(id=>id!==c.id))}}/></td><td style={{padding:10}}>{[c.firstName,c.lastName].filter(Boolean).join(" ")||"Unnamed"}</td><td style={{padding:10}}>{c.email||"—"}</td><td style={{padding:10}}>{c.phone||"—"}</td><td style={{padding:10}}>{c.numberOfOrders}</td><td style={{padding:10}}>{c.latestOrder?.orderName||"—"}</td><td style={{padding:10}}><strong>{c.whatsappOptOutAt ? "Suppressed" : c.whatsappConsentState}</strong><div style={{fontSize:12,color:"#667085"}}>{c.whatsappConsentUpdatedAt ? new Date(c.whatsappConsentUpdatedAt).toLocaleDateString("en-IN") : "No Shopify consent record"}</div></td></tr>)}</tbody></table></div>
+      <div style={{overflowX:"auto",border:"1px solid var(--bc-border)",borderRadius:8,marginBottom:20}}><table style={{borderCollapse:"collapse",width:"100%",minWidth:900}}><thead><tr>{["Select","Customer","Email","Phone","Orders","Latest order","WhatsApp consent"].map(x=><th key={x} style={{padding:10,textAlign:"left",background:"var(--bc-surface-muted)"}}>{x}</th>)}</tr></thead><tbody>{data.customers.map(c=><tr key={c.id} style={{borderTop:"1px solid var(--bc-border)"}}><td style={{padding:10}}><input type="checkbox" checked={selected.includes(c.id)} onChange={e=>{setSelectAllMatching(false);setSelected(old=>e.target.checked?[...new Set([...old,c.id])]:old.filter(id=>id!==c.id))}}/></td><td style={{padding:10}}>{[c.firstName,c.lastName].filter(Boolean).join(" ")||"Unnamed"}</td><td style={{padding:10}}>{c.email||"—"}</td><td style={{padding:10}}>{c.phone||"—"}</td><td style={{padding:10}}>{c.numberOfOrders}</td><td style={{padding:10}}>{c.latestOrder?.orderName||"—"}</td><td style={{padding:10}}><strong>{c.whatsappOptOutAt ? "Suppressed" : c.whatsappConsentState}</strong><div style={{fontSize:12,color:"var(--bc-muted)"}}>{c.whatsappConsentUpdatedAt ? new Date(c.whatsappConsentUpdatedAt).toLocaleDateString("en-IN") : "No Shopify consent record"}</div></td></tr>)}</tbody></table></div>
       <h2>Create campaign</h2><div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(260px,1fr))",gap:12}}>
       <label>Campaign name<input name="name" value={name} onChange={e=>setName(e.target.value)} style={{...style,width:"100%",marginTop:6}}/></label>
       <label>Approved template<select name="templateId" value={chosenTemplate} onChange={e=>{setChosenTemplate(e.target.value);setVariableMapping({});setCustomMapping({});}} style={{...style,width:"100%",marginTop:6}}>{data.templates.map(t=><option key={t.id} value={t.id}>{t.name} · {t.language}</option>)}</select></label>
       <label>Schedule (blank = queue now)<input type="datetime-local" name="scheduledAt" value={scheduledAt} onChange={e=>setScheduledAt(e.target.value)} style={{...style,width:"100%",marginTop:6}}/></label>
       {requirements?.header?.format==="IMAGE"&&<div style={{display:"grid",gap:8}}>
         <label>Image header<input name="mediaUrl" value={mediaUrl} onChange={e=>setMediaUrl(e.target.value)} placeholder="Paste a public HTTPS image URL" style={{...inputStyle,marginTop:6}}/></label>
-        <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}><button type="button" style={style} onClick={pickShopifyImage} disabled={imagePickerBusy || imageFetcher.state!=="idle"}>{imagePickerBusy || imageFetcher.state!=="idle" ? "Opening Shopify Files…" : "Choose from Shopify Files"}</button><small style={{color:"#667085"}}>Uses your store&apos;s native Files picker</small></div>
+        <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}><button type="button" style={style} onClick={pickShopifyImage} disabled={imagePickerBusy || imageFetcher.state!=="idle"}>{imagePickerBusy || imageFetcher.state!=="idle" ? "Opening Shopify Files…" : "Choose from Shopify Files"}</button><small style={{color:"var(--bc-muted)"}}>Uses your store&apos;s native Files picker</small></div>
         {imagePickerError && <p role="alert" style={{color:"#b42318",margin:0}}>{imagePickerError}</p>}
       </div>}
       </div>
       {requirements?.unsupported&&<p style={{color:"#b42318"}}>Current sender does not support this template: {requirements.unsupported}</p>}
-      {requirements&&<div style={{marginTop:16,padding:14,border:"1px solid #d0d5dd",borderRadius:8}}>
+      {requirements&&<div style={{marginTop:16,padding:14,border:"1px solid var(--bc-border)",borderRadius:8}}>
         <h3>Choose what each variable means</h3>
         <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(300px,1fr))",gap:12}}>
           <div>{[...(requirements.header?.format==="TEXT"?requirements.header.variables:[]).map(v=>({section:"header",key:v.key,label:"Header "+v.label})),...requirements.bodyVariables.map(v=>({section:"body",key:v.key,label:"Body "+v.label})),...requirements.buttons.flatMap(b=>b.variables.map(v=>({section:"button"+b.index,key:v.key,label:b.label+" "+v.label})))].map(v=><div key={v.section+v.key} style={{display:"grid",gridTemplateColumns:"110px 1fr",gap:8,alignItems:"center",margin:"8px 0"}}>
@@ -1791,7 +1791,7 @@ export default function CampaignCenter() {
               </select>
               <input name={"custom_"+v.section+"."+v.key} value={customMapping[v.section+"."+v.key] || ""} onChange={e=>setCustomMapping(old=>({...old,[v.section+"."+v.key]:e.target.value}))} placeholder="Custom text if selected" style={inputStyle}/>
             </div></div>)}</div>
-          <aside style={{border:"1px solid #d0d5dd",borderRadius:12,background:"#f2f4f7",padding:12,alignSelf:"start",position:"sticky",top:16}}>
+          <aside style={{border:"1px solid var(--bc-border)",borderRadius:12,background:"var(--bc-surface-muted)",padding:12,alignSelf:"start",position:"sticky",top:16}}>
             <strong>WhatsApp message preview</strong>
             <label style={{display:"grid",gap:6,marginTop:10}}>Preview with Shopify customer
               <select value={previewCustomer?.id ?? ""} onChange={event=>setPreviewCustomerId(event.target.value)} style={inputStyle} disabled={data.customers.length===0}>
@@ -1800,13 +1800,13 @@ export default function CampaignCenter() {
               </select>
             </label>
             <div style={{marginTop:12,background:"white",borderRadius:12,padding:12,boxShadow:"0 1px 3px #00000012",minHeight:150}}>
-              {requirements.header?.format==="IMAGE" && (mediaUrl ? <img src={mediaUrl} alt={imageAlt || "WhatsApp template header"} style={{width:"100%",borderRadius:8,marginBottom:8,maxHeight:180,objectFit:"cover"}}/> : <div style={{background:"#e5e7eb",padding:28,borderRadius:8,textAlign:"center",color:"#667085",marginBottom:8}}>Image header preview</div>)}
+              {requirements.header?.format==="IMAGE" && (mediaUrl ? <img src={mediaUrl} alt={imageAlt || "WhatsApp template header"} style={{width:"100%",borderRadius:8,marginBottom:8,maxHeight:180,objectFit:"cover"}}/> : <div style={{background:"#e5e7eb",padding:28,borderRadius:8,textAlign:"center",color:"var(--bc-muted)",marginBottom:8}}>Image header preview</div>)}
               {previewHeader && <strong style={{display:"block",marginBottom:8}}>{previewHeader}</strong>}
               <p style={{whiteSpace:"pre-wrap",margin:"0 0 8px"}}>{previewBody || "Your approved template body will appear here."}</p>
-              {requirements.footerText && <small style={{color:"#667085"}}>{requirements.footerText}</small>}
-              {requirements.previewButtons.length>0 && <div style={{borderTop:"1px solid #eaecf0",marginTop:10,paddingTop:8,display:"grid",gap:6}}>{requirements.previewButtons.map((button,i)=><div key={i} style={{color:"#1677c8",textAlign:"center",fontWeight:600,fontSize:13}}>{button.label}</div>)}</div>}
+              {requirements.footerText && <small style={{color:"var(--bc-muted)"}}>{requirements.footerText}</small>}
+              {requirements.previewButtons.length>0 && <div style={{borderTop:"1px solid var(--bc-border)",marginTop:10,paddingTop:8,display:"grid",gap:6}}>{requirements.previewButtons.map((button,i)=><div key={i} style={{color:"#1677c8",textAlign:"center",fontWeight:600,fontSize:13}}>{button.label}</div>)}</div>}
             </div>
-            <p style={{fontSize:12,color:"#667085",marginBottom:0}}>{previewCustomer ? "Preview uses this real Shopify customer. Each campaign recipient receives their own mapped Shopify fields." : "No synced Shopify customer is available for preview. Sync customers to see a real example."}</p>
+            <p style={{fontSize:12,color:"var(--bc-muted)",marginBottom:0}}>{previewCustomer ? "Preview uses this real Shopify customer. Each campaign recipient receives their own mapped Shopify fields." : "No synced Shopify customer is available for preview. Sync customers to see a real example."}</p>
           </aside>
         </div>
       </div>}
@@ -1815,9 +1815,9 @@ export default function CampaignCenter() {
     {controlFetcher.data?.success && <p role="status" style={{color:"#067647"}}>{controlFetcher.data.success}</p>}
     {controlFetcher.data?.error && <p role="alert" style={{color:"#b42318"}}>{controlFetcher.data.error}</p>}
     <h2 style={{marginTop:32}}>Campaign management</h2>
-    <p style={{fontSize:12,color:"#667085"}}>Pause stops the worker from claiming more recipients. Delete removes the campaign and its recipient/queue records; actual WhatsApp messages remain in Message Logs and Inbox for an auditable communication history.</p>
-    <div style={{overflowX:"auto"}}><table style={{width:"100%",borderCollapse:"collapse",minWidth:980}}><thead><tr>{["Campaign","Status","Audience","Schedule","Recipient states","Controls"].map(x=><th key={x} style={{padding:10,textAlign:"left",background:"#f2f4f7"}}>{x}</th>)}</tr></thead><tbody>{data.campaigns.map(c=><tr key={c.id} style={{borderTop:"1px solid #eaecf0",verticalAlign:"top"}}>
-      <td style={{padding:10}}>{c.name}<div style={{fontSize:12,color:"#667085"}}>{c.templateName} · {c.templateLanguage}</div></td>
+    <p style={{fontSize:12,color:"var(--bc-muted)"}}>Pause stops the worker from claiming more recipients. Delete removes the campaign and its recipient/queue records; actual WhatsApp messages remain in Message Logs and Inbox for an auditable communication history.</p>
+    <div style={{overflowX:"auto"}}><table style={{width:"100%",borderCollapse:"collapse",minWidth:980}}><thead><tr>{["Campaign","Status","Audience","Schedule","Recipient states","Controls"].map(x=><th key={x} style={{padding:10,textAlign:"left",background:"var(--bc-surface-muted)"}}>{x}</th>)}</tr></thead><tbody>{data.campaigns.map(c=><tr key={c.id} style={{borderTop:"1px solid var(--bc-border)",verticalAlign:"top"}}>
+      <td style={{padding:10}}>{c.name}<div style={{fontSize:12,color:"var(--bc-muted)"}}>{c.templateName} · {c.templateLanguage}</div></td>
       <td style={{padding:10}}>{c.status}</td>
       <td style={{padding:10}}>{c.audienceCount}</td>
       <td style={{padding:10}}>{c.scheduledAt?new Date(c.scheduledAt).toLocaleString("en-IN"):"Immediate"}</td>
@@ -1937,7 +1937,7 @@ export function ErrorBoundary() {
   console.error("Customer & Campaign Center route error", { status, detail: safeDetail });
 
   return (
-    <s-page heading="Customer &amp; Campaign Center">
+    <s-page inlineSize="large" heading="Customer &amp; Campaign Center">
       <div style={{ maxWidth: 900, margin: "0 auto", padding: 24 }}>
         <h2>Customer &amp; Campaign Center could not load</h2>
         <p>Request status: {status}</p>

@@ -30,24 +30,24 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bc-bg: #141a17;
-  --bc-surface: #1d2521;
-  --bc-surface-muted: #242f29;
-  --bc-text: #edf3ef;
-  --bc-heading: #f4f7f5;
-  --bc-muted: #b6c3ba;
-  --bc-border: #46574c;
-  --bc-primary: #286449;
-  --bc-primary-hover: #347a5a;
+  --bc-bg: #101114;
+  --bc-surface: #1c1e23;
+  --bc-surface-muted: #282b31;
+  --bc-text: #e9ebf0;
+  --bc-heading: #f5f5f7;
+  --bc-muted: #b2b5bf;
+  --bc-border: #383c46;
+  --bc-primary: #40594c;
+  --bc-primary-hover: #506c5b;
   --bc-primary-contrast: #ffffff;
-  --bc-secondary-button: #2a352e;
-  --bc-link: #a6d7b7;
-  --bc-link-hover: #c2e7cd;
-  --bc-placeholder: #b6c3ba;
-  --bc-focus: #8dcc9f;
-  --bc-disabled-bg: #2a332e;
-  --bc-disabled-text: #aab6ae;
-  --bc-disabled-border: #4b5950;
+  --bc-secondary-button: #30333b;
+  --bc-link: #a9d3bb;
+  --bc-link-hover: #cde6d5;
+  --bc-placeholder: #b2b5bf;
+  --bc-focus: #a0c8b1;
+  --bc-disabled-bg: #282b31;
+  --bc-disabled-text: #9a9da8;
+  --bc-disabled-border: #454954;
   --bc-success: #74c598;
   --bc-success-bg: #1d3327;
   --bc-success-border: #365c45;
@@ -122,7 +122,8 @@ select {
 }
 
 .bc-main {
-  width: min(1320px, 100%);
+  width: 100%;
+  min-width: 0;
   box-sizing: border-box;
   margin: 0 auto;
   padding: 24px 28px 32px;
@@ -402,10 +403,10 @@ dialog.bc-dialog::backdrop {
 
 .bc-inbox-shell {
   display: grid;
-  grid-template-columns: minmax(240px, 0.34fr) minmax(0, 1fr);
-  height: min(74vh, 760px);
+  grid-template-columns: minmax(260px, 30%) minmax(0, 1fr);
+  height: max(520px, calc(100dvh - 190px));
   min-height: 520px;
-  max-height: 760px;
+  max-height: none;
   overflow: hidden;
   border: 1px solid var(--bc-border);
   border-radius: 10px;
@@ -937,7 +938,9 @@ dialog.bc-dialog::backdrop {
 /* Bowchika Connect dashboard */
 .bc-dashboard {
   display: grid;
-  max-width: 1380px;
+  max-width: none;
+  width: 100%;
+  min-width: 0;
   gap: 18px;
   margin: 0 auto;
   color: var(--bc-text);
@@ -1396,4 +1399,31 @@ dialog.bc-dialog::backdrop {
     transition: none !important;
   }
   .bc-dashboard-metric:hover { transform: none; }
+}
+
+/* V2 workspace layout — no fixed desktop content width. Preserve mobile layout. */
+#bowchika-app .bc-main > * { min-width: 0; }
+.bc-shell-header { border-bottom: 1px solid var(--bc-border); }
+.bc-conversation-list { min-width: 0; overflow-x: hidden; }
+.bc-conversation-list-heading { flex-wrap: wrap; }
+.bc-conversation-list-heading .bc-button { flex-shrink: 0; white-space: nowrap; }
+.bc-conversation, .bc-conversation-top, .bc-conversation-bottom, .bc-message-panel { min-width: 0; }
+.bc-conversation-phone { overflow-wrap: anywhere; }
+.bc-conversation-bottom time { white-space: nowrap; }
+.bc-conversation-top strong { text-overflow: ellipsis; white-space: nowrap; }
+.bc-log-workspace { display: grid; gap: 16px; width: 100%; min-width: 0; }
+.bc-log-card { display: flex; align-items: center; gap: 20px; flex-wrap: wrap; padding: 18px; border: 1px solid var(--bc-border); border-radius: 14px; background: var(--bc-surface); box-shadow: 0 1px 2px rgb(0 0 0 / 7%); }
+.bc-log-card-title { flex: 1 1 240px; min-width: 0; overflow-wrap: anywhere; }
+.bc-log-card-metrics { display: grid; grid-template-columns: repeat(5,minmax(72px,1fr)); gap: 12px; flex: 2 1 400px; }
+.bc-log-metric { display: grid; gap: 4px; font-variant-numeric: tabular-nums; }
+.bc-log-metric strong { font-size: 21px; }
+.bc-log-metric small { color: var(--bc-muted); }
+.bc-log-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; padding: 14px; border: 1px solid var(--bc-border); border-radius: 12px; background: var(--bc-surface); }
+.bc-log-controls label { display: grid; gap: 5px; font-size: 13px; min-width: 0; }
+.bc-log-controls input, .bc-log-controls select { border: 1px solid var(--bc-border); border-radius: 8px; padding: 9px 10px; box-sizing: border-box; max-width: 100%; }
+@media (max-width: 760px) {
+  .bc-log-card-metrics { grid-template-columns: repeat(2,minmax(0,1fr)); flex-basis: 100%; }
+}
+@media (min-width: 641px) and (max-width: 900px) {
+  .bc-inbox-shell { grid-template-columns: minmax(200px, 36%) minmax(0,1fr); }
 }

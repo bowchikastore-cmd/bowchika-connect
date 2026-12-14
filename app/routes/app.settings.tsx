@@ -35,7 +35,7 @@ export default function SettingsPage() {
   ];
 
   return (
-    <s-page heading="Settings">
+    <s-page inlineSize="large" heading="Settings">
       <section className="bc-settings" aria-labelledby="settings-heading">
         <div>
           <h1 id="settings-heading" style={{ fontSize: 24, margin: "0 0 6px" }}>Settings</h1>

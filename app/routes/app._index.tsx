@@ -189,7 +189,7 @@ export default function Dashboard() {
   ];
 
   return (
-    <s-page heading="Bowchika Connect Dashboard">
+    <s-page inlineSize="large" heading="Bowchika Connect Dashboard">
       <div className="bc-dashboard">
         <header className="bc-dashboard-hero">
           <div>

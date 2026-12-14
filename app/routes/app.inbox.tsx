@@ -757,7 +757,7 @@ export default function InboxPage() {
     );
 
   return (
-    <s-page heading="WhatsApp Inbox">
+    <s-page inlineSize="large" heading="WhatsApp Inbox">
       <section className="bc-inbox" aria-labelledby="inbox-heading">
         <header className="bc-inbox-header">
           <div>
@@ -776,7 +776,7 @@ export default function InboxPage() {
                 type="button"
                 onClick={() => setNewChatOpen(true)}
               >
-                Start New Chat
+                New chat
               </button>
             </div>
             {newChatOpen &&
