@@ -11,7 +11,10 @@ const devClientId = process.env.BOWCHIKA_DEV_SHOPIFY_CLIENT_ID?.trim();
 if (devClientId === "697f856bc22d1ade36e6686bdd1ef199") throw new Error("The Dev Shopify app must have a separate client ID.");
 if (devClientId && !devHyperdriveId) throw new Error("Dev authentication requires a verified isolated Hyperdrive binding.");
 if (devClientId && devClientId.length < 16) throw new Error("Invalid Dev Shopify client ID.");
-const probeQueue = process.env.BOWCHIKA_DEV_QUEUE_NAME?.trim();
+// Only this dedicated Dev queue may receive synthetic scheduler probes.
+const isolatedProbeQueue = "bowchika-connect-dev-probe";
+const probeQueue = process.env.BOWCHIKA_DEV_QUEUE_NAME?.trim() || (hostedDevBuild ? isolatedProbeQueue : undefined);
+if (probeQueue && probeQueue !== isolatedProbeQueue) throw new Error("Dev scheduler must use its isolated probe queue.");
 
 // Isolated deployment for testing the existing app on Workers.
 export default defineConfig({
@@ -20,6 +23,7 @@ export default defineConfig({
     entrypoint: "./workers/app.ts",
     compatibilityDate: "2026-12-11",
     compatibilityFlags: ["nodejs_compat"],
+    ...(hostedDevBuild ? { observability: { enabled: true } } : {}),
     ...(probeQueue ? {triggers:[triggers.scheduled({schedule:"*/15 * * * *"}),triggers.queue({name:probeQueue,maxBatchSize:1,maxBatchTimeout:1,maxConcurrency:1,maxRetries:2,retryDelay:60})]} : {}),
     env: {
       ...(probeQueue?{BOWCHIKA_JOB_QUEUE:bindings.queue({name:probeQueue})}:{}),
