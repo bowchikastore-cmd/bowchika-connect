@@ -9,7 +9,11 @@ export function getRequestPrisma() {
   if (!request) throw new Error("Prisma requires a Worker request context.");
   if (!request.client) {
     if (!request.connectionString) throw new Error("The Worker Hyperdrive binding is missing.");
-    request.client = new PrismaClient({ adapter: new PrismaPg({ connectionString: request.connectionString }) });
+    // SQLite is used only by isolated local regression tests. Hosted Hyperdrive
+    // always supplies a PostgreSQL connection string.
+    request.client = request.connectionString.startsWith("file:")
+      ? new PrismaClient()
+      : new PrismaClient({ adapter: new PrismaPg({ connectionString: request.connectionString }) });
   }
   return request.client;
 }
