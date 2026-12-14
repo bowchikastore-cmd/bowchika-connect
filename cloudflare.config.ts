@@ -1,6 +1,11 @@
 import { bindings, defineConfig, triggers } from "cf/config";
 
-const devHyperdriveId = process.env.BOWCHIKA_DEV_HYPERDRIVE_ID?.trim();
+// The existing isolated Hyperdrive config points to the migrated, empty Neon smoke database.
+// Workers Builds supplies these variables; local and GitHub CI smoke checks remain unbound.
+const hostedDevBuild = process.env.WORKERS_CI === "1" && process.env.WORKERS_CI_BRANCH === "feat/connect-v2-dev";
+const isolatedHyperdriveId = "add99092e2474121ba8b48329a62d86d";
+const devHyperdriveId = process.env.BOWCHIKA_DEV_HYPERDRIVE_ID?.trim() || (hostedDevBuild ? isolatedHyperdriveId : undefined);
+if (devHyperdriveId && devHyperdriveId !== isolatedHyperdriveId) throw new Error("Dev must use the verified isolated Hyperdrive configuration.");
 const devClientId = process.env.BOWCHIKA_DEV_SHOPIFY_CLIENT_ID?.trim();
 // The installed production app must never be reconfigured as a Dev app.
 if (devClientId === "697f856bc22d1ade36e6686bdd1ef199") throw new Error("The Dev Shopify app must have a separate client ID.");
