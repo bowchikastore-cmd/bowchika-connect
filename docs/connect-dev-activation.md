@@ -1,0 +1,25 @@
+# Bowchika Connect Dev — isolated activation runbook
+
+The current development branch is `feat/connect-v2-dev` (PR #35). It uses the existing Cloudflare compatibility work, no FASTRR dependency and no outbound Dev messaging. Production Render remains live.
+
+## Required access (one round, do not share secrets in chat)
+
+1. Confirm the **separate Shopify app identity** authorized for `bowchika-connect-dev.myshopify.com` in Shopify Dev Dashboard. Do not change the production client ID/application URL. If the Dev store is currently installed with the same production app identity, use a separate test app identity on that existing Dev store. Set the client ID and secret directly in the Dev Worker's environment/secret store, not in the repo. The existing Cloudflare configuration has test placeholders.
+2. Grant Cloudflare Billing Read (not billing write) if available. The connector can list Workers and Hyperdrive; subscription lookup returned 403. Verify actual plan usage and CPU budgets before enabling ongoing schedules.
+3. Disconnect the old FASTRR test registrations in FASTRR itself. December 14 inventory confirmed the old receiver still has 15 unique receipts (25 deliveries) and 8 normalized checkouts, with a recent Abandon Cart receipt. Retain its database and preserve PR #33; do not remove live webhooks or stop existing customer workflows until their replacement is verified.
+
+## Dev Shopify subscriptions
+
+Only after isolated app identity, database migrations, hosted endpoint and authentication are verified:
+- Set `BOWCHIKA_DEV_SHOP=bowchika-connect-dev.myshopify.com` and `BOWCHIKA_LIFECYCLE_CAPTURE_ENABLED=true` in the Dev environment.
+- Keep `WHATSAPP_EMERGENCY_STOP=true` and all sending flags false.
+- Add read_orders, read_customers, read_products and read_fulfillments to the Dev app as required. Shopify documents read_fulfillments for fulfillment_events/create; read_orders can query fulfillment tracking data.
+- Subscribe in the Dev app only: orders/create, orders/cancelled, fulfillments/create, fulfillments/update, fulfillment_events/create. Use /webhooks/shopify/lifecycle. Shopify SDK authenticates the request, the route accepts only the configured Dev shop, and the receipt table deduplicates X-Shopify-Webhook-Id. Capture is disabled by default. Use synthetic Dev orders; no customer sends.
+- Check the event history in Automations. Confirm actual courier event fields in Dev; do not treat fulfillment status as delivery.
+- Verify live shipment data and order tracking events, then design active job execution with send-time eligibility, idempotent business event deduplication, cancellation, mapping and audit records. Saved workflow drafts cannot send.
+
+## Production safety
+
+No production switch yet. Deploy and validate the updated sender gate on Render before migrating ownership. Stop and drain old sender before switching. Keep Pabbly notifications active until the tested replacement takes ownership. Run hosted Shopify auth/refresh, DB restore, signed webhook, scheduler/queue, CPU and user-interface acceptance checks. All three relevant CI suites must pass. Keep FASTRR paused.
+
+References: https://shopify.dev/docs/apps/build/webhooks/verify-deliveries and https://shopify.dev/docs/api/admin-graphql/2026-07/enums/WebhookSubscriptionTopic .

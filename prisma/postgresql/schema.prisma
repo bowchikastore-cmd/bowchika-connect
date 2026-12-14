@@ -289,3 +289,23 @@ model AutomationWorkflowDraft {
   updatedAt DateTime @updatedAt
   @@index([shop, updatedAt])
 }
+
+// Capture-only, no customer details or raw order payloads. Individual webhook
+// deliveries are deduplicated, and related deliveries correlate by eventId.
+model ShopifyLifecycleReceipt {
+  id String @id @default(cuid())
+  shop String
+  deliveryId String
+  eventId String?
+  topic String
+  orderId String?
+  fulfillmentId String?
+  trigger String?
+  reportedStatus String?
+  hasTracking Boolean @default(false)
+  triggeredAt DateTime?
+  receivedAt DateTime @default(now())
+  @@unique([shop, deliveryId])
+  @@index([shop, receivedAt])
+  @@index([shop, eventId])
+}

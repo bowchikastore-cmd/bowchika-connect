@@ -29,11 +29,11 @@ const [{ action }, { default: prisma }] = await Promise.all([
   import("./db.server.ts"),
 ]);
 const accepted = () => Response.json({ messages: [{ id: "wamid.mock." + randomUUID() }] });
-const run = async (campaignId) => {
+const run = async (campaignId, batchLimit) => {
   const response = await action({ request: new Request("https://test.invalid/api/campaign-worker", {
     method: "POST",
     headers: { Authorization: "Bearer " + process.env.CAMPAIGN_WORKER_SECRET, "Content-Type": "application/json" },
-    body: JSON.stringify({ campaignId }),
+    body: JSON.stringify({ campaignId, batchLimit }),
   }) });
   assert.equal(response.status, 200);
   assert.equal((await response.json()).ok, true);
@@ -129,7 +129,22 @@ try {
   await run(revoked.id);
   assert.equal((await read(revoked.id)).recipients[0].status, "SKIPPED");
   assert.equal(calls.length, 0);
-  console.log("Passed isolated concurrent dispatch, pause/resume, backoff, uncertain outcome and consent tests. No external messages sent.");
+  const ownership=await createCampaign("Sender ownership",2);
+  calls=[];
+  process.env.BOWCHIKA_SENDER_ENGINE="cloudflare";
+  try{
+    await run(ownership.id,1);
+    assert.equal(calls.length,0);
+    await prisma.whatsAppDeliverySettings.update({where:{shop},data:{senderEngine:"cloudflare"}});
+    mock=async()=>accepted();
+    await run(ownership.id,1);
+    assert.equal(calls.length,1);
+    assert.deepEqual((await read(ownership.id)).recipients.map(r=>r.status).sort(),["QUEUED","SENT"]);
+  }finally{
+    delete process.env.BOWCHIKA_SENDER_ENGINE;
+    await prisma.whatsAppDeliverySettings.update({where:{shop},data:{senderEngine:"render"}});
+  }
+  console.log("Passed isolated concurrent dispatch, pause/resume, backoff, uncertainty, consent, engine ownership and batch limit tests. No external messages sent.");
 } finally {
   globalThis.fetch = originalFetch;
   await prisma.whatsAppCampaign.deleteMany({ where: { shop } });

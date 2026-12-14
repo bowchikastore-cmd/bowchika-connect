@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { Link, useFetcher, useLoaderData } from "react-router";
+import { Link, redirect, useFetcher, useLoaderData } from "react-router";
 import prisma from "../db.server";
 import { authenticate } from "../shopify.server";
 import { allowedSources, buildDraftPreview, triggerOptions, validateWorkflow, variablesFor, type DraftStep, type TemplateDefinition, type VariableSource } from "../automation-draft";
@@ -8,12 +8,13 @@ const select={id:true,name:true,language:true,category:true,components:true} as 
 export const loader=async({request}:LoaderFunctionArgs)=>{
   const {session}=await authenticate.admin(request);
   const id=new URL(request.url).searchParams.get("id");
-  const [templates,drafts,selected]=await Promise.all([
+  const [templates,drafts,selected,receipts]=await Promise.all([
     prisma.approvedWhatsAppTemplate.findMany({where:{shop:session.shop},orderBy:{name:"asc"},select}),
     prisma.automationWorkflowDraft.findMany({where:{shop:session.shop},orderBy:{updatedAt:"desc"},take:100,select:{id:true,name:true,trigger:true,revision:true,updatedAt:true}}),
     id?prisma.automationWorkflowDraft.findFirst({where:{id,shop:session.shop}}):null,
+    prisma.shopifyLifecycleReceipt.findMany({where:{shop:session.shop},orderBy:{receivedAt:"desc"},take:20,select:{id:true,topic:true,trigger:true,reportedStatus:true,hasTracking:true,receivedAt:true}}),
   ]);
-  return {templates,drafts,selected:selected?{...selected,steps:JSON.parse(selected.stepsJson) as DraftStep[]}:null};
+  return {templates,drafts,receipts,selected:selected?{...selected,steps:JSON.parse(selected.stepsJson) as DraftStep[]}:null};
 };
 export const action=async({request}:ActionFunctionArgs)=>{
   const {session}=await authenticate.admin(request);
@@ -33,7 +34,7 @@ export const action=async({request}:ActionFunctionArgs)=>{
       return Response.json({success:"Draft saved. No messages will send.",id,revision:revision+1});
     }
     const created=await prisma.automationWorkflowDraft.create({data:{shop:session.shop,...data}});
-    return Response.json({success:"Draft saved. No messages will send.",id:created.id,revision:created.revision});
+    return redirect("/app/automations?id="+encodeURIComponent(created.id));
   }catch(error){return Response.json({error:error instanceof Error?error.message:"Unable to save draft."},{status:400});}
 };
 function WorkflowEditor({selected,templates}:{selected:{id:string;name:string;trigger:string;steps:DraftStep[];revision:number}|null;templates:TemplateDefinition[]}){
@@ -73,5 +74,5 @@ function WorkflowEditor({selected,templates}:{selected:{id:string;name:string;tr
 }
 export default function Automations(){
   const data=useLoaderData<typeof loader>();
-  return <s-page inlineSize="large" heading="Automations"><section className="bc-log-workspace"><header><h1>Automations</h1><p style={{color:"var(--bc-muted)"}}>Compose multi-message customer journeys. Sending is disabled until the event engine passes validation.</p></header><div className="bc-log-controls"><Link className="bc-button" to="/app/automations">+ New workflow</Link>{data.drafts.map(d=><Link key={d.id} className="bc-button" to={"/app/automations?id="+encodeURIComponent(d.id)}>{d.name}</Link>)}</div><WorkflowEditor key={data.selected?.id??"new"} selected={data.selected} templates={data.templates}/></section></s-page>;
+  return <s-page inlineSize="large" heading="Automations"><section className="bc-log-workspace"><header><h1>Automations</h1><p style={{color:"var(--bc-muted)"}}>Compose multi-message customer journeys. Sending is disabled until the event engine passes validation.</p></header><div className="bc-log-controls"><Link className="bc-button" to="/app/automations">+ New workflow</Link>{data.drafts.map(d=><Link key={d.id} className="bc-button" to={"/app/automations?id="+encodeURIComponent(d.id)}>{d.name}</Link>)}</div><WorkflowEditor key={data.selected?.id??"new"} selected={data.selected} templates={data.templates}/><section className="bc-log-card" style={{display:"grid"}}><h2 style={{fontSize:17,margin:0}}>Recent Shopify test events</h2><small>Capture-only diagnostics; no automatic dispatch. A reported event is not send-time verification.</small>{data.receipts.map(r=><div key={r.id} style={{borderTop:"1px solid var(--bc-border)",paddingTop:8}}><strong>{r.trigger??r.topic}</strong> · {r.reportedStatus??"No shipment status"} · {new Date(r.receivedAt).toLocaleString("en-IN",{timeZone:"Asia/Kolkata"})}</div>)}{!data.receipts.length&&<p>No test events received.</p>}</section></section></s-page>;
 }
