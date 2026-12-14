@@ -1,0 +1,61 @@
+name: Dev hosted smoke checks
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/connect-v2-dev]
+    paths: ['.github/workflows/dev-hosted-smoke.yml']
+permissions:
+  contents: read
+jobs:
+  hosted-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Verify the isolated hosted Worker and unauthenticated route guards
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          const base = 'https://bowchika-connect-dev.bowchika-global.workers.dev';
+          const get = path => fetch(base + path, { redirect: 'manual', signal: AbortSignal.timeout(15000) });
+          const page = await get('/');
+          assert.equal(page.status, 200, 'Hosted landing page');
+          assert.match(page.headers.get('content-type') || '', /text\/html/);
+          const html = await page.text();
+          const script = html.match(/"(\/assets\/entry\.client-[^"\/]+\.js)"/);
+          assert.ok(script, 'Hosted SSR client entry');
+          assert.equal((await get(script[1])).status, 200, 'Hosted client asset');
+          assert.equal((await get('/bowchika-mark.svg')).status, 200, 'Hosted brand asset');
+          const app = await get('/app');
+          assert.ok([302, 303, 307, 308, 401, 403, 410].includes(app.status), 'Unauthenticated app access must be blocked or redirected');
+          assert.ok([401, 403, 404, 405].includes((await get('/api/campaign-worker')).status), 'Unauthenticated dispatch must be blocked');
+          assert.equal((await get('/webhooks/whatsapp')).status, 403, 'Unsigned WhatsApp request must be rejected');
+          console.log('Hosted Dev rendering, assets and access guards passed. No customer or provider calls made.');
+          JS
+  dependency-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Inspect production dependencies without modifying the lockfile
+        shell: bash
+        run: |
+          npm audit --omit=dev --json > "$RUNNER_TEMP/production-audit.json" || true
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          const report = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + '/production-audit.json', 'utf8'));
+          if (report.error || !report.metadata?.vulnerabilities) throw new Error('Audit did not return valid vulnerability metadata');
+          console.log('Production dependency findings:', report.metadata.vulnerabilities);
+          for (const [name, item] of Object.entries(report.vulnerabilities || {})) {
+            if (item.severity === 'critical' || item.severity === 'high') console.log(name, item.severity, item.range);
+          }
+          if (report.metadata.vulnerabilities.high || report.metadata.vulnerabilities.critical) {
+            console.log('::warning::High or critical production dependency findings require triage before release.');
+          }
+          JS
