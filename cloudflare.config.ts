@@ -1,12 +1,17 @@
 import { bindings, defineConfig, triggers } from "cf/config";
 
-const stagingHyperdriveId = process.env.BOWCHIKA_STAGING_HYPERDRIVE_ID?.trim();
+const devHyperdriveId = process.env.BOWCHIKA_DEV_HYPERDRIVE_ID?.trim();
+const devClientId = process.env.BOWCHIKA_DEV_SHOPIFY_CLIENT_ID?.trim();
+// The installed production app must never be reconfigured as a Dev app.
+if (devClientId === "697f856bc22d1ade36e6686bdd1ef199") throw new Error("The Dev Shopify app must have a separate client ID.");
+if (devClientId && !devHyperdriveId) throw new Error("Dev authentication requires a verified isolated Hyperdrive binding.");
+if (devClientId && devClientId.length < 16) throw new Error("Invalid Dev Shopify client ID.");
 const probeQueue = process.env.BOWCHIKA_DEV_QUEUE_NAME?.trim();
 
 // Isolated deployment for testing the existing app on Workers.
 export default defineConfig({
   worker: {
-    name: "bowchika-connect-staging",
+    name: "bowchika-connect-dev",
     entrypoint: "./workers/app.ts",
     compatibilityDate: "2026-12-11",
     compatibilityFlags: ["nodejs_compat"],
@@ -15,11 +20,13 @@ export default defineConfig({
       ...(probeQueue?{BOWCHIKA_JOB_QUEUE:bindings.queue({name:probeQueue})}:{}),
       BOWCHIKA_SCHEDULER_MODE:bindings.text(probeQueue?"probe":"off"),
       BOWCHIKA_SENDER_ENGINE:bindings.text("cloudflare"),
-      ...(stagingHyperdriveId ? { HYPERDRIVE: bindings.hyperdrive({ id: stagingHyperdriveId }) } : {}),
-      SHOPIFY_APP_URL: bindings.text("https://bowchika-connect-staging.bowchika-global.workers.dev"),
-      SHOPIFY_API_KEY: bindings.text("cf-test-placeholder"),
-      SHOPIFY_API_SECRET: bindings.text("cf-test-placeholder-secret"),
-      SCOPES: bindings.text("read_customers,read_orders"),
+      ...(devHyperdriveId ? { HYPERDRIVE: bindings.hyperdrive({ id: devHyperdriveId }) } : {}),
+      SHOPIFY_APP_URL: bindings.text("https://bowchika-connect-dev.bowchika-global.workers.dev"),
+      SHOPIFY_API_KEY: bindings.text(devClientId || "cf-test-placeholder"),
+      SHOPIFY_API_SECRET: devClientId ? bindings.secret() : bindings.text("cf-test-placeholder-secret"),
+      SCOPES: bindings.text(devClientId ? "read_customers,read_orders,read_products,read_fulfillments" : "read_customers,read_orders"),
+      BOWCHIKA_DEV_SHOP: bindings.text("bowchika-connect-dev.myshopify.com"),
+      BOWCHIKA_LIFECYCLE_CAPTURE_ENABLED: bindings.text("false"),
       WHATSAPP_EMERGENCY_STOP: bindings.text("true"),
       WHATSAPP_CAMPAIGN_SENDING_ENABLED: bindings.text("false"),
       WHATSAPP_INBOX_SENDING_ENABLED: bindings.text("false"),
