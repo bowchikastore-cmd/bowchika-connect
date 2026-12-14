@@ -3,6 +3,7 @@ import * as serverRenderer from "react-dom/server";
 import { ServerRouter, type EntryContext } from "react-router";
 import { isbot } from "isbot";
 import { addDocumentResponseHeaders } from "./shopify.server";
+import { getRequestPrisma, withRequestPrisma } from "./db.server";
 
 export const streamTimeout = 5000;
 
@@ -41,4 +42,24 @@ export default async function handleRequest(
   }
 }
 
-export { withRequestPrisma } from "./db.server";
+export { withRequestPrisma };
+
+// Hosted Dev only. This verifies the actual request-scoped Prisma/Hyperdrive
+// path and records one monotonic, synthetic heartbeat in an isolated schema.
+export async function recordDevSchedulerProbe(connectionString: string, scheduledAt: number) {
+  await withRequestPrisma(connectionString, async () => {
+    const client = getRequestPrisma();
+    await client.$transaction(async (tx) => {
+      const rows = await tx.$queryRaw<Array<{ database_name: string; role_name: string }>>`SELECT current_database() AS database_name, current_user AS role_name`;
+      if (rows[0]?.database_name !== "bowchika_cloudflare_smoke" || rows[0]?.role_name !== "bowchika_cloudflare_dashboard") {
+        throw new Error("Unexpected Dev database identity");
+      }
+      await tx.$executeRaw`
+        INSERT INTO connect_dev_probe.heartbeat (id, scheduled_at, received_at)
+        VALUES ('scheduler', ${new Date(scheduledAt)}, now())
+        ON CONFLICT (id) DO UPDATE SET scheduled_at = EXCLUDED.scheduled_at, received_at = EXCLUDED.received_at
+        WHERE connect_dev_probe.heartbeat.scheduled_at < EXCLUDED.scheduled_at
+      `;
+    });
+  });
+}
