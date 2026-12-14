@@ -11,3 +11,5 @@
 - Build provider-independent order/tracking automations with multiple template steps and delays; atomic claims, per-step idempotency, cancellation, consent, per-channel switches and safe retry. Reuse existing order_details2 and imp_size_chart templates where verified. Keep Pabbly running until single-sender cutover.
 - No paid upgrades. Cloudflare billing read permission remains unavailable; verify account plan and actual consumption before launch. Never point two active senders at the same queue.
 - Acceptance: test Dev embedded login, session refresh, static assets, signed webhook handling, database migrations, crash/retry safety, responsive UI, CPU/latency, rollback; then cut over under approved conditions. No production activation until these gates pass.
+
+- V2 draft builder: saved shop-scoped multi-message definitions, revision protection, approved-template dynamic mapping, synthetic preview and cumulative delays. No activation or sending path yet. Requires isolated migrations and CI.

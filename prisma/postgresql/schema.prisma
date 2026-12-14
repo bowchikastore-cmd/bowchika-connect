@@ -274,3 +274,17 @@ model WhatsAppDeliverySettings {
   lastWorkerAt DateTime?
   lastWorkerResult String?
 }
+
+// A shop-scoped, revisioned workflow draft. Sending is deliberately unavailable
+// until verified webhooks, durable jobs, and per-step eligibility are deployed.
+model AutomationWorkflowDraft {
+  id String @id @default(cuid())
+  shop String
+  name String
+  trigger String
+  stepsJson String
+  revision Int @default(1)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([shop, updatedAt])
+}

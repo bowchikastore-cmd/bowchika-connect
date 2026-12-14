@@ -1,0 +1,13 @@
+import assert from "node:assert/strict";
+import { validateWorkflow, buildDraftPreview, planDraftTimes } from "./automation-draft.ts";
+const template={id:"t",name:"order",language:"en",category:"UTILITY",components:JSON.stringify([{type:"BODY",text:"Order {{1}} for {{2}}"}])};
+const step={templateId:"t",delaySeconds:30*3600,mapping:{"body.1":"order.number","body.2":"customer.firstName"}};
+const workflow=validateWorkflow("Order follow-up","ORDER_CREATED",[step,{...step,delaySeconds:60}],[template]);
+assert.equal(workflow.steps.length,2);
+assert.match(buildDraftPreview(workflow.steps[0],template),/Order 1001 for Alex/);
+assert.equal(planDraftTimes(workflow.steps,new Date("2026-12-14T00:00:00Z"))[1].toISOString(),"2026-12-15T06:01:00.000Z");
+assert.throws(()=>validateWorkflow("Bad","ORDER_CREATED",[{...step,templateId:"another-shop"}],[template]),/approved template/);
+assert.throws(()=>validateWorkflow("Bad","ORDER_CREATED",[{...step,delaySeconds:-1}],[template]),/Invalid message step/);
+assert.throws(()=>validateWorkflow("Bad","ORDER_CREATED",[{...step,mapping:{}}],[template]),/Map/);
+assert.throws(()=>validateWorkflow("Bad","ORDER_CREATED",[{...step,mapping:{"body.1":"shipment.trackingNumber","body.2":"customer.firstName"}}],[template]),/Map/);
+console.log("Passed workflow draft validation, preview, mapping and cumulative delay checks.");

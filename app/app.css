@@ -1427,3 +1427,7 @@ dialog.bc-dialog::backdrop {
 @media (min-width: 641px) and (max-width: 900px) {
   .bc-inbox-shell { grid-template-columns: minmax(200px, 36%) minmax(0,1fr); }
 }
+
+.bc-workflow-editor { display:grid; gap:16px; min-width:0; }
+.bc-workflow-editor label { display:grid; gap:6px; font-size:13px; min-width:0; }
+.bc-workflow-editor input:not([type=hidden]), .bc-workflow-editor select { width:100%; min-width:0; border:1px solid var(--bc-border); border-radius:9px; padding:10px 12px; box-sizing:border-box; }
