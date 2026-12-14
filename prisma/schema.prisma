@@ -273,6 +273,7 @@ model ShopifySyncJob {
 model WhatsAppDeliverySettings {
   shop String @id
   masterEnabled Boolean @default(true)
+  senderEngine String @default("render")
   campaignEnabled Boolean?
   inboxEnabled Boolean?
   lastWorkerAt DateTime?

@@ -84,10 +84,15 @@ export const getWhatsAppDeliverySettings = async (database: PrismaClient, shop: 
   const stored = await database.whatsAppDeliverySettings.findUnique({ where: { shop } });
   const configured = getConfiguredWhatsAppShop() === shop.toLowerCase();
   const emergencyStopped = process.env.WHATSAPP_EMERGENCY_STOP === "true";
-  const master = configured && !emergencyStopped && (stored?.masterEnabled ?? true);
+  const senderEngine = stored?.senderEngine ?? "render";
+  const activeEngine = process.env.BOWCHIKA_SENDER_ENGINE ?? "render";
+  const engineMatches = ["render", "cloudflare"].includes(activeEngine) && activeEngine === senderEngine;
+  const master = configured && engineMatches && !emergencyStopped && (stored?.masterEnabled ?? true);
   return {
     configured,
     emergencyStopped,
+    engineMatches,
+    senderEngine,
     master,
     campaign: master && (stored?.campaignEnabled ?? isWhatsAppCampaignSendingEnabled()),
     inbox: master && (stored?.inboxEnabled ?? isWhatsAppInboxSendingEnabled()),

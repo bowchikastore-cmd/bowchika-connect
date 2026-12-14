@@ -53,6 +53,8 @@ export const action=async({request}:ActionFunctionArgs)=>{
   const staleProcessing = await prisma.whatsAppCampaignRecipient.findMany({
     where: { shop: configuredShop, status: "PROCESSING", updatedAt: { lt: staleBefore } },
     select: { id: true, attempts: true },
+    take: 20,
+    orderBy: { updatedAt: "asc" },
   });
   if (staleProcessing.length) {
     for(const recipient of staleProcessing){
@@ -66,8 +68,10 @@ export const action=async({request}:ActionFunctionArgs)=>{
     }
   }
   let requestedCampaignId = "";
+  let batchLimit = 100;
   try {
-    const payload = await request.json() as { campaignId?: unknown };
+    const payload = await request.json() as { campaignId?: unknown; batchLimit?: unknown };
+    if (typeof payload.batchLimit === "number" && Number.isSafeInteger(payload.batchLimit) && payload.batchLimit >= 1 && payload.batchLimit <= 100) batchLimit=payload.batchLimit;
     if (typeof payload.campaignId === "string") {
       requestedCampaignId = payload.campaignId.trim().slice(0, 128);
     }
@@ -118,12 +122,14 @@ export const action=async({request}:ActionFunctionArgs)=>{
   };
   let processed=0;
   for(const campaign of campaigns){
+    if(processed>=batchLimit)break;
     const pending=await prisma.whatsAppCampaignRecipient.findMany({
       where:{campaignId:campaign.id,shop:campaign.shop,status:"QUEUED",OR:[{nextAttemptAt:null},{nextAttemptAt:{lte:now}}]},
-      orderBy:{queuedAt:"asc"},take:100,
+      orderBy:{queuedAt:"asc"},take:batchLimit,
     });
     if(campaign.status==="SCHEDULED") await prisma.whatsAppCampaign.updateMany({where:{id:campaign.id,shop:campaign.shop,status:"SCHEDULED",OR:[{scheduledAt:null},{scheduledAt:{lte:new Date()}}]},data:{status:"SENDING"}});
     for(const recipient of pending){
+      if(processed>=batchLimit)break;
       if (Date.now() >= deadline || !(await getWhatsAppDeliverySettings(prisma, configuredShop)).campaign) break;
       const campaignBeforeClaim = await canSendCampaign(campaign.id, campaign.shop);
       if (!campaignBeforeClaim) break;

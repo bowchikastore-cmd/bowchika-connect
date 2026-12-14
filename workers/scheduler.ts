@@ -1,0 +1,48 @@
+// Durable schedules remain in PostgreSQL; the queue carries bounded wake-ups,
+// never customer data or long-term schedules. This module can be tested without
+// contacting Shopify, Neon or Meta.
+export type SchedulerJob = {v:1;kind:"probe"|"campaign";scheduledAt:number;hop:number};
+export type SchedulerEnv = {
+  BOWCHIKA_SCHEDULER_MODE?:string;
+  BOWCHIKA_SENDER_ENGINE?:string;
+  WHATSAPP_EMERGENCY_STOP?:string;
+  CAMPAIGN_WORKER_SECRET?:string;
+  BOWCHIKA_JOB_QUEUE?:{send(body:SchedulerJob):Promise<void>};
+};
+type JobMessage={body:unknown;ack():void;retry(options?:{delaySeconds:number}):void};
+type RunResult={processed:number;dueCount:number;disabled?:boolean};
+const valid=(v:unknown):v is SchedulerJob=>{
+  if(typeof v!=="object"||v===null)return false;
+  const j=v as Partial<SchedulerJob>;
+  return j.v===1&&(j.kind==="probe"||j.kind==="campaign")&&typeof j.scheduledAt==="number"&&Number.isSafeInteger(j.scheduledAt)&&typeof j.hop==="number"&&Number.isSafeInteger(j.hop)&&j.hop>=0&&j.hop<=10;
+};
+const dispatchAllowed=(env:SchedulerEnv)=>env.BOWCHIKA_SCHEDULER_MODE==="dispatch"&&env.BOWCHIKA_SENDER_ENGINE==="cloudflare"&&env.WHATSAPP_EMERGENCY_STOP==="false"&&(env.CAMPAIGN_WORKER_SECRET?.length??0)>=32;
+export async function enqueueScheduled(env:SchedulerEnv,scheduledAt:number){
+  if(!env.BOWCHIKA_JOB_QUEUE)return;
+  if(env.BOWCHIKA_SCHEDULER_MODE==="probe")await env.BOWCHIKA_JOB_QUEUE.send({v:1,kind:"probe",scheduledAt,hop:0});
+  else if(dispatchAllowed(env))await env.BOWCHIKA_JOB_QUEUE.send({v:1,kind:"campaign",scheduledAt,hop:0});
+}
+export async function consumeScheduled(env:SchedulerEnv,messages:JobMessage[],run:()=>Promise<RunResult>,log:(event:object)=>void,now=Date.now()){
+  for(const message of messages){
+    const j=message.body;
+    if(!valid(j)||j.scheduledAt>now+60_000||now-j.scheduledAt>30*60_000){message.ack();continue;}
+    if(j.kind==="probe"&&env.BOWCHIKA_SCHEDULER_MODE==="probe"){
+      log({event:"connect.scheduler.probe",scheduledAt:j.scheduledAt,receivedAt:now});
+      message.ack();continue;
+    }
+    if(j.kind!=="campaign"||!dispatchAllowed(env)){message.ack();continue;}
+    try{
+      const result=await run();
+      log({event:"connect.scheduler.campaign",processed:result.processed,dueCount:result.dueCount,disabled:result.disabled??false});
+      // Bound continuation work. No retry of an individual send here; the DB
+      // worker handles confirmed rejections and ambiguous sends independently.
+      if(!result.disabled&&result.processed>0&&result.dueCount>0&&j.hop<10&&env.BOWCHIKA_JOB_QUEUE){
+        await env.BOWCHIKA_JOB_QUEUE.send({...j,hop:j.hop+1});
+      }
+      message.ack();
+    }catch{
+      log({event:"connect.scheduler.error"});
+      message.retry({delaySeconds:60});
+    }
+  }
+}

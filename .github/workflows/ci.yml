@@ -35,6 +35,8 @@ jobs:
         run: npx prisma generate --schema prisma/schema.prisma
       - name: Apply local test schema
         run: npx prisma migrate deploy --schema prisma/schema.prisma
+      - name: Scheduler safety tests
+        run: npx vite-node workers/scheduler.test.mjs
       - name: Workflow draft validation tests
         run: npx vite-node app/automation-draft.test.mjs
       - name: Build server entry for Worker type resolution
@@ -100,6 +102,8 @@ jobs:
         run: npx prisma migrate deploy --schema prisma/postgresql/schema.prisma
       - name: Verify PostgreSQL migration state
         run: npx prisma migrate status --schema prisma/postgresql/schema.prisma
+      - name: Scheduler safety tests
+        run: npx vite-node workers/scheduler.test.mjs
       - name: Workflow draft validation tests
         run: npx vite-node app/automation-draft.test.mjs
       - name: Build server entry for Worker type resolution
