@@ -22,13 +22,20 @@ export async function enqueueScheduled(env:SchedulerEnv,scheduledAt:number){
   if(env.BOWCHIKA_SCHEDULER_MODE==="probe")await env.BOWCHIKA_JOB_QUEUE.send({v:1,kind:"probe",scheduledAt,hop:0});
   else if(dispatchAllowed(env))await env.BOWCHIKA_JOB_QUEUE.send({v:1,kind:"campaign",scheduledAt,hop:0});
 }
-export async function consumeScheduled(env:SchedulerEnv,messages:JobMessage[],run:()=>Promise<RunResult>,log:(event:object)=>void,now=Date.now()){
+export async function consumeScheduled(env:SchedulerEnv,messages:JobMessage[],run:()=>Promise<RunResult>,log:(event:object)=>void,now=Date.now(),verifyProbe?:(job:SchedulerJob)=>Promise<void>){
   for(const message of messages){
     const j=message.body;
     if(!valid(j)||j.scheduledAt>now+60_000||now-j.scheduledAt>30*60_000){message.ack();continue;}
     if(j.kind==="probe"&&env.BOWCHIKA_SCHEDULER_MODE==="probe"){
-      log({event:"connect.scheduler.probe",scheduledAt:j.scheduledAt,receivedAt:now});
-      message.ack();continue;
+      try {
+        await verifyProbe?.(j);
+        log({event:"connect.scheduler.probe",scheduledAt:j.scheduledAt,receivedAt:now});
+        message.ack();
+      } catch {
+        log({event:"connect.scheduler.probe.error"});
+        message.retry({delaySeconds:60});
+      }
+      continue;
     }
     if(j.kind!=="campaign"||!dispatchAllowed(env)){message.ack();continue;}
     try{
