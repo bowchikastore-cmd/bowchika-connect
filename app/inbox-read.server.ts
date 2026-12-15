@@ -12,14 +12,18 @@ export function isOwnerChat(shop:string, phone:string) {
 
 // Only acknowledge a provider ID retrieved from this conversation on the server.
 // No message body or destination may be supplied by the browser.
-async function acknowledge(messageId:string) {
+async function acknowledge(messageId:string,attempt=0):Promise<boolean> {
   const config=getWhatsAppConfig();
   const res=await fetch("https://graph.facebook.com/"+config.apiVersion+"/"+encodeURIComponent(config.phoneNumberId)+"/messages",{
-    method:"POST",redirect:"error",signal:AbortSignal.timeout(8000),
+    method:"POST",redirect:"manual",signal:AbortSignal.timeout(8000),
     headers:{Authorization:"Bearer "+config.accessToken,"Content-Type":"application/json"},
     body:JSON.stringify({messaging_product:"whatsapp",status:"read",message_id:messageId}),
   });
-  return res.ok && (await res.json() as {success?:boolean}).success === true;
+  const body=await res.json().catch(()=>null) as {success?:boolean;error?:{code?:number}}|null;
+  if (res.ok && body?.success === true) return true;
+  if (res.status>=500 && attempt===0) return acknowledge(messageId,1);
+  console.warn("connect.read.receipt.rejected",res.status,Number(body?.error?.code)||0);
+  return false;
 }
 
 export async function readSnapshot(db:PrismaClient,shop:string,id:string,version:string,unread:number) {
@@ -35,7 +39,8 @@ export async function readSnapshot(db:PrismaClient,shop:string,id:string,version
   if(!(await db.whatsAppConversation.updateMany({where,data:{unreadCount:0}})).count) return "stale";
   const mid=item.messages[0]?.whatsappMessageId;
   if(mid?.startsWith("wamid.") && isOwnerChat(shop,item.phoneNumber)) {
-    const confirmed=await acknowledge(mid).catch(()=>false);
+    const confirmed=await acknowledge(mid).catch(()=>{console.warn("connect.read.receipt.network");return false;});
+    if(confirmed)await db.whatsAppMessage.updateMany({where:{shop,conversationId:id,direction:"INBOUND",whatsappMessageId:mid},data:{status:"READ"}});
     return confirmed ? "confirmed" : "unconfirmed";
   }
   return "local";

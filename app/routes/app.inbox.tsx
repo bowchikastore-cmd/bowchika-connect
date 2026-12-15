@@ -643,6 +643,7 @@ export default function InboxPage() {
   const readFetcher=useFetcher<{receipt?:string;conversationId?:string;error?:string}>();
   const historyRef=useRef<HTMLDivElement>(null);
   const seenVersion=useRef("");
+  const nearBottom=useRef(true);
   const unread=selectedConversation?.unreadCount ?? 0;
   const version=selectedConversation?.updatedAt.toISOString() ?? "";
   const activeId=selectedConversation?.id;
@@ -742,7 +743,13 @@ export default function InboxPage() {
     if(!activeId || olderPage) return;
     const list=historyRef.current;
     if(list) list.scrollTop=list.scrollHeight;
+    nearBottom.current=true;
   },[activeId,olderPage]);
+  const latestMessageId=messages[messages.length-1]?.id;
+  useEffect(()=>{
+    const list=historyRef.current;
+    if(list && !olderPage && nearBottom.current)list.scrollTop=list.scrollHeight;
+  },[latestMessageId,olderPage]);
   useEffect(()=>{
     if(!activeId || !unread || olderPage || newChatOpen || readFetcher.state!=="idle")return;
     const list=historyRef.current;
@@ -999,7 +1006,7 @@ export default function InboxPage() {
                   <span className="bc-status bc-status-whatsapp">{testSendAvailable ? "WhatsApp" : "Read only"}</span>
                 </header>
 
-                <div ref={historyRef} className="bc-message-history" aria-live="polite">
+                <div ref={historyRef} onScroll={e=>{const el=e.currentTarget;nearBottom.current=el.scrollHeight-el.scrollTop-el.clientHeight<48;}} className="bc-message-history" aria-live="polite">
                   <div style={{display:"flex",gap:8,justifyContent:"center"}}>{olderPage && <Link className="bc-button" to={latestHistoryUrl}>Latest messages</Link>}{olderHistoryUrl && <Link className="bc-button" to={olderHistoryUrl}>Earlier messages</Link>}</div>
                   {messages.map((message) => (
                     <article
