@@ -1,3 +1,4 @@
+import {runOwnerUtilityCheck} from "./whatsapp.server";
 import { simulateScheduledCampaign } from "./dev-campaign-probe.server";
 // React 18 selects its browser server renderer under Worker's module conditions.
 import * as serverRenderer from "react-dom/server";
@@ -72,6 +73,8 @@ export async function recordDevSchedulerProbe(connectionString: string, schedule
       stage = "campaign";
       await simulateScheduledCampaign(tx, new Date());
       });
+      stage = "owner-utility";
+      await runOwnerUtilityCheck(client);
     });
   } catch (error) {
     const code = typeof error === "object" && error !== null && "code" in error

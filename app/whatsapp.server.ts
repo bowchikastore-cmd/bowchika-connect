@@ -1,3 +1,4 @@
+import { devShop, ownerPayload, ownerTestEnabled, requestKey } from "./dev-utility.server";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { Prisma, PrismaClient } from "@prisma/client";
 import {
@@ -87,7 +88,7 @@ export const getWhatsAppDeliverySettings = async (database: PrismaClient, shop: 
   const senderEngine = stored?.senderEngine ?? "render";
   const activeEngine = process.env.BOWCHIKA_SENDER_ENGINE ?? "render";
   const engineMatches = ["render", "cloudflare"].includes(activeEngine) && activeEngine === senderEngine;
-  const master = configured && engineMatches && !emergencyStopped && (stored?.masterEnabled ?? true);
+  const master = !process.env.BOWCHIKA_DEV_SHOP && configured && engineMatches && !emergencyStopped && (stored?.masterEnabled ?? true);
   return {
     configured,
     emergencyStopped,
@@ -196,6 +197,12 @@ export const sendWhatsAppApiRequest = async (
   config: WhatsAppConfig,
   payload: Record<string, unknown>,
 ) => {
+  if (process.env.BOWCHIKA_DEV_SHOP || process.env.SHOPIFY_APP_URL === "https://bowchika-connect-dev.bowchika-global.workers.dev") {
+    const phone = getWhatsAppTestRecipient();
+    if (!phone || !ownerTestEnabled(phone) || JSON.stringify(payload) !== JSON.stringify(ownerPayload(phone))) {
+      throw new WhatsAppConfigurationError("Dev recipient or template blocked");
+    }
+  }
   let response: Response;
   try {
     response = await fetch(
@@ -368,3 +375,27 @@ export const isValidWhatsAppWebhookSignature = (
     .digest("hex")}`;
   return safeStringEqual(expected.toLowerCase(), signature.toLowerCase());
 };
+
+// Queue-only Dev acceptance. The unique (shop,clientRequestId) insert occurs
+// before the HTTP request. Even a timeout or a second worker cannot resend.
+export async function runOwnerUtilityCheck(db: PrismaClient) {
+  const phone = getWhatsAppTestRecipient();
+  if (!phone || !ownerTestEnabled(phone)) return;
+  const shop = devShop;
+  const prior = await db.whatsAppMessage.findUnique({where:{shop_clientRequestId:{shop,clientRequestId:requestKey}},select:{id:true}});
+  if (prior) return;
+  const prefs = await db.whatsAppDeliverySettings.findUnique({where:{shop}});
+  if (!prefs?.masterEnabled || prefs.senderEngine !== "cloudflare" ||
+      prefs.campaignEnabled !== false || prefs.inboxEnabled !== false) return;
+  const approved = await db.approvedWhatsAppTemplate.findFirst({where:{
+    shop,category:"UTILITY",name:"confirm_email",language:"en",syncedAt:{gte:new Date(Date.now()-3600000)},
+  }});
+  if (!approved || await db.whatsAppContactSuppression.findFirst({where:{shop,phoneNumber:phone}})) return;
+  const config=getWhatsAppConfig();
+  const body=JSON.parse(approved.components).find((part:{type:string})=>part.type==="BODY");
+  if (!body || typeof body.text !== "string" || !body.text.includes("{{1}}")) return;
+  await sendAndPersistWhatsAppMessage(db,config,ownerPayload(phone),{
+    shop,phoneNumber:phone,clientRequestId:requestKey,type:"TEMPLATE",
+    text:body.text.replace("{{1}}","Shubham (Bowchika V2 test)"),
+  });
+}

@@ -11,7 +11,7 @@ const runtime = serverBuild.entry.module as ServerBuild["entry"]["module"] & {
   recordDevSchedulerProbe: typeof recordDevSchedulerProbe;
 };
 
-type Bindings = SchedulerEnv & { HYPERDRIVE?: { connectionString: string }; SHOPIFY_APP_URL?:string; BOWCHIKA_DEV_SHOP?:string; BOWCHIKA_DEV_PROBE_UNTIL?:string; BOWCHIKA_DEV_RELEASE?:string };
+type Bindings = SchedulerEnv & { WHATSAPP_TEST_SENDING_ENABLED?:string; WHATSAPP_CAMPAIGN_SENDING_ENABLED?:string; WHATSAPP_INBOX_SENDING_ENABLED?:string; HYPERDRIVE?: { connectionString: string }; SHOPIFY_APP_URL?:string; BOWCHIKA_DEV_SHOP?:string; BOWCHIKA_DEV_PROBE_UNTIL?:string; BOWCHIKA_DEV_RELEASE?:string };
 
 // Finite acceptance window supplied by the hosted Dev build. Invalid/missing values fail closed.
 const isProbeOpen = (env: Bindings, at: number) => {
@@ -21,7 +21,10 @@ const isProbeOpen = (env: Bindings, at: number) => {
 const isIsolatedDev = (env: Bindings) =>
   env.BOWCHIKA_DEV_SHOP === "bowchika-connect-dev.myshopify.com"
   && env.SHOPIFY_APP_URL === "https://bowchika-connect-dev.bowchika-global.workers.dev"
-  && env.WHATSAPP_EMERGENCY_STOP === "true";
+  && (env.WHATSAPP_EMERGENCY_STOP === "true" ||
+      (env.WHATSAPP_EMERGENCY_STOP === "false" && env.WHATSAPP_TEST_SENDING_ENABLED === "true" &&
+       env.WHATSAPP_CAMPAIGN_SENDING_ENABLED === "false" && env.WHATSAPP_INBOX_SENDING_ENABLED === "false" &&
+       env.BOWCHIKA_SCHEDULER_MODE === "probe"));
 
 export default {
   fetch(request: Request, env: Bindings) {
@@ -35,7 +38,7 @@ export default {
         queueBound: Boolean(env.BOWCHIKA_JOB_QUEUE),
         schedulerProbe: env.BOWCHIKA_SCHEDULER_MODE === "probe",
         probeWindowOpen: isProbeOpen(env, Date.now()),
-        sendingDisabled: true,
+        sendingDisabled: env.WHATSAPP_EMERGENCY_STOP === "true",
       }, {headers:{"Cache-Control":"no-store"}});
     }
     return runtime.withRequestPrisma(env.HYPERDRIVE?.connectionString, () => handleRequest(request));
