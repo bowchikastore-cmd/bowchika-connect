@@ -8,14 +8,48 @@ import { usePreferences } from "../theme-provider";
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const {session}=await authenticate.admin(request);
   const delivery=await getWhatsAppDeliverySettings(prisma,session.shop);
-  return {delivery};
+  const probe = process.env.BOWCHIKA_SCHEDULER_MODE === "probe" &&
+    session.shop === "bowchika-connect-dev.myshopify.com" && delivery.emergencyStopped;
+  const heartbeat = probe ? await prisma.$queryRaw<Array<{received_at: Date}>>`SELECT received_at FROM connect_dev_probe.heartbeat WHERE id='scheduler'` : [];
+  return {delivery, probe, lastProbe: heartbeat[0]?.received_at ?? null,
+    until: probe ? Number(process.env.BOWCHIKA_DEV_PROBE_UNTIL || 0) : 0};
 };
 
 export const action = async ({request}: ActionFunctionArgs) => {
-  const {session}=await authenticate.admin(request);
+  const {session,admin}=await authenticate.admin(request);
+  const form=await request.formData();
+  if (form.get("intent") === "register-dev-events") {
+    const origin = "https://bowchika-connect-dev.bowchika-global.workers.dev";
+    if (session.shop !== "bowchika-connect-dev.myshopify.com" || session.shop !== process.env.BOWCHIKA_DEV_SHOP ||
+      process.env.SHOPIFY_APP_URL !== origin || process.env.BOWCHIKA_LIFECYCLE_CAPTURE_ENABLED !== "true" ||
+      process.env.WHATSAPP_EMERGENCY_STOP !== "true" || process.env.BOWCHIKA_SCHEDULER_MODE !== "probe")
+      return Response.json({error:"Disabled outside isolated Dev."},{status:403});
+    const uri = origin + "/webhooks/shopify/lifecycle";
+    const topics = ["ORDERS_CREATE","ORDERS_CANCELLED","FULFILLMENTS_CREATE","FULFILLMENTS_UPDATE","FULFILLMENT_EVENTS_CREATE"];
+    const existing = await admin.graphql(`#graphql
+      query DevSubscriptions($uri:String!) { webhookSubscriptions(first: 50, uri:$uri) { nodes { topic uri } } }`,
+      {variables:{uri}});
+    const {data} = await existing.json();
+    if (!data?.webhookSubscriptions) return Response.json({error:"Unable to check Dev subscriptions."},{status:502});
+    const missing = topics.filter(topic=>!data.webhookSubscriptions.nodes.some((n:{topic:string;uri:string})=>n.topic===topic && n.uri===uri));
+    const failed:string[]=[];
+    for (const topic of missing) {
+      try {
+        const response = await admin.graphql(`#graphql
+          mutation DevSubscription($topic:WebhookSubscriptionTopic!, $input:WebhookSubscriptionInput!) {
+            webhookSubscriptionCreate(topic:$topic,webhookSubscription:$input) {
+              webhookSubscription { id } userErrors { field message }
+            }
+          }`,{variables:{topic,input:{uri,format:"JSON"}}});
+        const result = await response.json();
+        if (!result.data?.webhookSubscriptionCreate?.webhookSubscription?.id) failed.push(topic);
+      } catch { failed.push(topic); }
+    }
+    return Response.json(failed.length ? {error:"Check Dev subscriptions for " + failed.join(", ")} :
+      {success:"Five Dev store webhook topics registered. No customer sending."});
+  }
   const current=await getWhatsAppDeliverySettings(prisma,session.shop);
   if(!current.configured) return Response.json({error:"WhatsApp is not configured for this shop."},{status:403});
-  const form=await request.formData();
   const key=String(form.get("key")??"");
   const value=String(form.get("enabled")??"");
   if (!["masterEnabled","campaignEnabled","inboxEnabled"].includes(key) || !["true","false"].includes(value)) return Response.json({error:"Invalid switch."},{status:400});
@@ -26,7 +60,7 @@ export const action = async ({request}: ActionFunctionArgs) => {
 
 export default function SettingsPage() {
   const { theme, density, setTheme, setDensity } = usePreferences();
-  const {delivery}=useLoaderData<typeof loader>();
+  const {delivery,probe,lastProbe,until}=useLoaderData<typeof loader>();
   const fetcher=useFetcher<{success?:string;error?:string}>();
   const switches=[
     {key:"masterEnabled",label:"All WhatsApp sending",enabled:delivery.masterPreference,description:"Emergency pause for campaigns, inbox and test sends. Inbound webhooks remain active."},
@@ -44,16 +78,17 @@ export default function SettingsPage() {
 
         <section className="bc-settings-group" aria-labelledby="delivery-heading">
           <div><h2 id="delivery-heading" style={{fontSize:16,margin:0}}>WhatsApp delivery</h2><p style={{color:"var(--bc-muted)",fontSize:13}}>Saved for this store. No server redeploy required. Turning sending back on can resume previously queued or due campaigns. In-flight requests may finish after turning off.</p></div>
-          {delivery.emergencyStopped && <p role="alert">The server emergency stop is active; outbound sending is blocked.</p>}
-          {!delivery.configured && <p role="alert">WhatsApp is not configured for this store.</p>}
+          {delivery.emergencyStopped && <p style={{color:"var(--bc-text)"}} role="alert">The server emergency stop is active; outbound sending is blocked.</p>}
+          {!delivery.configured && <p style={{color:"var(--bc-text)"}} role="alert">WhatsApp is not configured for this store.</p>}
           {switches.map(item=><div key={item.key} style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:16,padding:"12px 0",borderBottom:"1px solid var(--bc-border)"}}>
             <div><strong>{item.label}</strong><p style={{fontSize:12,color:"var(--bc-muted)",margin:"4px 0"}}>{item.description}</p></div>
             <fetcher.Form method="post"><input type="hidden" name="key" value={item.key}/><input type="hidden" name="enabled" value={String(!item.enabled)}/><button type="submit" role="switch" aria-label={item.label} aria-checked={item.enabled} className="bc-button" disabled={!delivery.configured||fetcher.state!=="idle"} style={{minWidth:76,background:item.enabled?"#067647":"var(--bc-surface-muted)",color:item.enabled?"white":"var(--bc-text)"}}>{item.enabled?"ON":"OFF"}</button></fetcher.Form>
           </div>)}
-          <p role="status" style={{fontSize:13}}>Effective state: Campaigns {delivery.campaign?"ON":"OFF"} · Inbox {delivery.inbox?"ON":"OFF"}</p>
+          <p role="status" style={{fontSize:13,color:"var(--bc-text)"}}>Effective state: Campaigns {delivery.campaign?"ON":"OFF"} · Inbox {delivery.inbox?"ON":"OFF"}</p>
           {fetcher.data?.success && <p role="status">{fetcher.data.success}</p>}
-          {fetcher.data?.error && <p role="alert">{fetcher.data.error}</p>}
-          <p style={{fontSize:12,color:"var(--bc-muted)"}}>Last worker contact: {delivery.lastWorkerAt ? new Date(delivery.lastWorkerAt).toLocaleString("en-IN",{timeZone:"Asia/Kolkata"}) : "Not recorded yet"}. The scheduler must be running to process campaigns when the browser is closed.</p>
+          {fetcher.data?.error && <p style={{color:"var(--bc-text)"}} role="alert">{fetcher.data.error}</p>}
+          {probe && <fetcher.Form method="post"><button className="bc-button" name="intent" value="register-dev-events" disabled={fetcher.state!=="idle"}>Register Dev order and fulfilment webhooks</button></fetcher.Form>}
+          <p style={{fontSize:12,color:"var(--bc-muted)"}}>{probe ? <span>Cloudflare Dev scheduler · Simulation only · Last check-in {lastProbe ? new Date(lastProbe).toLocaleString("en-IN",{timeZone:"Asia/Kolkata"}) + " IST" : "pending"} · Test window ends {new Date(until).toLocaleString("en-IN",{timeZone:"Asia/Kolkata"})} IST. No messages are sent.</span> : <span>Last worker contact: {delivery.lastWorkerAt ? new Date(delivery.lastWorkerAt).toLocaleString("en-IN",{timeZone:"Asia/Kolkata"}) : "Not recorded yet"}. The scheduler must be running to process campaigns when the browser is closed.</span>}</p>
         </section>
         <section className="bc-settings-group" aria-labelledby="appearance-heading">
           <div>

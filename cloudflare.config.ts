@@ -27,7 +27,7 @@ export default defineConfig({
     compatibilityDate: "2026-12-11",
     compatibilityFlags: ["nodejs_compat"],
     ...(hostedDevBuild ? { observability: { enabled: true } } : {}),
-    ...(probeQueue ? {triggers:[triggers.scheduled({schedule:"*/15 * * * *"}),triggers.queue({name:probeQueue,maxBatchSize:1,maxBatchTimeout:1,maxConcurrency:1,maxRetries:2,retryDelay:60})]} : {}),
+    ...(probeQueue ? {triggers:[triggers.scheduled({schedule:"*/2 * * * *"}),triggers.queue({name:probeQueue,maxBatchSize:1,maxBatchTimeout:1,maxConcurrency:1,maxRetries:2,retryDelay:60})]} : {}),
     env: {
       ...(probeQueue?{BOWCHIKA_JOB_QUEUE:bindings.queue({name:probeQueue})}:{}),
       BOWCHIKA_SCHEDULER_MODE:bindings.text(probeQueue?"probe":"off"),
@@ -41,7 +41,7 @@ export default defineConfig({
       SHOPIFY_API_SECRET: devClientId ? bindings.secret() : bindings.text("cf-test-placeholder-secret"),
       SCOPES: bindings.text(devClientId ? "read_customers,read_orders,read_products,read_fulfillments" : "read_customers,read_orders"),
       BOWCHIKA_DEV_SHOP: bindings.text("bowchika-connect-dev.myshopify.com"),
-      BOWCHIKA_LIFECYCLE_CAPTURE_ENABLED: bindings.text("false"),
+      BOWCHIKA_LIFECYCLE_CAPTURE_ENABLED: bindings.text(hostedDevBuild && storePreview ? "true" : "false"),
       WHATSAPP_EMERGENCY_STOP: bindings.text("true"),
       WHATSAPP_CAMPAIGN_SENDING_ENABLED: bindings.text("false"),
       WHATSAPP_INBOX_SENDING_ENABLED: bindings.text("false"),

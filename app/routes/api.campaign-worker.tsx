@@ -1,3 +1,4 @@
+import { claimRecipient, findDueCampaigns } from "../campaign-queue.server";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
 import { getWhatsAppConfig, sendAndPersistWhatsAppMessage, getConfiguredWhatsAppShop, getWhatsAppDeliverySettings, isRetryableWhatsAppRejection, WhatsAppApiError, whatsAppApiErrorMessage, safeStringEqual } from "../whatsapp.server";
@@ -81,24 +82,7 @@ export const action=async({request}:ActionFunctionArgs)=>{
   }
   const now=new Date();
   const activeStatuses = ["QUEUED", "SCHEDULED", "SENDING"];
-  const finalRecipientStatuses = ["SENT", "DELIVERED", "READ", "FAILED", "SKIPPED", "CANCELLED", "NEEDS_REVIEW"];
-  const campaigns=await prisma.whatsAppCampaign.findMany({
-    where: {
-      shop: configuredShop,
-      ...(requestedCampaignId ? { id: requestedCampaignId } : {}),
-      status: { in: activeStatuses },
-      AND: [
-        { OR: [{ scheduledAt: null }, { scheduledAt: { lte: now } }] },
-        { OR: [
-          // Future retry backoffs and in-flight recipients must not occupy all worker slots.
-          { recipients: { some: { status: "QUEUED", OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: now } }] } } },
-          // Recovery can leave only terminal/review recipients; finalize those campaigns too.
-          { recipients: { some: {}, every: { status: { in: finalRecipientStatuses } } } },
-        ] },
-      ],
-    },
-    orderBy:{createdAt:"asc"},take:3,
-  });
+  const campaigns = await findDueCampaigns(prisma, configuredShop, now, requestedCampaignId);
   const canSendCampaign = (campaignId: string, shop: string) =>
     prisma.whatsAppCampaign.findFirst({
       where: {
@@ -134,10 +118,7 @@ export const action=async({request}:ActionFunctionArgs)=>{
       const campaignBeforeClaim = await canSendCampaign(campaign.id, campaign.shop);
       if (!campaignBeforeClaim) break;
       // Claim each queued recipient atomically so overlapping worker invocations cannot both send it.
-      const claim = await prisma.whatsAppCampaignRecipient.updateMany({
-        where:{id:recipient.id,shop:campaign.shop,campaignId:campaign.id,status:"QUEUED",attempts:recipient.attempts},
-        data:{status:"PROCESSING",attempts:{increment:1},nextAttemptAt:null},
-      });
+      const claim = await claimRecipient(prisma, campaign, recipient);
       if(claim.count!==1) continue;
       const campaignAfterClaim = await canSendCampaign(campaign.id, campaign.shop);
       if (!campaignAfterClaim) {

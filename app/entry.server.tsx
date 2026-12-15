@@ -1,3 +1,4 @@
+import { simulateScheduledCampaign } from "./dev-campaign-probe.server";
 // React 18 selects its browser server renderer under Worker's module conditions.
 import * as serverRenderer from "react-dom/server";
 import { ServerRouter, type EntryContext } from "react-router";
@@ -68,6 +69,8 @@ export async function recordDevSchedulerProbe(connectionString: string, schedule
       `;
       stage = "automation";
       await processDueTestJobs(tx,"bowchika-connect-dev.myshopify.com",new Date(),10);
+      stage = "campaign";
+      await simulateScheduledCampaign(tx, new Date());
       });
     });
   } catch (error) {
