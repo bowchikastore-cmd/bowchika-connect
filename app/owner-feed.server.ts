@@ -71,28 +71,41 @@ export async function mergeOwnerEvents(tx:Prisma.TransactionClient, shop:string,
 
 // Only the owner-scoped read-only view is available on this second binding.
 // Its connection never leaves the server. All writes go to the isolated Dev DB.
-export async function refreshOwnerFeed(shop:string) {
+export async function refreshOwnerFeed(shop:string,background=false) {
   const source=ownerFeedConnection(),phone=getWhatsAppTestRecipient();
   if(!source || !phone || !isOwnerChat(shop,phone))return;
   const db=getRequestPrisma();
+  let stage="check";
+  try {
   const state=await db.$queryRaw<Array<{recent:boolean;ok:boolean}>>`
-    SELECT EXISTS(SELECT 1 FROM connect_dev_probe.heartbeat WHERE id='owner-feed' AND received_at>now()-interval '10 seconds') as recent,
+    SELECT EXISTS(SELECT 1 FROM connect_dev_probe.owner_feed WHERE id='owner-feed' AND received_at>now()-interval '10 seconds') as recent,
       current_database()='bowchika_cloudflare_smoke' AND current_user='bowchika_cloudflare_dashboard' AS ok`;
   if(!state[0]?.ok)throw new Error("Unexpected sync destination");
-  if(state[0].recent)return;
+  if(state[0].recent && !background)return;
+  stage="source";
   const rows=await withRequestPrisma(source,()=>getRequestPrisma().$queryRaw<EventRow[]>`
     SELECT kind,mid,direction,type,text,status,at FROM connect_dev_owner_feed.events
     WHERE current_user='connect_dev_owner_reader' ORDER BY at DESC,mid DESC,kind DESC LIMIT 500`);
+  stage="merge";
   rows.reverse();
   await db.$transaction(async tx=>{
     const locked=await tx.$queryRaw<Array<{ok:boolean}>>`SELECT pg_try_advisory_xact_lock(831459026) as ok`;
     if(!locked[0]?.ok)return;
     await mergeOwnerEvents(tx,shop,phone,rows);
-    await tx.$executeRaw`INSERT INTO connect_dev_probe.heartbeat (id, scheduled_at, received_at)
-      VALUES ('owner-feed',now(),now()) ON CONFLICT(id) DO UPDATE SET scheduled_at=now(),received_at=now()`;
+    stage="checkpoint";
+    const events=rows.filter(r=>r.kind==="receipt").length;
+    await tx.$executeRaw`INSERT INTO connect_dev_probe.owner_feed AS f (id,received_at,source_count,receipt_count,last_background_at)
+      VALUES ('owner-feed',now(),${rows.length}::int,${events}::int,CASE WHEN ${background} THEN now() ELSE NULL END)
+      ON CONFLICT(id) DO UPDATE SET received_at=EXCLUDED.received_at,source_count=EXCLUDED.source_count,
+        receipt_count=EXCLUDED.receipt_count,last_background_at=COALESCE(EXCLUDED.last_background_at,f.last_background_at)`;
   },{timeout:15000});
+  } catch (e) {
+    const raw=(e as {meta?:{code?:string}})?.meta?.code;
+    console.error("connect.owner.sync.stage",stage,raw && /^[A-Z0-9]{5}$/.test(raw)?raw:"unknown");
+    throw e;
+  }
 }
 
 export async function syncInBackground(destination:string,source:string) {
-  return withRequestPrisma(destination,()=>refreshOwnerFeed(devShop),source);
+  return withRequestPrisma(destination,()=>refreshOwnerFeed(devShop,true),source);
 }
