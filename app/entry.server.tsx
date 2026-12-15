@@ -54,7 +54,7 @@ export async function recordDevSchedulerProbe(connectionString: string, schedule
       stage = "transaction";
       await client.$transaction(async (tx) => {
         stage = "identity";
-      const rows = await tx.$queryRaw<Array<{ database_name: string; role_name: string }>>`SELECT current_database() AS database_name, current_user AS role_name`;
+      const rows = await tx.$queryRaw<Array<{ database_name: string; role_name: string }>>`SELECT current_database()::text AS database_name, current_user::text AS role_name`;
       if (rows[0]?.database_name !== "bowchika_cloudflare_smoke" || rows[0]?.role_name !== "bowchika_cloudflare_dashboard") {
         throw new Error("Unexpected Dev database identity");
       }
