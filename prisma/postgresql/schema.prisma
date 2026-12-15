@@ -279,6 +279,7 @@ model WhatsAppDeliverySettings {
 // A shop-scoped, revisioned workflow draft. Sending is deliberately unavailable
 // until verified webhooks, durable jobs, and per-step eligibility are deployed.
 model AutomationWorkflowDraft {
+  testEnabledAt DateTime?
   id String @id @default(cuid())
   shop String
   name String
@@ -308,4 +309,26 @@ model ShopifyLifecycleReceipt {
   @@unique([shop, deliveryId])
   @@index([shop, receivedAt])
   @@index([shop, eventId])
+}
+
+model AutomationTestJob {
+  id String @id @default(cuid())
+  shop String
+  workflowId String
+  workflowRevision Int
+  workflowName String
+  eventKey String
+  orderId String
+  trigger String
+  templateId String
+  templateName String
+  stepIndex Int
+  dueAt DateTime
+  status String @default("QUEUED")
+  reason String?
+  finishedAt DateTime?
+  createdAt DateTime @default(now())
+  @@unique([shop, workflowId, eventKey, stepIndex])
+  @@index([shop, status, dueAt])
+  @@index([shop, orderId, status])
 }

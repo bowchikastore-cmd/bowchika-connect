@@ -4,6 +4,7 @@ import { ServerRouter, type EntryContext } from "react-router";
 import { isbot } from "isbot";
 import { addDocumentResponseHeaders } from "./shopify.server";
 import { getRequestPrisma, withRequestPrisma } from "./db.server";
+import { processDueTestJobs } from "./automation-test-engine.server";
 
 export const streamTimeout = 5000;
 
@@ -65,6 +66,8 @@ export async function recordDevSchedulerProbe(connectionString: string, schedule
         ON CONFLICT (id) DO UPDATE SET scheduled_at = EXCLUDED.scheduled_at, received_at = EXCLUDED.received_at
         WHERE connect_dev_probe.heartbeat.scheduled_at < EXCLUDED.scheduled_at
       `;
+      stage = "automation";
+      await processDueTestJobs(tx,"bowchika-connect-dev.myshopify.com",new Date(),10);
       });
     });
   } catch (error) {

@@ -1,7 +1,8 @@
 import type {ActionFunctionArgs} from "react-router";
 import {authenticate} from "../shopify.server";
 import prisma from "../db.server";
-import {normalizeLifecycleReceipt,captureLifecycleReceipt} from "../shopify-lifecycle.server";
+import {normalizeLifecycleReceipt} from "../shopify-lifecycle.server";
+import {captureAndPlanTestEvent,devAutomationTestAllowed} from "../automation-test-engine.server";
 
 export const action=async({request}:ActionFunctionArgs)=>{
   // Only the explicit test-store registration can capture lifecycle events.
@@ -11,9 +12,9 @@ export const action=async({request}:ActionFunctionArgs)=>{
   const length=request.headers.get("content-length");
   if(length&&Number(length)>1024*1024)return new Response("Payload too large",{status:413});
   const {shop,topic,payload}=await authenticate.webhook(request);
-  if(shop!==process.env.BOWCHIKA_DEV_SHOP)return new Response("Not found",{status:404});
+  if(!devAutomationTestAllowed(shop))return new Response("Not found",{status:404});
   let receipt;
   try{receipt=normalizeLifecycleReceipt(topic,payload,request.headers);}catch{return new Response("Invalid lifecycle event",{status:400});}
-  try{await captureLifecycleReceipt(prisma,shop,receipt);return new Response(null,{status:200});}
+  try{await captureAndPlanTestEvent(prisma,shop,receipt);return new Response(null,{status:200});}
   catch{console.error("Lifecycle receipt persistence failed");return new Response("Try again",{status:503});}
 };
