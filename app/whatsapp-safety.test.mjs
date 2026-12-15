@@ -448,6 +448,15 @@ try {
     });
     assert.equal(mediaMessage?.type, "IMAGE");
     assert.equal(mediaMessage?.text, "Local image caption");
+    const {readSnapshot}=await import("./inbox-read.server.ts");
+    assert.equal(await readSnapshot(prisma,shop,conversation.id,conversation.updatedAt.toISOString(),1),"stale");
+    const latest=await prisma.whatsAppConversation.findUniqueOrThrow({where:{id:conversation.id}});
+    assert.equal(latest.unreadCount,2);
+    const version=latest.updatedAt.toISOString();
+    assert.equal(await readSnapshot(prisma,"other.myshopify.com",conversation.id,version,2),"stale");
+    assert.equal(await readSnapshot(prisma,shop,conversation.id,version,2),"local");
+    assert.equal(await readSnapshot(prisma,shop,conversation.id,version,2),"stale");
+    assert.equal((await prisma.whatsAppConversation.findUniqueOrThrow({where:{id:conversation.id}})).unreadCount,0);
   });
 
   await check("spaced opt-out keyword creates phone suppression and revokes local campaign eligibility", async () => {

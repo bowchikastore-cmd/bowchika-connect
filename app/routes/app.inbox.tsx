@@ -1,3 +1,4 @@
+import {readSnapshot} from "../inbox-read.server";
 import { useEffect, useRef, useState } from "react";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import {
@@ -73,6 +74,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         lastMessageAt: true,
         lastInboundAt: true,
         unreadCount: true,
+        updatedAt: true,
       },
     }),
     prisma.approvedWhatsAppTemplate.findMany({
@@ -89,8 +91,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   ]);
   const selectedConversation =
     conversations.find((conversation) => conversation.id === selectedId) ??
-    (selectedId ? await prisma.whatsAppConversation.findFirst({where:{id:selectedId,shop:session.shop,isDemo:false},select:{id:true,phoneNumber:true,customerName:true,lastMessageAt:true,lastInboundAt:true,unreadCount:true}}):null) ??
-    conversations[0] ?? null;
+    (selectedId ? await prisma.whatsAppConversation.findFirst({where:{id:selectedId,shop:session.shop,isDemo:false},select:{id:true,phoneNumber:true,customerName:true,lastMessageAt:true,lastInboundAt:true,unreadCount:true,updatedAt:true}}):null) ??
+    null;
   const messages = selectedConversation
     ? await prisma.whatsAppMessage.findMany({
         where: {
@@ -211,17 +213,11 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
   if (intent === "mark-read") {
     const conversationId = formText(formData, "conversationId");
-    if (!conversationId) return json({ error: "Choose a conversation first." }, 400);
-    const updated = await prisma.whatsAppConversation.updateMany({
-      where: { id: conversationId, shop: session.shop },
-      data: { unreadCount: 0 },
-    });
-    if (updated.count === 0) {
-      return json({ error: "That conversation was not found for this shop." }, 404);
-    }
-    return json({ success: "Conversation marked as read." });
+    const result=await readSnapshot(prisma,session.shop,conversationId,formText(formData,"version"),Number(formText(formData,"unread")));
+    if(result==="invalid")return json({error:"Open the latest messages to mark this chat as read."},400);
+    if(result==="stale")return json({stale:true});
+    return json({success:"Conversation marked as read.",receipt:result,conversationId});
   }
-
 
   if (
     intent !== "send-reply" &&
@@ -642,6 +638,12 @@ export default function InboxPage() {
     inboxSendingReady,
   } = useLoaderData<typeof loader>();
   const actionFetcher = useFetcher<InboxActionData>();
+  const readFetcher=useFetcher<{receipt?:string;conversationId?:string;error?:string}>();
+  const historyRef=useRef<HTMLDivElement>(null);
+  const seenVersion=useRef("");
+  const unread=selectedConversation?.unreadCount ?? 0;
+  const version=selectedConversation?.updatedAt.toISOString() ?? "";
+  const activeId=selectedConversation?.id;
   const newChatFetcher = useFetcher<InboxActionData>();
   const revalidator = useRevalidator();
   const navigate = useNavigate();
@@ -726,13 +728,38 @@ export default function InboxPage() {
         void revalidator.revalidate();
       }
     };
-    const interval = window.setInterval(refreshWhenVisible, 30_000);
+    const interval = window.setInterval(refreshWhenVisible, 15_000);
     document.addEventListener("visibilitychange", refreshWhenVisible);
     return () => {
       window.clearInterval(interval);
       document.removeEventListener("visibilitychange", refreshWhenVisible);
     };
   }, [revalidator, olderPage]);
+
+  useEffect(()=>{
+    if(!activeId || olderPage) return;
+    const list=historyRef.current;
+    if(list) list.scrollTop=list.scrollHeight;
+  },[activeId,olderPage]);
+  useEffect(()=>{
+    if(!activeId || !unread || olderPage || newChatOpen || readFetcher.state!=="idle")return;
+    const list=historyRef.current;
+    const last=list?.querySelector("article:last-of-type");
+    if(!last || !list)return;
+    const key=activeId+"-"+version+"-"+unread;
+    const submit=()=>{
+      if(document.visibilityState!=="visible" || seenVersion.current===key)return;
+      const rect=last.getBoundingClientRect();
+      const panel=list.getBoundingClientRect();
+      if(rect.bottom<=Math.max(0,panel.top) || rect.top>=Math.min(window.innerHeight,panel.bottom))return;
+      seenVersion.current=key;
+      void readFetcher.submit({intent:"mark-read",conversationId:activeId,version,unread:String(unread)},{method:"post"});
+    };
+    const observer=new IntersectionObserver(entries=>{if(entries.some(e=>e.isIntersecting))submit();});
+    observer.observe(last);
+    document.addEventListener("visibilitychange",submit);
+    return ()=>{observer.disconnect();document.removeEventListener("visibilitychange",submit);};
+  },[activeId,version,unread,olderPage,newChatOpen,readFetcher,messages.length]);
 
   const selectedTemplate = approvedTemplates.find(
     (templateOption) => templateOption.id === templateId,
@@ -947,9 +974,11 @@ export default function InboxPage() {
                     <h2>{selectedConversation.customerName || "Customer"}</h2>
                     <p>{selectedConversation.phoneNumber}</p>
                   </div>
-                  {selectedConversation.unreadCount > 0 && (
+                  {!olderPage && selectedConversation.unreadCount > 0 && (
                     <actionFetcher.Form method="post">
                       <input type="hidden" name="intent" value="mark-read" />
+                      <input type="hidden" name="version" value={version} />
+                      <input type="hidden" name="unread" value={unread} />
                       <input
                         type="hidden"
                         name="conversationId"
@@ -964,10 +993,11 @@ export default function InboxPage() {
                       </button>
                     </actionFetcher.Form>
                   )}
+                  {readFetcher.data?.conversationId===activeId && readFetcher.data?.receipt==="unconfirmed" && <span role="status">Read locally. WhatsApp receipt unconfirmed.</span>}
                   <span className="bc-status bc-status-whatsapp">WhatsApp</span>
                 </header>
 
-                <div className="bc-message-history" aria-live="polite">
+                <div ref={historyRef} className="bc-message-history" aria-live="polite">
                   <div style={{display:"flex",gap:8,justifyContent:"center"}}>{olderPage && <Link className="bc-button" to={latestHistoryUrl}>Latest messages</Link>}{olderHistoryUrl && <Link className="bc-button" to={olderHistoryUrl}>Earlier messages</Link>}</div>
                   {messages.map((message) => (
                     <article

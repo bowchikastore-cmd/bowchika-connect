@@ -1,3 +1,4 @@
+import { isOwnerChat } from "../inbox-read.server";
 import { Prisma } from "@prisma/client";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
@@ -85,7 +86,7 @@ const processIncomingMessage = async (
   }
   const whatsappMessageId = message.id;
   const phoneNumber = getCustomerPhone(message.from);
-  if (!phoneNumber) return;
+  if (!phoneNumber || (process.env.BOWCHIKA_DEV_SHOP && !isOwnerChat(shop,phoneNumber))) return;
   const rawType = typeof message.type === "string" ? message.type : "unknown";
   const type = /^[a-z_]{1,32}$/i.test(rawType)
     ? rawType.toUpperCase()
@@ -288,6 +289,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         ) {
           continue;
         }
+        if (process.env.BOWCHIKA_DEV_SHOP && !isOwnerChat(shop, getCustomerPhone(statusEvent.recipient_id) ?? "")) continue;
         const whatsappMessageId = statusEvent.id;
         const transition = getWhatsAppStatusTransition(statusEvent.status);
         if (!transition) continue;
