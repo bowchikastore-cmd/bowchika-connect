@@ -1,10 +1,11 @@
 import { useState } from "react";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { Link, redirect, useFetcher, useLoaderData } from "react-router";
+import { Link, redirect, useFetcher, useLoaderData, useSearchParams, useRevalidator } from "react-router";
 import prisma from "../db.server";
 import { authenticate } from "../shopify.server";
 import { devAutomationTestAllowed, setWorkflowTestMode, reviseWorkflow } from "../automation-test-engine.server";
-import { allowedSources, buildDraftPreview, triggerOptions, validateWorkflow, variablesFor, type DraftStep, type TemplateDefinition, type VariableSource } from "../automation-draft";
+import { allowedSources, triggerOptions, validateWorkflow, variablesFor, type DraftStep, type TemplateDefinition, type VariableSource } from "../automation-draft";
+import { getWhatsAppTemplateRequirements } from "../whatsapp-shared";
 const select={id:true,name:true,language:true,category:true,components:true} as const;
 export const loader=async({request}:LoaderFunctionArgs)=>{
   const {session}=await authenticate.admin(request);
@@ -53,67 +54,577 @@ export const action=async({request}:ActionFunctionArgs)=>{
     return redirect("/app/automations?id="+encodeURIComponent(created.id));
   }catch(error){return Response.json({error:error instanceof Error?error.message:"Unable to save draft."},{status:400});}
 };
-function WorkflowEditor({selected,templates}:{selected:{id:string;name:string;trigger:string;steps:DraftStep[];revision:number}|null;templates:TemplateDefinition[]}){
-  const save=useFetcher<{error?:string;success?:string;id?:string;revision?:number}>();
-  const [name,setName]=useState(selected?.name??"Order notifications");
-  const [trigger,setTrigger]=useState(selected?.trigger??"ORDER_CREATED");
-  const [steps,setSteps]=useState<DraftStep[]>(selected?.steps??[{templateId:"",delaySeconds:0,mapping:{}}]);
-  const update=(index:number,patch:Partial<DraftStep>)=>setSteps(old=>old.map((step,i)=>i===index?{...step,...patch}:step));
-  return <save.Form method="post" className="bc-workflow-editor">
-    <input type="hidden" name="id" value={save.data?.id??selected?.id??""}/>
-    <input type="hidden" name="revision" value={save.data?.revision??selected?.revision??0}/>
-    <input type="hidden" name="steps" value={JSON.stringify(steps)}/>
-    <div className="bc-log-card" style={{display:"grid"}}>
-      <label>Workflow name<input name="name" value={name} onChange={e=>setName(e.target.value)} required maxLength={100}/></label>
-      <label>Shopify trigger<select name="trigger" value={trigger} onChange={e=>setTrigger(e.target.value)}>{triggerOptions.map(t=><option key={t.value} value={t.value}>{t.label}</option>)}</select></label>
-      <small>Save changes before enabling Dev test mode. Real customer sending is not enabled.</small>
-    </div>
-    {steps.map((step,i)=>{
-      const template=templates.find(t=>t.id===step.templateId);
-      let fields:ReturnType<typeof variablesFor>=[];let issue="";let preview="";
-      if(template){try{fields=variablesFor(template.components);preview=buildDraftPreview(step,template);}catch(error){issue=error instanceof Error?error.message:"Check template mapping.";}}
-      return <div className="bc-log-card" style={{display:"grid"}} key={i}>
-        <div style={{display:"flex",justifyContent:"space-between",gap:12,alignItems:"center"}}><h2 style={{fontSize:17,margin:0}}>Message {i+1}</h2><button className="bc-button" type="button" disabled={steps.length===1} onClick={()=>setSteps(old=>old.filter((_,j)=>j!==i))}>Remove</button></div>
-        <label>Approved template<select value={step.templateId} onChange={e=>update(i,{templateId:e.target.value,mapping:{}})}><option value="">Select a template</option>{templates.map(t=><option key={t.id} value={t.id}>{t.name} · {t.language} · {t.category}</option>)}</select></label>
-        <div style={{display:"flex",gap:12,flexWrap:"wrap",alignItems:"end"}}>
-          <label>{i===0?"Delay after trigger":"Delay after previous scheduled step"} (seconds)<input type="number" min={0} max={2592000} step={1} value={step.delaySeconds} onChange={e=>update(i,{delaySeconds:Number(e.target.value)})}/></label>
-          {[0,60,3600,108000,86400].map(delay=><button key={delay} type="button" className="bc-button" onClick={()=>update(i,{delaySeconds:delay})}>{delay===0?"Immediate":delay===60?"1 min":delay===3600?"1 hr":delay===108000?"30 hr":"24 hr"}</button>)}
+
+const labels: Record<VariableSource, string> = {
+  "customer.firstName": "First name",
+  "order.number": "Order number",
+  "order.products": "Products",
+  "order.total": "Order total",
+  "order.currency": "Currency",
+  "order.shippingAddress": "Shipping address",
+  "shipment.trackingNumber": "Tracking number",
+  "shipment.carrier": "Carrier",
+  "shipment.trackingUrl": "Tracking link",
+  "product.imageUrl": "Product image",
+};
+
+function MessagePreview({
+  content,
+  step,
+  trigger,
+}: {
+  content?: ReturnType<typeof getWhatsAppTemplateRequirements>;
+  step: DraftStep;
+  trigger: string;
+}) {
+  function chip(key: string, fallback: string) {
+    const source = step.mapping[key];
+    const mapped = allowedSources(key, trigger).includes(source);
+    return (
+      <mark className={mapped ? "mapped" : ""}>
+        {mapped ? labels[source] : fallback}
+      </mark>
+    );
+  }
+  function format(value: string, area: string) {
+    return value
+      .split(/(\{\{\s*[A-Za-z0-9_]+\s*\}\}|\*[^*\n{}]+\*)/g)
+      .map((part, i) => {
+        const token = part.match(/^\{\{\s*(\w+)\s*\}\}$/);
+        if (token)
+          return (
+            <span key={i}>
+              {chip(
+                area + "." + token[1],
+                "{{" + area.replaceAll(".", "_") + "_" + token[1] + "}}",
+              )}
+            </span>
+          );
+        return part.startsWith("*") && part.endsWith("*") && part.length > 2 ? (
+          <strong key={i}>{part.slice(1, -1)}</strong>
+        ) : (
+          part
+        );
+      });
+  }
+  return (
+    <aside className="wa-preview" aria-label="WhatsApp preview">
+      <div className="wa-title">
+        <b aria-hidden="true">B</b>
+        <strong>Bowchika</strong>
+        <span>WhatsApp preview</span>
+      </div>
+      {content ? (
+        <div className="wa-bubble" aria-live="polite">
+          {content.header?.format === "IMAGE" && (
+            <div className="wa-photo">{chip("image", "Header image")}</div>
+          )}
+          {content.header?.format === "TEXT" && (
+            <strong>{format(content.header.text, "header")}</strong>
+          )}
+          <div>{format(content.bodyText, "body")}</div>
+          {content.footerText && <small>{content.footerText}</small>}
+          {content.previewButtons.map((button, index) => (
+            <div key={index} className="wa-action">
+              {button.type === "URL" ? "↗ " : ""}
+              {button.label}
+              {button.url.includes("{{") && (
+                <small>{format(button.url, "button." + index)}</small>
+              )}
+            </div>
+          ))}
         </div>
-        {fields.map(f=><label key={f.key}>{f.label}<select value={step.mapping[f.key]??""} onChange={e=>update(i,{mapping:{...step.mapping,[f.key]:e.target.value as VariableSource}})}><option value="">Select variable</option>{allowedSources(f.key,trigger).map(s=><option key={s} value={s}>{s}</option>)}</select></label>)}
-        {preview&&<details><summary>Sample message preview</summary><p style={{whiteSpace:"pre-wrap",overflowWrap:"anywhere"}}>{preview}</p><small>Fictional sample values only.</small></details>}
-        {issue&&<small role="status" style={{color:"var(--bc-warning)"}}>{issue}</small>}
-      </div>;
-    })}
-    <div style={{display:"flex",gap:12,flexWrap:"wrap"}}><button className="bc-button" type="button" disabled={steps.length>=10} onClick={()=>setSteps(old=>[...old,{templateId:"",delaySeconds:60,mapping:{}}])}>+ Add message</button><button className="bc-button bc-button-primary" type="submit" disabled={save.state!=="idle"}>Save draft</button></div>
-    {save.data?.success&&<p role="status">{save.data.success}</p>}{save.data?.error&&<p role="alert" style={{color:"var(--bc-danger)"}}>{save.data.error}</p>}
-  </save.Form>;
+      ) : (
+        <div className="wa-empty">
+          Choose an approved template to preview your message.
+        </div>
+      )}
+    </aside>
+  );
 }
-function TestControls({id,revision,enabled,windowOpen}:{id:string;revision:number;enabled:boolean;windowOpen:boolean}){
-  const toggle=useFetcher<{error?:string}>();
-  return <section className="bc-log-card" style={{display:"grid"}}>
-    <h2 style={{fontSize:17,margin:0}}>Dev test mode</h2>
-    <p>{enabled?"Enabled for new test events":"Disabled"} · {windowOpen?"Scheduler acceptance window open":"Scheduler acceptance window closed"}</p>
-    <small>Test events create durable simulation jobs. Editing or disabling the workflow cancels its pending jobs. No customer messages are sent.</small>
-    <toggle.Form method="post">
-      <input type="hidden" name="id" value={id}/>
-      <input type="hidden" name="revision" value={revision}/>
-      <button type="submit" name="intent" value={enabled?"disable-test":"enable-test"} className="bc-button" disabled={toggle.state!=="idle"}>{enabled?"Disable test mode":"Enable test mode"}</button>
-    </toggle.Form>
-    {toggle.data?.error&&<p role="alert">{toggle.data.error}</p>}
-  </section>;
+
+function WorkflowEditor({
+  selected,
+  templates,
+}: {
+  selected: {
+    id: string;
+    name: string;
+    trigger: string;
+    steps: DraftStep[];
+    revision: number;
+  } | null;
+  templates: TemplateDefinition[];
+}) {
+  const save = useFetcher<{
+    error?: string;
+    success?: string;
+    id?: string;
+    revision?: number;
+  }>();
+  const [name, setName] = useState(selected?.name ?? "Order notifications");
+  const [trigger, setTrigger] = useState(selected?.trigger ?? "ORDER_CREATED");
+  const [steps, setSteps] = useState<DraftStep[]>(
+    selected?.steps ?? [{ templateId: "", delaySeconds: 0, mapping: {} }],
+  );
+  const update = (index: number, patch: Partial<DraftStep>) =>
+    setSteps((old) =>
+      old.map((step, i) => (i === index ? { ...step, ...patch } : step)),
+    );
+  return (
+    <save.Form method="post" className="bc-workflow-editor">
+      <input
+        type="hidden"
+        name="id"
+        value={save.data?.id ?? selected?.id ?? ""}
+      />
+      <input
+        type="hidden"
+        name="revision"
+        value={save.data?.revision ?? selected?.revision ?? 0}
+      />
+      <input type="hidden" name="steps" value={JSON.stringify(steps)} />
+      <div className="bc-log-card wa-pair">
+        <label>
+          Workflow name
+          <input
+            name="name"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            required
+            maxLength={100}
+          />
+        </label>
+        <label>
+          Shopify trigger
+          <select
+            name="trigger"
+            value={trigger}
+            onChange={(e) => setTrigger(e.target.value)}
+          >
+            {triggerOptions.map((t) => (
+              <option key={t.value} value={t.value}>
+                {t.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      {steps.map((step, i) => {
+        const template = templates.find((t) => t.id === step.templateId);
+        let fields: ReturnType<typeof variablesFor> = [];
+        let issue = "";
+        let content:
+          ReturnType<typeof getWhatsAppTemplateRequirements> | undefined;
+        if (template) {
+          try {
+            content = getWhatsAppTemplateRequirements(template.components);
+            fields = variablesFor(template.components);
+          } catch (error) {
+            issue =
+              error instanceof Error
+                ? error.message
+                : "Check template mapping.";
+          }
+        }
+        return (
+          <div className="bc-log-card wa-split" key={i}>
+            <div className="wa-fields">
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  gap: 12,
+                  alignItems: "center",
+                }}
+              >
+                <h2 style={{ fontSize: 17, margin: 0 }}>Message {i + 1}</h2>
+                <button
+                  className="bc-button"
+                  type="button"
+                  disabled={steps.length === 1}
+                  onClick={() =>
+                    setSteps((old) => old.filter((_, j) => j !== i))
+                  }
+                >
+                  Remove
+                </button>
+              </div>
+              <label>
+                Approved template
+                <select
+                  value={step.templateId}
+                  onChange={(e) =>
+                    update(i, { templateId: e.target.value, mapping: {} })
+                  }
+                >
+                  <option value="">Select a template</option>
+                  {templates.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name} · {t.language} · {t.category}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <div
+                style={{
+                  display: "flex",
+                  gap: 12,
+                  flexWrap: "wrap",
+                  alignItems: "end",
+                }}
+              >
+                <label>
+                  {i === 0
+                    ? "Delay after trigger"
+                    : "Delay after previous scheduled step"}{" "}
+                  (seconds)
+                  <input
+                    type="number"
+                    min={0}
+                    max={2592000}
+                    step={1}
+                    value={step.delaySeconds}
+                    onChange={(e) =>
+                      update(i, { delaySeconds: Number(e.target.value) })
+                    }
+                  />
+                </label>
+                {[0, 60, 3600, 86400, 108000].map((delay) => (
+                  <button
+                    key={delay}
+                    aria-pressed={step.delaySeconds === delay}
+                    type="button"
+                    className="bc-button"
+                    onClick={() => update(i, { delaySeconds: delay })}
+                  >
+                    {delay === 0
+                      ? "Immediate"
+                      : delay === 60
+                        ? "1 min"
+                        : delay === 3600
+                          ? "1 hr"
+                          : delay === 108000
+                            ? "30 hr"
+                            : "24 hr"}
+                  </button>
+                ))}
+              </div>
+              {fields.map((f) => (
+                <label key={f.key}>
+                  {f.label}
+                  <select
+                    value={
+                      allowedSources(f.key, trigger).includes(
+                        step.mapping[f.key],
+                      )
+                        ? step.mapping[f.key]
+                        : ""
+                    }
+                    onChange={(e) =>
+                      update(i, {
+                        mapping: {
+                          ...step.mapping,
+                          [f.key]: e.target.value as VariableSource,
+                        },
+                      })
+                    }
+                  >
+                    <option value="">Select variable</option>
+                    {allowedSources(f.key, trigger).map((s) => (
+                      <option key={s} value={s}>
+                        {labels[s]}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ))}
+              {issue && (
+                <small role="status" style={{ color: "var(--bc-warning)" }}>
+                  {issue}
+                </small>
+              )}
+            </div>
+            <MessagePreview content={content} step={step} trigger={trigger} />
+          </div>
+        );
+      })}
+      <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+        <button
+          className="bc-button"
+          type="button"
+          disabled={steps.length >= 10}
+          onClick={() =>
+            setSteps((old) => [
+              ...old,
+              { templateId: "", delaySeconds: 60, mapping: {} },
+            ])
+          }
+        >
+          + Add message
+        </button>
+        <button
+          className="bc-button bc-button-primary"
+          type="submit"
+          disabled={save.state !== "idle"}
+        >
+          Save draft
+        </button>
+      </div>
+      {save.data?.success && <p role="status">{save.data.success}</p>}
+      {save.data?.error && (
+        <p role="alert" style={{ color: "var(--bc-danger)" }}>
+          {save.data.error}
+        </p>
+      )}
+    </save.Form>
+  );
 }
-export default function Automations(){
-  const data=useLoaderData<typeof loader>();
-  return <s-page inlineSize="large" heading="Automations"><section className="bc-log-workspace"><header><h1>Automations</h1><p style={{color:"var(--bc-muted)"}}>Compose multi-message customer journeys. Sending is disabled until the event engine passes validation.</p></header><div className="bc-log-controls"><Link className="bc-button" to="/app/automations">+ New workflow</Link>{data.drafts.map(d=><Link key={d.id} className="bc-button" to={"/app/automations?id="+encodeURIComponent(d.id)}>{d.name}</Link>)}</div><WorkflowEditor key={data.selected?data.selected.id+":"+data.selected.revision:"new"} selected={data.selected} templates={data.templates}/>
-      {data.testAllowed&&data.selected&&<TestControls id={data.selected.id} revision={data.selected.revision} enabled={Boolean(data.selected.testEnabledAt)} windowOpen={data.testWindowOpen}/>}
-      {data.testAllowed&&<section className="bc-log-card" style={{display:"grid"}}>
-        <h2 style={{fontSize:17,margin:0}}>Test execution history</h2>
-        <small>Simulated jobs only. No provider messages are sent. The Dev acceptance scheduler processes due jobs during its bounded test window.</small>
-        {!data.jobs.length&&<p>No workflow test jobs recorded.</p>}
-        {data.jobs.map(job=><div key={job.id} style={{borderTop:"1px solid var(--bc-border)",paddingTop:8}}>
-          <strong>{job.workflowName} · Step {job.stepIndex+1}</strong> · {job.status}
-          <div>{job.templateName} · Due {new Date(job.dueAt).toLocaleString("en-IN",{timeZone:"Asia/Kolkata"})}</div>
-          {job.reason&&<small>{job.reason}</small>}
-        </div>)}
-      </section>}<section className="bc-log-card" style={{display:"grid"}}><h2 style={{fontSize:17,margin:0}}>Recent Shopify test events</h2><small>Authenticated Dev event history. Enabled test workflows can schedule simulated jobs; a reported event is not send-time verification.</small>{data.receipts.map(r=><div key={r.id} style={{borderTop:"1px solid var(--bc-border)",paddingTop:8}}><strong>{r.trigger??r.topic}</strong> · {r.reportedStatus??"No shipment status"} · {new Date(r.receivedAt).toLocaleString("en-IN",{timeZone:"Asia/Kolkata"})}</div>)}{!data.receipts.length&&<p>No test events received.</p>}</section></section></s-page>;
+function TestControls({
+  id,
+  revision,
+  enabled,
+  windowOpen,
+}: {
+  id: string;
+  revision: number;
+  enabled: boolean;
+  windowOpen: boolean;
+}) {
+  const toggle = useFetcher<{ error?: string }>();
+  return (
+    <section className="bc-log-card" style={{ display: "grid" }}>
+      <h2 style={{ fontSize: 17, margin: 0 }}>Dev test mode</h2>
+      <p>
+        {enabled ? "Enabled for new test events" : "Disabled"} ·{" "}
+        {windowOpen
+          ? "Scheduler acceptance window open"
+          : "Scheduler acceptance window closed"}
+      </p>
+      <small>
+        Test events create durable simulation jobs. Editing or disabling the
+        workflow cancels its pending jobs. No customer messages are sent.
+      </small>
+      <toggle.Form method="post">
+        <input type="hidden" name="id" value={id} />
+        <input type="hidden" name="revision" value={revision} />
+        <button
+          type="submit"
+          name="intent"
+          value={enabled ? "disable-test" : "enable-test"}
+          className="bc-button"
+          disabled={toggle.state !== "idle"}
+        >
+          {enabled ? "Disable test mode" : "Enable test mode"}
+        </button>
+      </toggle.Form>
+      {toggle.data?.error && <p role="alert">{toggle.data.error}</p>}
+    </section>
+  );
+}
+export default function Automations() {
+  const data = useLoaderData<typeof loader>();
+  const [params] = useSearchParams();
+  const refresh = useRevalidator();
+  const [activity, setActivity] = useState(false);
+  const editing = data.selected || params.get("new") === "1";
+  return (
+    <s-page inlineSize="large" heading="Automations">
+      <section className="bc-log-workspace wa-workspace">
+        {editing ? (
+          <>
+            <div className="wa-bar">
+              <Link to="/app/automations">← All automations</Link>
+              <span className="wa-pill">Customer sending off</span>
+            </div>
+            <h1>{data.selected ? "Edit automation" : "New automation"}</h1>
+            <WorkflowEditor
+              key={
+                data.selected
+                  ? data.selected.id + ":" + data.selected.revision
+                  : "new"
+              }
+              selected={data.selected}
+              templates={data.templates}
+            />
+            {data.testAllowed && data.selected && (
+              <TestControls
+                id={data.selected.id}
+                revision={data.selected.revision}
+                enabled={Boolean(data.selected.testEnabledAt)}
+                windowOpen={data.testWindowOpen}
+              />
+            )}
+          </>
+        ) : (
+          <>
+            <header>
+              <h1>Automations</h1>
+              <p>
+                Manage Shopify triggers and WhatsApp messages. Customer sending
+                is off.
+              </p>
+            </header>
+            <div className="wa-bar">
+              <div className="wa-tabs">
+                {["Automations", "Test activity"].map((title, i) => (
+                  <button
+                    key={title}
+                    type="button"
+                    aria-pressed={activity === Boolean(i)}
+                    onClick={() => setActivity(Boolean(i))}
+                  >
+                    {title}
+                  </button>
+                ))}
+              </div>
+              <div className="wa-buttons">
+                <Link
+                  className="bc-button bc-button-primary"
+                  to="/app/automations?new=1"
+                >
+                  + New automation
+                </Link>
+                <button
+                  className="bc-button"
+                  type="button"
+                  aria-label="Refresh automations"
+                  disabled={refresh.state !== "idle"}
+                  onClick={() => refresh.revalidate()}
+                >
+                  ↻
+                </button>
+              </div>
+            </div>
+            {activity ? (
+              <>
+                {" "}
+                {data.testAllowed && (
+                  <section className="bc-log-card" style={{ display: "grid" }}>
+                    <h2 style={{ fontSize: 17, margin: 0 }}>
+                      Test execution history
+                    </h2>
+                    <small>
+                      Simulated jobs only. No provider messages are sent. The
+                      Dev acceptance scheduler processes due jobs during its
+                      bounded test window.
+                    </small>
+                    {!data.jobs.length && (
+                      <p>No workflow test jobs recorded.</p>
+                    )}
+                    {data.jobs.map((job) => (
+                      <div
+                        key={job.id}
+                        style={{
+                          borderTop: "1px solid var(--bc-border)",
+                          paddingTop: 8,
+                        }}
+                      >
+                        <strong>
+                          {job.workflowName} · Step {job.stepIndex + 1}
+                        </strong>{" "}
+                        · {job.status}
+                        <div>
+                          {job.templateName} · Due{" "}
+                          {new Date(job.dueAt).toLocaleString("en-IN", {
+                            timeZone: "Asia/Kolkata",
+                          })}
+                        </div>
+                        {job.reason && <small>{job.reason}</small>}
+                      </div>
+                    ))}
+                  </section>
+                )}
+                <section className="bc-log-card" style={{ display: "grid" }}>
+                  <h2 style={{ fontSize: 17, margin: 0 }}>
+                    Recent Shopify test events
+                  </h2>
+                  <small>
+                    Authenticated Dev event history. Enabled test workflows can
+                    schedule simulated jobs; a reported event is not send-time
+                    verification.
+                  </small>
+                  {data.receipts.map((r) => (
+                    <div
+                      key={r.id}
+                      style={{
+                        borderTop: "1px solid var(--bc-border)",
+                        paddingTop: 8,
+                      }}
+                    >
+                      <strong>{r.trigger ?? r.topic}</strong> ·{" "}
+                      {r.reportedStatus ?? "No shipment status"} ·{" "}
+                      {new Date(r.receivedAt).toLocaleString("en-IN", {
+                        timeZone: "Asia/Kolkata",
+                      })}
+                    </div>
+                  ))}
+                  {!data.receipts.length && <p>No test events received.</p>}
+                </section>
+              </>
+            ) : (
+              <div className="wa-table">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Automation</th>
+                      <th>Shopify event</th>
+                      <th>Last updated (IST)</th>
+                      <th>Status</th>
+                      <th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data.drafts.map((d) => {
+                      const url =
+                        "/app/automations?id=" + encodeURIComponent(d.id);
+                      return (
+                        <tr key={d.id}>
+                          <td>
+                            <Link to={url}>{d.name}</Link>
+                          </td>
+                          <td>
+                            {triggerOptions.find((t) => t.value === d.trigger)
+                              ?.label ?? d.trigger}
+                          </td>
+                          <td>
+                            {new Date(d.updatedAt).toLocaleString("en-IN", {
+                              timeZone: "Asia/Kolkata",
+                              dateStyle: "medium",
+                              timeStyle: "short",
+                            })}
+                          </td>
+                          <td>
+                            <span className="wa-pill">
+                              {d.testEnabledAt ? "Test mode" : "Draft"}
+                            </span>
+                          </td>
+                          <td>
+                            <Link to={url} aria-label={"Edit " + d.name}>
+                              Edit
+                            </Link>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {!data.drafts.length && (
+                      <tr>
+                        <td colSpan={5} className="wa-empty">
+                          <strong>No automations yet</strong>
+                          <p>
+                            Choose New automation to set a Shopify trigger and
+                            add your first message.
+                          </p>
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </>
+        )}
+      </section>
+    </s-page>
+  );
 }
