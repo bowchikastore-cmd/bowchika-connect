@@ -28,6 +28,9 @@ export default defineConfig({
     env: {
       ...(probeQueue?{BOWCHIKA_JOB_QUEUE:bindings.queue({name:probeQueue})}:{}),
       BOWCHIKA_SCHEDULER_MODE:bindings.text(probeQueue?"probe":"off"),
+      // A bounded acceptance window per hosted build, never an indefinitely running DB probe.
+      BOWCHIKA_DEV_PROBE_UNTIL:bindings.text(hostedDevBuild ? String(Date.now()+60*60*1000) : "0"),
+      BOWCHIKA_DEV_RELEASE:bindings.text(hostedDevBuild ? (process.env.WORKERS_CI_COMMIT_SHA || "unknown") : "local"),
       BOWCHIKA_SENDER_ENGINE:bindings.text("cloudflare"),
       ...(devHyperdriveId ? { HYPERDRIVE: bindings.hyperdrive({ id: devHyperdriveId }) } : {}),
       SHOPIFY_APP_URL: bindings.text("https://bowchika-connect-dev.bowchika-global.workers.dev"),
