@@ -11,17 +11,37 @@ const runtime = serverBuild.entry.module as ServerBuild["entry"]["module"] & {
   recordDevSchedulerProbe: typeof recordDevSchedulerProbe;
 };
 
-type Bindings = SchedulerEnv & { HYPERDRIVE?: { connectionString: string }; SHOPIFY_APP_URL?:string; BOWCHIKA_DEV_SHOP?:string };
+type Bindings = SchedulerEnv & { HYPERDRIVE?: { connectionString: string }; SHOPIFY_APP_URL?:string; BOWCHIKA_DEV_SHOP?:string; BOWCHIKA_DEV_PROBE_UNTIL?:string; BOWCHIKA_DEV_RELEASE?:string };
 
-// Finite acceptance window: do not keep waking the free-tier Neon compute.
-const probeUntil = Date.parse("2026-12-14T15:00:00Z");
+// Finite acceptance window supplied by the hosted Dev build. Invalid/missing values fail closed.
+const isProbeOpen = (env: Bindings, at: number) => {
+  const until = Number(env.BOWCHIKA_DEV_PROBE_UNTIL ?? "0");
+  return Number.isSafeInteger(until) && at < until;
+};
+const isIsolatedDev = (env: Bindings) =>
+  env.BOWCHIKA_DEV_SHOP === "bowchika-connect-dev.myshopify.com"
+  && env.SHOPIFY_APP_URL === "https://bowchika-connect-dev.bowchika-global.workers.dev"
+  && env.WHATSAPP_EMERGENCY_STOP === "true";
 
 export default {
   fetch(request: Request, env: Bindings) {
+    // Non-sensitive, bounded readiness evidence; no database or provider access.
+    if (new URL(request.url).pathname === "/_connect/dev-health") {
+      if (!isIsolatedDev(env)) return new Response("Not found",{status:404});
+      if (request.method !== "GET") return new Response("Method not allowed",{status:405});
+      return Response.json({
+        release: env.BOWCHIKA_DEV_RELEASE ?? "unknown",
+        databaseBound: Boolean(env.HYPERDRIVE),
+        queueBound: Boolean(env.BOWCHIKA_JOB_QUEUE),
+        schedulerProbe: env.BOWCHIKA_SCHEDULER_MODE === "probe",
+        probeWindowOpen: isProbeOpen(env, Date.now()),
+        sendingDisabled: true,
+      }, {headers:{"Cache-Control":"no-store"}});
+    }
     return runtime.withRequestPrisma(env.HYPERDRIVE?.connectionString, () => handleRequest(request));
   },
   async scheduled(controller: {scheduledTime:number}, env:Bindings){
-    if (env.BOWCHIKA_SCHEDULER_MODE === "probe" && controller.scheduledTime >= probeUntil) return;
+    if (env.BOWCHIKA_SCHEDULER_MODE === "probe" && (!isIsolatedDev(env) || !isProbeOpen(env,controller.scheduledTime) || !isProbeOpen(env,Date.now()))) return;
     await enqueueScheduled(env,controller.scheduledTime);
   },
   async queue(batch:{messages:{body:unknown;ack():void;retry(options?:{delaySeconds:number}):void}[]},env:Bindings){
@@ -36,11 +56,8 @@ export default {
       if(result.ok!==true)throw new Error("Invalid campaign worker result");
       return {processed:Number(result.processed??0),dueCount:Number(result.dueCount??0),disabled:result.disabled};
     },event=>console.log(JSON.stringify(event)),Date.now(),async job=>{
-      if (job.scheduledAt >= probeUntil) return;
-      if (env.BOWCHIKA_DEV_SHOP !== "bowchika-connect-dev.myshopify.com"
-        || env.SHOPIFY_APP_URL !== "https://bowchika-connect-dev.bowchika-global.workers.dev"
-        || env.WHATSAPP_EMERGENCY_STOP !== "true"
-        || !env.HYPERDRIVE) throw new Error("Unsafe Dev probe environment");
+      if (!isProbeOpen(env,job.scheduledAt) || !isProbeOpen(env,Date.now())) throw new Error("Dev probe window closed");
+      if (!isIsolatedDev(env) || !env.HYPERDRIVE) throw new Error("Unsafe Dev probe environment");
       await runtime.recordDevSchedulerProbe(env.HYPERDRIVE.connectionString,job.scheduledAt);
     });
   },
