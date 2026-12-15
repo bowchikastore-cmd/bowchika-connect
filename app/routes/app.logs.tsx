@@ -1,3 +1,4 @@
+import {refreshOwnerFeed} from "../owner-feed.server";
 import { Form, Link, useLoaderData, useNavigation, useRevalidator } from "react-router";
 import { useEffect } from "react";
 import type { LoaderFunctionArgs } from "react-router";
@@ -25,6 +26,7 @@ type LogRow = {
 
 export const loader = async ({request}:LoaderFunctionArgs) => {
   const {session}=await authenticate.admin(request);
+  await refreshOwnerFeed(session.shop).catch(()=>console.warn("connect.owner.sync.delayed"));
   const url=new URL(request.url);
   const view=url.searchParams.get("source");
   const source=view==="messages"?"messages":view==="campaign"?"campaign":"summary";

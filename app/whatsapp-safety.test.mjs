@@ -459,6 +459,24 @@ try {
     assert.equal((await prisma.whatsAppConversation.findUniqueOrThrow({where:{id:conversation.id}})).unreadCount,0);
   });
 
+  await check("owner feed replays preserve read state and never downgrade a delivery", async()=>{
+    const {mergeOwnerEvents}=await import("./owner-feed.server.ts");
+    const at=new Date();
+    const mid="wamid.fixture."+randomUUID();
+    const incoming={kind:"message",mid:mid+".in",type:"TEXT",direction:"INBOUND",text:"test",status:"RECEIVED",at};
+    const outgoing={...incoming,mid,direction:"OUTBOUND",status:"SENT"};
+    const receipt={kind:"receipt",mid,at,status:"READ"};
+    const run=rows=>prisma.$transaction(tx=>mergeOwnerEvents(tx,shop,recipient,rows));
+    await run([incoming,outgoing,receipt]);
+    const get=()=>prisma.whatsAppConversation.findUniqueOrThrow({where:{shop_phoneNumber:{shop,phoneNumber:recipient}}});
+    assert.equal((await get()).unreadCount,1);
+    await prisma.whatsAppConversation.update({where:{id:(await get()).id},data:{unreadCount:0}});
+    await run([incoming,outgoing,receipt,{...receipt,status:"DELIVERED"}]);
+    assert.equal((await get()).unreadCount,0);
+    assert.equal((await prisma.whatsAppMessage.findUniqueOrThrow({where:{shop_whatsappMessageId:{shop,whatsappMessageId:mid}}})).status,"READ");
+    assert.equal(await prisma.whatsAppMessageStatusEvent.count({where:{shop,whatsappMessageId:mid}}),2);
+  });
+
   await check("spaced opt-out keyword creates phone suppression and revokes local campaign eligibility", async () => {
     const customerId = `gid://shopify/Customer/${randomUUID()}`;
     await prisma.shopifyCustomerMirror.create({

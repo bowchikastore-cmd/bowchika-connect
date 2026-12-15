@@ -1431,3 +1431,28 @@ dialog.bc-dialog::backdrop {
 .bc-workflow-editor { display:grid; gap:16px; min-width:0; }
 .bc-workflow-editor label { display:grid; gap:6px; font-size:13px; min-width:0; }
 .bc-workflow-editor input:not([type=hidden]), .bc-workflow-editor select { width:100%; min-width:0; border:1px solid var(--bc-border); border-radius:9px; padding:10px 12px; box-sizing:border-box; }
+
+/* Keep the thread usable at embedded Shopify viewport sizes. */
+.bc-conversation-list input[type="search"] {
+  font: inherit;
+  padding: 9px 12px;
+  border: 1px solid var(--bc-border);
+  border-radius: 9px;
+  color: var(--bc-text);
+  background: var(--bc-surface);
+}
+.bc-conversation-list input[type="search"]::placeholder { color: var(--bc-muted); }
+.bc-message-panel.bc-read-only { grid-template-rows: auto minmax(0,1fr); }
+.bc-message-panel > .bc-inbox-empty { grid-row: 1 / -1; align-self: center; }
+.bc-message-history {
+  background: linear-gradient(145deg, var(--bc-bg), var(--bc-surface-muted));
+  overscroll-behavior: contain;
+}
+.bc-message-history > * { flex-shrink: 0; }
+.bc-message { border-radius: 14px 14px 14px 4px; }
+.bc-message-outbound { border-radius: 14px 14px 4px 14px; }
+.bc-conversation { transition: background-color .18s ease, border-color .18s ease; }
+@media (prefers-reduced-motion: no-preference) {
+  .bc-message { animation: bc-arrive .2s ease-out both; }
+  @keyframes bc-arrive { from {opacity:0; transform:translateY(5px)} to {opacity:1; transform:none} }
+}

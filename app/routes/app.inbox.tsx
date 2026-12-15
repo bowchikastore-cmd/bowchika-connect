@@ -1,3 +1,4 @@
+import {refreshOwnerFeed} from "../owner-feed.server";
 import {readSnapshot} from "../inbox-read.server";
 import { useEffect, useRef, useState } from "react";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
@@ -54,6 +55,7 @@ const formText = (formData: FormData, key: string) =>
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const { session } = await authenticate.admin(request);
+  const syncDelayed=await refreshOwnerFeed(session.shop).then(()=>false,()=>true);
   const url=new URL(request.url);
   const selectedId=url.searchParams.get("conversation");
   const conversationSearch=(url.searchParams.get("q")??"").trim().slice(0,120);
@@ -167,7 +169,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     testRecipientConversation?.isDemo === false;
 
   return {
-    conversations,
+    conversations, syncDelayed,
     selectedConversation,
     messages,
     conversationSearch, olderHistoryUrl, latestHistoryUrl, olderPage:Boolean(cursor),
@@ -626,7 +628,7 @@ function TemplateInputFields({
 
 export default function InboxPage() {
   const {
-    conversations,
+    conversations, syncDelayed,
     selectedConversation,
     messages,
     conversationSearch, olderHistoryUrl, latestHistoryUrl, olderPage,
@@ -789,7 +791,7 @@ export default function InboxPage() {
         <header className="bc-inbox-header">
           <div>
             <h1 id="inbox-heading">WhatsApp Inbox</h1>
-            <p>Review customer conversations and respond within WhatsApp rules.</p>
+            <p>{syncDelayed ? "Sync delayed. Showing saved messages." : "Conversations and delivery status"}</p>
           </div>
 
         </header>
@@ -798,13 +800,13 @@ export default function InboxPage() {
           <aside className="bc-conversation-list" aria-label="Conversations">
             <div className="bc-conversation-list-heading">
               <h2>Conversations</h2>
-              <button
+              {inboxSendingReady && <button
                 className="bc-button bc-button-primary"
                 type="button"
                 onClick={() => setNewChatOpen(true)}
               >
                 New chat
-              </button>
+              </button>}
             </div>
             {newChatOpen &&
               createPortal(
@@ -954,7 +956,7 @@ export default function InboxPage() {
                       </span>
                     )}
                   </span>
-                  <span className="bc-conversation-phone">{conversation.phoneNumber}</span>
+                  {conversation.customerName && <span className="bc-conversation-phone">{conversation.phoneNumber}</span>}
                   <span className="bc-conversation-bottom">
                     <span>WhatsApp</span>
                     <time dateTime={conversation.lastMessageAt.toISOString()}>
@@ -966,13 +968,13 @@ export default function InboxPage() {
             )}
           </aside>
 
-          <section className="bc-message-panel" aria-label="Message history">
+          <section className={`bc-message-panel${testSendAvailable ? "" : " bc-read-only"}`} aria-label="Message history">
             {selectedConversation ? (
               <>
                 <header className="bc-message-header">
                   <div>
-                    <h2>{selectedConversation.customerName || "Customer"}</h2>
-                    <p>{selectedConversation.phoneNumber}</p>
+                    <h2>{selectedConversation.customerName || selectedConversation.phoneNumber}</h2>
+                    {selectedConversation.customerName && <p>{selectedConversation.phoneNumber}</p>}
                   </div>
                   {!olderPage && selectedConversation.unreadCount > 0 && (
                     <actionFetcher.Form method="post">
@@ -994,7 +996,7 @@ export default function InboxPage() {
                     </actionFetcher.Form>
                   )}
                   {readFetcher.data?.conversationId===activeId && readFetcher.data?.receipt==="unconfirmed" && <span role="status">Read locally. WhatsApp receipt unconfirmed.</span>}
-                  <span className="bc-status bc-status-whatsapp">WhatsApp</span>
+                  <span className="bc-status bc-status-whatsapp">{testSendAvailable ? "WhatsApp" : "Read only"}</span>
                 </header>
 
                 <div ref={historyRef} className="bc-message-history" aria-live="polite">
@@ -1024,14 +1026,6 @@ export default function InboxPage() {
                   )}
                 </div>
 
-                {!testSendAvailable && (
-                  <p className="bc-inbox-notice" role="status">
-                    {inboxSendingOptIn
-                      ? "General Inbox sending is blocked until the authenticated shop, Cloud API configuration, and Meta webhook verification all match."
-                      : "Test sends require the configured allow-listed phone, a signed inbound message, verified webhook, matching shop, and test-only switch. Normal Inbox sending has a separate explicit switch."}
-                  </p>
-                )}
-
                 {actionFetcher.data?.error && (
                   <p className="bc-inbox-error" role="alert">{actionFetcher.data.error}</p>
                 )}
@@ -1039,7 +1033,7 @@ export default function InboxPage() {
                   <p className="bc-inbox-success" role="status">{actionFetcher.data.success}</p>
                 )}
 
-                <actionFetcher.Form method="post" className="bc-reply-form">
+                {testSendAvailable && <actionFetcher.Form method="post" className="bc-reply-form">
                   <input type="hidden" name="conversationId" value={selectedConversation.id} />
                   <input type="hidden" name="clientRequestId" value={clientRequestId} />
                   <div className="bc-reply-mode" role="group" aria-label="Message type">
@@ -1200,12 +1194,12 @@ export default function InboxPage() {
                       </button>
                     </>
                   )}
-                </actionFetcher.Form>
+                </actionFetcher.Form>}
               </>
             ) : (
               <div className="bc-inbox-empty">
                 <h2>Select a conversation</h2>
-                <p>Incoming WhatsApp conversations will appear here after the webhook is configured.</p>
+                <p>Choose a chat to view its messages and delivery status.</p>
               </div>
             )}
           </section>

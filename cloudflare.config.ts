@@ -43,6 +43,7 @@ export default defineConfig({
       BOWCHIKA_DEV_SHOP: bindings.text("bowchika-connect-dev.myshopify.com"),
       BOWCHIKA_LIFECYCLE_CAPTURE_ENABLED: bindings.text(hostedDevBuild && storePreview ? "true" : "false"),
       ...(hostedDevBuild && storePreview ? {
+        OWNER_FEED: bindings.hyperdrive({id:"deeafb3d67584dab81745e0eeffcdd4e"}),
         WHATSAPP_ACCESS_TOKEN: bindings.secret(),
         WHATSAPP_TEST_RECIPIENT_PHONE: bindings.secret(),
         META_APP_SECRET: bindings.secret(),

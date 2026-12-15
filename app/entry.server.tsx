@@ -83,3 +83,5 @@ export async function recordDevSchedulerProbe(connectionString: string, schedule
     throw error;
   }
 }
+
+export {syncInBackground} from "./owner-feed.server";

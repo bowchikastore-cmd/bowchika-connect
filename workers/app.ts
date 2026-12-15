@@ -7,11 +7,12 @@ import { enqueueScheduled, consumeScheduled, type SchedulerEnv } from "./schedul
 const serverBuild = build as unknown as ServerBuild;
 const handleRequest = createRequestHandler(serverBuild);
 const runtime = serverBuild.entry.module as ServerBuild["entry"]["module"] & {
+  syncInBackground: (destination:string, source:string)=>Promise<void>;
   withRequestPrisma: typeof withRequestPrisma;
   recordDevSchedulerProbe: typeof recordDevSchedulerProbe;
 };
 
-type Bindings = SchedulerEnv & { WHATSAPP_TEST_SENDING_ENABLED?:string; WHATSAPP_CAMPAIGN_SENDING_ENABLED?:string; WHATSAPP_INBOX_SENDING_ENABLED?:string; HYPERDRIVE?: { connectionString: string }; SHOPIFY_APP_URL?:string; BOWCHIKA_DEV_SHOP?:string; BOWCHIKA_DEV_PROBE_UNTIL?:string; BOWCHIKA_DEV_RELEASE?:string };
+type Bindings = SchedulerEnv & { OWNER_FEED?: { connectionString: string }; WHATSAPP_TEST_SENDING_ENABLED?:string; WHATSAPP_CAMPAIGN_SENDING_ENABLED?:string; WHATSAPP_INBOX_SENDING_ENABLED?:string; HYPERDRIVE?: { connectionString: string }; SHOPIFY_APP_URL?:string; BOWCHIKA_DEV_SHOP?:string; BOWCHIKA_DEV_PROBE_UNTIL?:string; BOWCHIKA_DEV_RELEASE?:string };
 
 // Finite acceptance window supplied by the hosted Dev build. Invalid/missing values fail closed.
 const isProbeOpen = (env: Bindings, at: number) => {
@@ -41,9 +42,20 @@ export default {
         sendingDisabled: env.WHATSAPP_EMERGENCY_STOP === "true",
       }, {headers:{"Cache-Control":"no-store"}});
     }
-    return runtime.withRequestPrisma(env.HYPERDRIVE?.connectionString, () => handleRequest(request));
+    return runtime.withRequestPrisma(env.HYPERDRIVE?.connectionString, () => handleRequest(request), isIsolatedDev(env) ? env.OWNER_FEED?.connectionString : undefined);
   },
   async scheduled(controller: {scheduledTime:number}, env:Bindings){
+    // This job has no send path. Keep it independent of the bounded campaign simulation.
+    if(isIsolatedDev(env) && env.OWNER_FEED && env.HYPERDRIVE &&
+      (isProbeOpen(env,controller.scheduledTime) || new Date(controller.scheduledTime).getUTCMinutes()%10===0)) {
+      try {
+        await runtime.syncInBackground(env.HYPERDRIVE.connectionString,env.OWNER_FEED.connectionString);
+        console.log("connect.owner.sync.ok");
+      } catch(error) {
+        const code = error && typeof error==="object" && "code" in error ? String(error.code) : "";
+        console.error("connect.owner.sync.failed", /^[A-Z0-9]{1,12}$/.test(code)?code:"unknown");
+      }
+    }
     if (env.BOWCHIKA_SCHEDULER_MODE === "probe" && (!isIsolatedDev(env) || !isProbeOpen(env,controller.scheduledTime) || !isProbeOpen(env,Date.now()))) return;
     await enqueueScheduled(env,controller.scheduledTime);
   },

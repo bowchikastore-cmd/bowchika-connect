@@ -1,3 +1,4 @@
+import {refreshOwnerFeed} from "../owner-feed.server";
 import type { HeadersFunction, LoaderFunctionArgs } from "react-router";
 import { Form, Link, useLoaderData, useRouteError } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
@@ -36,6 +37,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const to = parseLocalDate(toRaw, true) ?? now;
   const range = { gte: from, lte: to };
   const shop = session.shop;
+  await refreshOwnerFeed(shop).catch(()=>console.warn("connect.owner.sync.delayed"));
 
   const [
     customerCount,

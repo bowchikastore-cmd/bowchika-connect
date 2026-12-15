@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { PrismaClient } from "@prisma/client";
 import { PrismaPg } from "@prisma/adapter-pg";
 
-const clients = new AsyncLocalStorage<{ connectionString?: string; client?: PrismaClient }>();
+const clients = new AsyncLocalStorage<{ connectionString?: string; source?: string; client?: PrismaClient }>();
 
 export function getRequestPrisma() {
   const request = clients.getStore();
@@ -18,8 +18,8 @@ export function getRequestPrisma() {
   return request.client;
 }
 
-export function withRequestPrisma<T>(connectionString: string | undefined, callback: () => Promise<T>) {
-  const request: { connectionString?: string; client?: PrismaClient } = { connectionString };
+export function withRequestPrisma<T>(connectionString: string | undefined, callback: () => Promise<T>, source?: string) {
+  const request: { connectionString?: string; source?: string; client?: PrismaClient } = { connectionString, source };
   return clients.run(request, async () => {
     try {
       return await callback();
@@ -36,3 +36,5 @@ export default new Proxy({} as PrismaClient, {
     return typeof value === "function" ? value.bind(client) : value;
   },
 });
+
+export const ownerFeedConnection = () => clients.getStore()?.source;
