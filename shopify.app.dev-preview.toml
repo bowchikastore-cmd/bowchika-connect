@@ -1,0 +1,15 @@
+# Dev store preview ONLY. Never use app deploy or release this configuration.
+client_id = "697f856bc22d1ade36e6686bdd1ef199"
+application_url = "https://bowchika-connect-dev.bowchika-global.workers.dev"
+embedded = true
+name = "bowchika-connect"
+[access_scopes]
+scopes = "read_customers,read_orders,read_products,read_fulfillments"
+[auth]
+redirect_urls = ["https://bowchika-connect-dev.bowchika-global.workers.dev/auth/callback"]
+[webhooks]
+api_version = "2026-10"
+[build]
+dev_store_url = "bowchika-connect-dev.myshopify.com"
+automatically_update_urls_on_dev = false
+include_config_on_deploy = false

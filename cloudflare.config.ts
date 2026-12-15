@@ -7,8 +7,11 @@ const isolatedHyperdriveId = "add99092e2474121ba8b48329a62d86d";
 const devHyperdriveId = process.env.BOWCHIKA_DEV_HYPERDRIVE_ID?.trim() || (hostedDevBuild ? isolatedHyperdriveId : undefined);
 if (devHyperdriveId && devHyperdriveId !== isolatedHyperdriveId) throw new Error("Dev must use the verified isolated Hyperdrive configuration.");
 const devClientId = process.env.BOWCHIKA_DEV_SHOPIFY_CLIENT_ID?.trim();
-// The installed production app must never be reconfigured as a Dev app.
-if (devClientId === "697f856bc22d1ade36e6686bdd1ef199") throw new Error("The Dev Shopify app must have a separate client ID.");
+// Shared identity must be explicitly enabled only for a store-specific Dev preview.
+const existingAppId = "697f856bc22d1ade36e6686bdd1ef199";
+const storePreview = process.env.BOWCHIKA_DEV_AUTH_MODE === "store-preview";
+if (devClientId === existingAppId && (!hostedDevBuild || !storePreview || !devHyperdriveId)) throw new Error("Shared identity requires authorized hosted Dev preview.");
+if (storePreview && devClientId !== existingAppId) throw new Error("Use the existing app identity.");
 if (devClientId && !devHyperdriveId) throw new Error("Dev authentication requires a verified isolated Hyperdrive binding.");
 if (devClientId && devClientId.length < 16) throw new Error("Invalid Dev Shopify client ID.");
 // Only this dedicated Dev queue may receive synthetic scheduler probes.

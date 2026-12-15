@@ -39,6 +39,8 @@ jobs:
         run: npx vite-node app/run-db-regression.mjs shopify-lifecycle
       - name: Scheduler safety tests
         run: npx vite-node workers/scheduler.test.mjs
+      - name: Dev store isolation tests
+        run: npx vite-node app/dev-shop-guard.test.mjs
       - name: Workflow draft validation tests
         run: npx vite-node app/automation-draft.test.mjs
       - name: Build server entry for Worker type resolution
@@ -108,6 +110,8 @@ jobs:
         run: npx vite-node app/run-db-regression.mjs shopify-lifecycle
       - name: Scheduler safety tests
         run: npx vite-node workers/scheduler.test.mjs
+      - name: Dev store isolation tests
+        run: npx vite-node app/dev-shop-guard.test.mjs
       - name: Workflow draft validation tests
         run: npx vite-node app/automation-draft.test.mjs
       - name: Build server entry for Worker type resolution

@@ -3,13 +3,15 @@ on:
   workflow_dispatch:
   push:
     branches: [feat/connect-v2-dev]
-    paths: ['.github/workflows/dev-hosted-smoke.yml']
+concurrency:
+  group: connect-dev-hosted-smoke
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
   hosted-smoke:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 12
     steps:
       - uses: actions/setup-node@v4
         with:
@@ -21,6 +23,24 @@ jobs:
           import assert from 'node:assert/strict';
           const base = 'https://bowchika-connect-dev.bowchika-global.workers.dev';
           const get = path => fetch(base + path, { redirect: 'manual', signal: AbortSignal.timeout(15000) });
+          const deadline = Date.now() + 9 * 60 * 1000;
+          let health;
+          while (Date.now() < deadline) {
+            try {
+              const response = await get('/_connect/dev-health');
+              if (response.ok) {
+                const candidate = await response.json();
+                if (candidate.release === process.env.GITHUB_SHA) { health = candidate; break; }
+              }
+            } catch { /* Deployment not active yet. */ }
+            await new Promise(resolve => setTimeout(resolve,15000));
+          }
+          assert.ok(health,'Expected Git revision did not become active');
+          assert.equal(health.databaseBound,true);
+          assert.equal(health.queueBound,true);
+          assert.equal(health.schedulerProbe,true);
+          assert.equal(health.sendingDisabled,true);
+          assert.equal((await get('/app?shop=other-shop.myshopify.com')).status,404,'Reject other shops');
           const page = await get('/');
           assert.equal(page.status, 200, 'Hosted landing page');
           assert.match(page.headers.get('content-type') || '', /text\/html/);

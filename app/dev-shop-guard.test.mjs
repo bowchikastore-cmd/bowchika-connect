@@ -1,0 +1,18 @@
+import assert from "node:assert/strict";
+import { assertDevAdminRequest, assertDevShop, permitsDevShop } from "./dev-shop-guard.ts";
+const dev="bowchika-connect-dev.myshopify.com", other="other-shop.myshopify.com";
+const token=dest=>"eyJhbGciOiJIUzI1NiJ9."+Buffer.from(JSON.stringify({dest})).toString("base64url")+".fake";
+const req=(query="",auth)=>new Request("https://example.test/app"+query,auth?{headers:{authorization:auth}}:{});
+const rejected=e=>e instanceof Response&&e.status===404;
+assert.equal(permitsDevShop(dev,dev),true);
+assert.equal(permitsDevShop(other,undefined),true);
+assert.throws(()=>assertDevShop(other,dev),rejected);
+assert.throws(()=>assertDevAdminRequest(req("?shop="+other),dev),rejected);
+assert.throws(()=>assertDevAdminRequest(req("?shop="+dev+"&shop="+other),dev),rejected);
+assert.throws(()=>assertDevAdminRequest(req("?shop="+dev,"Bearer "+token("https://"+other)),dev),rejected);
+assert.throws(()=>assertDevAdminRequest(req("?id_token="+token("https://"+other)),dev),rejected);
+assert.throws(()=>assertDevAdminRequest(req("","Bearer malformed"),dev),rejected);
+assert.throws(()=>assertDevAdminRequest(req("","Bearer "+token("http://"+dev)),dev),rejected);
+assert.doesNotThrow(()=>assertDevAdminRequest(req("?shop="+dev,"Bearer "+token("https://"+dev)),dev));
+assert.doesNotThrow(()=>assertDevAdminRequest(req("?shop="+other),undefined));
+console.log("Passed Dev-only store hint rejection; SDK signature authentication remains mandatory.");
