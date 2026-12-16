@@ -1796,19 +1796,17 @@ export default function CampaignCenter() {
               {pendingCampaignAction.intent === "cancel-campaign" ? (
                 <button type="submit" className="bc-button bc-button-primary" disabled={controlFetcher.state !== "idle"}>Cancel campaign</button>
               ) : (
-                <div className="bc-hold-control">
-                  <HoldConfirmButton
+                <HoldConfirmButton
                     key={pendingCampaignAction.intent + pendingCampaignAction.campaignId}
                     className={pendingCampaignAction.intent === "delete-campaign" ? "bc-button bc-button-danger" : "bc-button bc-button-primary"}
                     disabled={controlFetcher.state !== "idle"}
                   >
                     {pendingCampaignAction.intent === "send-now" ? "Hold to start sending" : "Hold to delete"}
-                  </HoldConfirmButton>
-                  <small id="bc-hold-help">Hold briefly, then release. Keyboard: Enter or Space.</small>
-                </div>
+                </HoldConfirmButton>
               )}
             </controlFetcher.Form>
           </div>
+          {pendingCampaignAction.intent !== "cancel-campaign" && <small className="bc-hold-help" id="bc-hold-help">Hold for 1 second, then release. Keyboard: Enter or Space.</small>}
         </section>
       </div>
     )}

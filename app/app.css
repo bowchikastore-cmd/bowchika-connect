@@ -919,6 +919,7 @@ dialog.bc-dialog::backdrop {
 
 .bc-confirm-actions {
   display: flex;
+  align-items: center;
   justify-content: flex-end;
   gap: 8px;
   flex-wrap: wrap;
@@ -1588,8 +1589,7 @@ dialog.bc-dialog::backdrop {
   opacity: .25;
 }
 .bc-origin-menu { transform-origin: top left; }
-.bc-hold-control { display: grid; justify-items: end; gap: 6px; }
-.bc-hold-control small { max-width: 240px; text-align: right; color: var(--bc-muted); font-size: 11px; line-height: 1.35; }
+.bc-hold-help { display: block; margin-top: 8px; text-align: right; color: var(--bc-muted); font-size: 11px; line-height: 1.35; }
 .bc-hold-confirm {
   position: relative;
   overflow: hidden;
