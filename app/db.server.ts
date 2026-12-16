@@ -16,6 +16,7 @@ function renderDatabase() {
   }
   return renderClient ??= new PrismaClient({
     adapter: new PrismaPg({ connectionString, max: 5, connectionTimeoutMillis: 15000 }),
+    transactionOptions: {maxWait: 10000, timeout: 60000},
   });
 }
 

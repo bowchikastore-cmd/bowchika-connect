@@ -10,6 +10,7 @@ import { Form, Link, isRouteErrorResponse, useFetcher, useLoaderData, useNavigat
 import { useAppBridge } from "@shopify/app-bridge-react";
 import { authenticate } from "../shopify.server";
 import prisma from "../db.server";
+import {upsertMirrorRows} from "../mirror-sync.server";
 import {persistApprovedTemplates, type ApprovedTemplateInput} from "../template-sync.server";
 import { normalizeE164Phone, getWhatsAppTemplateRequirements } from "../whatsapp-shared";
 import { getConfiguredWhatsAppShop, getWhatsAppDeliverySettings, getWhatsAppConfig, getWhatsAppBusinessAccountId, WhatsAppApiError, whatsAppApiErrorMessage } from "../whatsapp.server";
@@ -147,17 +148,18 @@ const syncShopifyCustomerMirrors = async (
   customers: ShopifyCustomerData[],
 ) => {
   if (!customers.length) return;
+  await prisma.$transaction(async tx => {
   const ids = customers.map((customer) => customer.id);
   const phones = [...new Set(customers
     .map((customer) => normalizeE164Phone(customer.defaultPhoneNumber?.phoneNumber ?? ""))
     .filter((phone): phone is string => Boolean(phone)))];
   const [existing, suppressions] = await Promise.all([
-    prisma.shopifyCustomerMirror.findMany({
+    tx.shopifyCustomerMirror.findMany({
       where: { shop, id: { in: ids } },
       select: { id: true, phone: true, whatsappOptOutAt: true },
     }),
     phones.length
-      ? prisma.whatsAppContactSuppression.findMany({
+      ? tx.whatsAppContactSuppression.findMany({
           where: { shop, phoneNumber: { in: phones } },
           select: { phoneNumber: true, lastOptOutAt: true },
         })
@@ -165,7 +167,7 @@ const syncShopifyCustomerMirrors = async (
   ]);
   const existingById = new Map(existing.map((customer) => [customer.id, customer]));
   const suppressionByPhone = new Map(suppressions.map((item) => [item.phoneNumber, item.lastOptOutAt]));
-  const reconsentedPhones = new Set<string>();
+  const reconsentedPhones = new Map<string,Date>();
   const now = new Date();
   const writes = customers.map((customer) => {
     const rawPhone = customer.defaultPhoneNumber?.phoneNumber ?? null;
@@ -189,7 +191,7 @@ const syncShopifyCustomerMirrors = async (
       localOptOutAt &&
       consentUpdatedAt.getTime() > localOptOutAt.getTime(),
     );
-    if (reconsented && normalizedPhone) reconsentedPhones.add(normalizedPhone);
+    if (reconsented && normalizedPhone && consentUpdatedAt) reconsentedPhones.set(normalizedPhone,consentUpdatedAt);
     const fields = {
       firstName: customer.firstName ?? null,
       lastName: customer.lastName ?? null,
@@ -209,19 +211,14 @@ const syncShopifyCustomerMirrors = async (
       whatsappOptIn: consentState === "SUBSCRIBED" && (!localOptOutAt || reconsented),
       syncedAt: now,
     };
-    return prisma.shopifyCustomerMirror.upsert({
-      where: { id: customer.id },
-      create: { id: customer.id, shop, ...fields },
-      update: fields,
-    });
+    return { id: customer.id, shop, ...fields };
   });
-  const operations = [...writes];
+  await upsertMirrorRows(tx,"ShopifyCustomerMirror",writes);
   if (reconsentedPhones.size) {
-    operations.push(prisma.whatsAppContactSuppression.deleteMany({
-      where: { shop, phoneNumber: { in: [...reconsentedPhones] } },
-    }) as never);
+    // A more recent STOP event must never be erased by a replayed Shopify page.
+    await tx.whatsAppContactSuppression.deleteMany({where:{shop,OR:[...reconsentedPhones].map(([phoneNumber,consentAt])=>({phoneNumber,lastOptOutAt:{lt:consentAt}}))}});
   }
-  await prisma.$transaction(operations as never);
+  },{isolationLevel:"Serializable",maxWait:10000,timeout:30000});
 };
 
 const buildAudienceWhere = (shop: string, filters: {
@@ -935,13 +932,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
             lineItemsSearch: JSON.stringify(order.lineItems?.nodes ?? []).toLowerCase(),
             syncedAt: now,
           };
-          return prisma.shopifyOrderMirror.upsert({
-            where: { id: order.id },
-            create: { id: order.id, ...fields },
-            update: fields,
-          });
+          return {id:order.id, ...fields};
         });
-        if (writes.length) await prisma.$transaction(writes);
+        if (writes.length) await prisma.$transaction(tx=>upsertMirrorRows(tx,"ShopifyOrderMirror",writes),{maxWait:10000,timeout:30000});
 
         const hasNextPage = pageInfo.hasNextPage;
         const nextCursor = hasNextPage ? pageInfo.endCursor : null;

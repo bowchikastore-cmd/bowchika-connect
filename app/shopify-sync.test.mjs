@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import prisma from "./db.server.ts";
+import {upsertMirrorRows} from "./mirror-sync.server.ts";
 
 const suffix = randomUUID().replaceAll("-", "");
 const shop = `sync-smoke-${suffix}.myshopify.com`;
@@ -16,6 +17,25 @@ const check = async (name, run) => {
 };
 
 try {
+  await check("bulk mirror pages preserve shop, values, and CSV metadata", async () => {
+    const owner=shop+"-bulk"; const other=shop+"-other";
+    const stamp=new Date("2026-12-16T00:00:00Z");
+    const customers=Array.from({length:81},(_,i)=>({id:customerId+"-"+i,shop:owner,firstName:"Bulk",lastName:null,email:null,phone:null,numberOfOrders:1,amountSpent:100,currencyCode:"INR",tagsJson:"[]",createdAtShopify:stamp,updatedAtShopify:stamp,whatsappConsentState:"NEVER_SUBSCRIBED",whatsappConsentUpdatedAt:null,whatsappConsentCollectedFrom:null,whatsappConsentOptInLevel:null,whatsappOptOutAt:null,whatsappOptIn:false,syncedAt:stamp}));
+    try {
+      await prisma.$transaction(tx=>upsertMirrorRows(tx,"ShopifyCustomerMirror",customers));
+      assert.equal(await prisma.shopifyCustomerMirror.count({where:{shop:owner}}),81);
+      await prisma.$transaction(tx=>upsertMirrorRows(tx,"ShopifyCustomerMirror",[{...customers[0],firstName:"Refreshed",createdAtShopify:undefined}]));
+      const saved=await prisma.shopifyCustomerMirror.findUniqueOrThrow({where:{id:customers[0].id}});
+      assert.equal(saved.firstName,"Refreshed"); assert.equal(saved.createdAtShopify.toISOString(),stamp.toISOString());
+      await assert.rejects(prisma.$transaction(tx=>upsertMirrorRows(tx,"ShopifyCustomerMirror",[{...customers[0],shop:other}])));
+      const order={id:orderId+"-bulk",shop:owner,customerId:customers[0].id,customerEmail:null,customerPhone:null,customerName:"Test",orderName:"#123",orderNumber:123,createdAtShopify:stamp,processedAt:stamp,updatedAtShopify:stamp,financialStatus:"PAID",fulfillmentStatus:"UNFULFILLED",totalPrice:100,currencyCode:"INR",lineItemsJson:"[]",lineItemsSearch:"",syncedAt:stamp};
+      await prisma.$transaction(tx=>upsertMirrorRows(tx,"ShopifyOrderMirror",[order]));
+      await prisma.shopifyOrderMirror.update({where:{id:order.id},data:{csvImportedAt:stamp}});
+      await prisma.$transaction(tx=>upsertMirrorRows(tx,"ShopifyOrderMirror",[{...order,totalPrice:125}]));
+      const o=await prisma.shopifyOrderMirror.findUniqueOrThrow({where:{id:order.id}});
+      assert.equal(o.totalPrice,125);assert.equal(o.csvImportedAt.toISOString(),stamp.toISOString());
+    } finally {await prisma.shopifyOrderMirror.deleteMany({where:{shop:owner}});await prisma.shopifyCustomerMirror.deleteMany({where:{shop:owner}});}
+  });
   await check("a shop has a durable resumable sync checkpoint", async () => {
     const job = await prisma.shopifySyncJob.create({
       data: { id: shop, shop, status: "RUNNING", phase: "CUSTOMERS" },
