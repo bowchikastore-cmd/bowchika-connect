@@ -332,3 +332,14 @@ model AutomationTestJob {
   @@index([shop, status, dueAt])
   @@index([shop, orderId, status])
 }
+
+model WhatsAppDeliveryPrice {
+  shop              String
+  whatsappMessageId String
+  category          String
+  units             Int
+  deliveredAt       DateTime
+
+  @@id([shop, whatsappMessageId])
+  @@index([shop, deliveredAt])
+}

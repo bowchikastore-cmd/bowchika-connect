@@ -1,3 +1,4 @@
+import { deliveryPrice } from "../meta-cost";
 import { isOwnerChat } from "../inbox-read.server";
 import { Prisma } from "@prisma/client";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
@@ -296,6 +297,14 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         const eventAt = parseEventDate(statusEvent.timestamp);
         const providerError = transition.status === "FAILED" ? (asRecords(statusEvent.errors).map(formatWhatsAppProviderError).filter(Boolean).join(" ; ").slice(0, 2000) || null) : null;
         const applyStatusTransition = async (transaction: Prisma.TransactionClient) => {
+          const price=deliveryPrice(transition.status,statusEvent.recipient_id,statusEvent.pricing,eventAt);
+          if(price){
+            await transaction.whatsAppDeliveryPrice.upsert({
+              where:{shop_whatsappMessageId:{shop,whatsappMessageId}},
+              create:{shop,whatsappMessageId,...price,deliveredAt:eventAt},
+              update:{},
+            });
+          }
           await transaction.whatsAppMessage.updateMany({
             where: {
               shop,

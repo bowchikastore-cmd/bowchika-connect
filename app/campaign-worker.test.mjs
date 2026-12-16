@@ -58,6 +58,12 @@ const read = (id) => prisma.whatsAppCampaign.findUniqueOrThrow({ where: { id }, 
 try {
   await prisma.whatsAppDeliverySettings.create({ data: { shop, masterEnabled: true, campaignEnabled: true, inboxEnabled: false } });
 
+  const {campaignReports}=await import("./campaign-report.server.ts");
+  const incomplete=await createCampaign("Missing variable");
+  await prisma.whatsAppCampaign.update({where:{id:incomplete.id},data:{templateComponents:JSON.stringify([{type:"BODY",text:"Hello {{1}}"}])}});
+  await run(incomplete.id);
+  assert.equal((await read(incomplete.id)).recipients[0].status,"SKIPPED");
+  assert.equal((await campaignReports(shop,[incomplete.id])).get(incomplete.id).counts.SKIPPED,1);
   // Keep the first provider request in flight while a second worker attempts the same campaign.
   const concurrent = await createCampaign("Concurrent worker");
   let entered, release;

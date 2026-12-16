@@ -1,3 +1,6 @@
+import {useVisibleRefresh} from "../use-visible-refresh";
+import { MessagePreview } from "../MessagePreview";
+import { inputMap } from "../composer";
 import {refreshOwnerFeed} from "../owner-feed.server";
 import {readSnapshot} from "../inbox-read.server";
 import { useEffect, useRef, useState } from "react";
@@ -479,14 +482,14 @@ function TemplateInputFields({
 }) {
   const requirements: WhatsAppTemplateRequirements | null =
     template?.requirements ?? null;
-  let preview = "";
+  const values=requirements?inputMap(requirements,input):{};
   let validationMessage = "";
   if (template && requirements) {
     try {
-      preview = parseWhatsAppTemplateInput(
+      parseWhatsAppTemplateInput(
         JSON.stringify(input),
         template.components,
-      ).preview;
+      );
     } catch (error) {
       validationMessage =
         error instanceof Error ? error.message : "Complete all required template fields.";
@@ -615,8 +618,8 @@ function TemplateInputFields({
       )}
       {requirements && template && !requirements.unsupported && (
         <div className="bc-template-preview" aria-live="polite">
-          <strong>Message preview</strong>
-          <p>{preview || requirements.bodyText || "Approved template with no body text."}</p>
+          <MessagePreview content={requirements} resolve={key=>values[key]}
+            image={input.header?.mediaType==="url"?input.header.value:undefined}/>
           {validationMessage && (
             <p className="bc-template-preview-hint">{validationMessage}</p>
           )}
@@ -720,24 +723,7 @@ export default function InboxPage() {
     if (newChatOpen && !dialog.open) dialog.showModal();
     if (!newChatOpen && dialog.open) dialog.close();
   }, [newChatOpen]);
-  useEffect(() => {
-    if (revalidator.state !== "idle" || olderPage) return;
-
-    const refreshWhenVisible = () => {
-      if (
-        document.visibilityState === "visible" &&
-        revalidator.state === "idle"
-      ) {
-        void revalidator.revalidate();
-      }
-    };
-    const interval = window.setInterval(refreshWhenVisible, 15_000);
-    document.addEventListener("visibilitychange", refreshWhenVisible);
-    return () => {
-      window.clearInterval(interval);
-      document.removeEventListener("visibilitychange", refreshWhenVisible);
-    };
-  }, [revalidator, olderPage]);
+  useVisibleRefresh(!olderPage && !newChatOpen && actionFetcher.state==="idle",15000);
 
   useEffect(()=>{
     if(!activeId || olderPage) return;
@@ -943,7 +929,7 @@ export default function InboxPage() {
                 </dialog>,
                 document.body,
               )}
-            <Form method="get" style={{display:"flex",gap:6,padding:8}}><input name="q" type="search" defaultValue={conversationSearch} placeholder="Search name or phone" aria-label="Search conversations" style={{minWidth:0,flex:1}}/><button className="bc-button" type="submit">Search</button></Form>
+            <Form key={conversationSearch} method="get" style={{display:"flex",gap:6,padding:8}}><input name="q" type="search" defaultValue={conversationSearch} placeholder="Search name or phone" aria-label="Search conversations" style={{minWidth:0,flex:1}}/><button className="bc-button" type="submit">Search</button>{conversationSearch&&<Link className="bc-button" to="/app/inbox">Clear</Link>}</Form>
             {conversations.length === 0 ? (
               <p className="bc-empty-state">
                 No real WhatsApp conversations yet. Incoming messages will appear here after the Meta webhook is connected.

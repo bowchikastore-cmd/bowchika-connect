@@ -1,8 +1,9 @@
+import {composeCampaign} from "../composer";
 import { claimRecipient, findDueCampaigns } from "../campaign-queue.server";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
 import { getWhatsAppConfig, sendAndPersistWhatsAppMessage, getConfiguredWhatsAppShop, getWhatsAppDeliverySettings, isRetryableWhatsAppRejection, WhatsAppApiError, whatsAppApiErrorMessage, safeStringEqual } from "../whatsapp.server";
-import { buildWhatsAppTemplatePayload, normalizeE164Phone, parseWhatsAppTemplateInput } from "../whatsapp-shared";
+import { buildWhatsAppTemplatePayload, normalizeE164Phone } from "../whatsapp-shared";
 
 const json=(body:object,status=200)=>Response.json(body,{status});
 const isAuthorized=(request:Request)=>{
@@ -15,28 +16,6 @@ const isAuthorized=(request:Request)=>{
 export const loader=async({request}:LoaderFunctionArgs)=>{
   if(!isAuthorized(request)) return new Response("Not found",{status:404});
   return json({ok:true,service:"campaign-worker"});
-};
-type JsonRecord = Record<string, unknown>;
-type TemplateButton = { url?: string };
-type TemplateComponent = { type?: string; format?: string; text?: string; buttons?: TemplateButton[] };
-const asRecord = (value: unknown): JsonRecord => value && typeof value === "object" && !Array.isArray(value) ? value as JsonRecord : {};
-const resolveValue=(path:string,snapshot:JsonRecord,campaign:JsonRecord):unknown=>{
-  if(path==="custom") return "";
-  if(path==="mediaUrl") return String(campaign.mediaUrl??"");
-  if(path==="latestOrder.orderDate"){
-    const order=asRecord(snapshot.latestOrder);
-    const raw=order.orderDate??order.processedAt??order.createdAtShopify;
-    if(!raw) return "";
-    const date=new Date(String(raw));
-    return Number.isFinite(date.getTime())
-      ? new Intl.DateTimeFormat("en-IN",{day:"numeric",month:"short",year:"numeric",timeZone:"Asia/Kolkata"}).format(date)
-      : "";
-  }
-  if(path==="latestOrder.productName"){
-    const order=asRecord(snapshot.latestOrder);
-    try { const items=JSON.parse(String(order.lineItemsJson??"[]")) as unknown; return Array.isArray(items)?asRecord(items[0]).name??"":""; } catch { return ""; }
-  }
-  return path.split(".").reduce<unknown>((value,key)=>asRecord(value)[key],snapshot);
 };
 export const action=async({request}:ActionFunctionArgs)=>{
   if(request.method!=="POST") return new Response("Method not allowed",{status:405});
@@ -109,7 +88,7 @@ export const action=async({request}:ActionFunctionArgs)=>{
     if(processed>=batchLimit)break;
     const pending=await prisma.whatsAppCampaignRecipient.findMany({
       where:{campaignId:campaign.id,shop:campaign.shop,status:"QUEUED",OR:[{nextAttemptAt:null},{nextAttemptAt:{lte:now}}]},
-      orderBy:{queuedAt:"asc"},take:batchLimit,
+      orderBy:[{queuedAt:"asc"},{id:"asc"}],take:batchLimit-processed,
     });
     if(campaign.status==="SCHEDULED") await prisma.whatsAppCampaign.updateMany({where:{id:campaign.id,shop:campaign.shop,status:"SCHEDULED",OR:[{scheduledAt:null},{scheduledAt:{lte:new Date()}}]},data:{status:"SENDING"}});
     for(const recipient of pending){
@@ -139,25 +118,18 @@ export const action=async({request}:ActionFunctionArgs)=>{
         processed++; continue;
       }
       try {
-      const snapshot=JSON.parse(recipient.snapshotJson||"{}") as JsonRecord;
-      const mapping=JSON.parse(campaign.variableMappingJson||"{}") as Record<string,string>;
-      const requirementsInput:JsonRecord={};
-      const get=(section:string,key:string)=>{const path=mapping[section+"."+key]??"name";return String(path==="custom"?(mapping["custom."+section+"."+key]??""):resolveValue(path,snapshot,campaign)??"").trim();};
-      const templateComponents=JSON.parse(campaign.templateComponents) as TemplateComponent[];
-      const bodyVars=[...new Set([...(templateComponents.find(c=>String(c.type??"").toUpperCase()==="BODY")?.text?.matchAll(/\{\{\s*([A-Za-z0-9_]+)\s*\}\}/g)??[])].map((m:RegExpMatchArray)=>m[1]))];
-      const headerText=templateComponents.find(c=>String(c.type).toUpperCase()==="HEADER"&&String(c.format??"").toUpperCase()==="TEXT")?.text as string|undefined;
-      const headerVars=[...new Set([...(headerText?.matchAll(/\{\{\s*([A-Za-z0-9_]+)\s*\}\}/g)??[])].map(m=>m[1]))];
-      const headerImage=templateComponents.some(c=>String(c.type).toUpperCase()==="HEADER"&&String(c.format).toUpperCase()==="IMAGE");
-      if(headerVars.length) requirementsInput.header={values:headerVars.map(key=>get("header",key))};
-      if(headerImage) requirementsInput.header={value:campaign.mediaUrl??"",mediaType:"url"};
-      if(bodyVars.length) requirementsInput.body=bodyVars.map(key=>get("body",key));
-      const buttonInputs:Record<string,string[]>={};
-      templateComponents.filter(c=>String(c.type).toUpperCase()==="BUTTONS").forEach(component=>component.buttons?.forEach((button,index:number)=>{
-        const matches=[...(String(button.url??"").matchAll(/\{\{\s*([A-Za-z0-9_]+)\s*\}\}/g))].map(m=>m[1]);
-        if(matches.length) buttonInputs[String(index)]=matches.map(key=>get("button"+index,key));
-      }));
-      if(Object.keys(buttonInputs).length) requirementsInput.buttons=buttonInputs;
-        const parsed=parseWhatsAppTemplateInput(JSON.stringify(requirementsInput),campaign.templateComponents);
+        let parsed;
+        try {
+          parsed=composeCampaign(campaign,recipient.snapshotJson);
+        } catch {
+          // Validation failed before the provider call, so no delivery is possible.
+          await prisma.whatsAppCampaignRecipient.updateMany({
+            where:{id:recipient.id,shop:campaign.shop,status:"PROCESSING"},
+            data:{status:"SKIPPED",error:"Template fields are invalid or missing for this recipient."},
+          });
+          processed++;
+          continue;
+        }
         // Recheck the global switch, due time and campaign state immediately before dispatch.
         // A provider request already in flight may still finish after an operator pauses it.
         if (!(await getWhatsAppDeliverySettings(prisma, configuredShop)).campaign ||

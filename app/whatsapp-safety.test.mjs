@@ -551,6 +551,12 @@ try {
       });
       assert.equal(response.status, 200);
     }
+    const pricedDelivery={id:deliveredId,status:"delivered",recipient_id:"919000000000",
+      timestamp:String(Date.parse("2026-12-16T00:00:00Z")/1000),pricing:{type:"regular",category:"marketing"}};
+    for(let i=0;i<2;i++)assert.equal((await sendEvent({statuses:[pricedDelivery]})).status,200);
+    const costs=await prisma.whatsAppDeliveryPrice.findMany({where:{shop,whatsappMessageId:deliveredId}});
+    assert.equal(costs.length,1);
+    assert.equal(costs[0].units,8631);
     const duplicateRead = await sendEvent({
       statuses: [{ id: deliveredId, status: "read", timestamp }],
     });
@@ -853,6 +859,7 @@ try {
   assert.equal(process.env.WHATSAPP_LIVE_SENDING_ENABLED, "false");
   console.log(`Passed ${checked.length} safe local WhatsApp checks; no Meta message send was attempted.`);
 } finally {
+  await prisma.whatsAppDeliveryPrice.deleteMany({where:{shop}});
   await prisma.whatsAppMessageStatusEvent.deleteMany({ where: { shop } });
   await prisma.whatsAppWebhookVerification.deleteMany({ where: { shop } });
   await prisma.whatsAppConversation.deleteMany({ where: { shop } });

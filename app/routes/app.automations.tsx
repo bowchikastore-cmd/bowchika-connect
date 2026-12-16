@@ -1,3 +1,5 @@
+import { MessagePreview } from "../MessagePreview";
+import { customerFields } from "../composer";
 import { useState } from "react";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { Link, redirect, useFetcher, useLoaderData, useSearchParams, useRevalidator } from "react-router";
@@ -55,93 +57,13 @@ export const action=async({request}:ActionFunctionArgs)=>{
   }catch(error){return Response.json({error:error instanceof Error?error.message:"Unable to save draft."},{status:400});}
 };
 
-const labels: Record<VariableSource, string> = {
-  "customer.firstName": "First name",
-  "order.number": "Order number",
-  "order.products": "Products",
-  "order.total": "Order total",
-  "order.currency": "Currency",
-  "order.shippingAddress": "Shipping address",
-  "shipment.trackingNumber": "Tracking number",
-  "shipment.carrier": "Carrier",
-  "shipment.trackingUrl": "Tracking link",
-  "product.imageUrl": "Product image",
+const labels:Record<string,string>={
+  ...Object.fromEntries(customerFields.map(([,source,label])=>[source,label])),
+  "order.number":"Trigger order number","order.products":"Trigger products","order.total":"Trigger order total",
+  "order.currency":"Currency","order.shippingAddress":"Shipping address",
+  "shipment.trackingNumber":"Tracking number","shipment.carrier":"Carrier",
+  "shipment.trackingUrl":"Tracking link","product.imageUrl":"Product image",
 };
-
-function MessagePreview({
-  content,
-  step,
-  trigger,
-}: {
-  content?: ReturnType<typeof getWhatsAppTemplateRequirements>;
-  step: DraftStep;
-  trigger: string;
-}) {
-  function chip(key: string, fallback: string) {
-    const source = step.mapping[key];
-    const mapped = allowedSources(key, trigger).includes(source);
-    return (
-      <mark className={mapped ? "mapped" : ""}>
-        {mapped ? labels[source] : fallback}
-      </mark>
-    );
-  }
-  function format(value: string, area: string) {
-    return value
-      .split(/(\{\{\s*[A-Za-z0-9_]+\s*\}\}|\*[^*\n{}]+\*)/g)
-      .map((part, i) => {
-        const token = part.match(/^\{\{\s*(\w+)\s*\}\}$/);
-        if (token)
-          return (
-            <span key={i}>
-              {chip(
-                area + "." + token[1],
-                "{{" + area.replaceAll(".", "_") + "_" + token[1] + "}}",
-              )}
-            </span>
-          );
-        return part.startsWith("*") && part.endsWith("*") && part.length > 2 ? (
-          <strong key={i}>{part.slice(1, -1)}</strong>
-        ) : (
-          part
-        );
-      });
-  }
-  return (
-    <aside className="wa-preview" aria-label="WhatsApp preview">
-      <div className="wa-title">
-        <b aria-hidden="true">B</b>
-        <strong>Bowchika</strong>
-        <span>WhatsApp preview</span>
-      </div>
-      {content ? (
-        <div className="wa-bubble" aria-live="polite">
-          {content.header?.format === "IMAGE" && (
-            <div className="wa-photo">{chip("image", "Header image")}</div>
-          )}
-          {content.header?.format === "TEXT" && (
-            <strong>{format(content.header.text, "header")}</strong>
-          )}
-          <div>{format(content.bodyText, "body")}</div>
-          {content.footerText && <small>{content.footerText}</small>}
-          {content.previewButtons.map((button, index) => (
-            <div key={index} className="wa-action">
-              {button.type === "URL" ? "↗ " : ""}
-              {button.label}
-              {button.url.includes("{{") && (
-                <small>{format(button.url, "button." + index)}</small>
-              )}
-            </div>
-          ))}
-        </div>
-      ) : (
-        <div className="wa-empty">
-          Choose an approved template to preview your message.
-        </div>
-      )}
-    </aside>
-  );
-}
 
 function WorkflowEditor({
   selected,
@@ -255,7 +177,7 @@ function WorkflowEditor({
                 <select
                   value={step.templateId}
                   onChange={(e) =>
-                    update(i, { templateId: e.target.value, mapping: {} })
+                    update(i, { templateId: e.target.value, mapping: {}, custom:{} })
                   }
                 >
                   <option value="">Select a template</option>
@@ -337,6 +259,9 @@ function WorkflowEditor({
                       </option>
                     ))}
                   </select>
+                  {step.mapping[f.key]==="custom"&&<input required maxLength={1024} placeholder="Custom text"
+                    value={step.custom?.[f.key]??""}
+                    onChange={e=>update(i,{custom:{...step.custom,[f.key]:e.target.value}})}/>}
                 </label>
               ))}
               {issue && (
@@ -345,7 +270,11 @@ function WorkflowEditor({
                 </small>
               )}
             </div>
-            <MessagePreview content={content} step={step} trigger={trigger} />
+            <MessagePreview content={content} resolve={key=>{
+              const source=step.mapping[key];
+              if(!allowedSources(key,trigger).includes(source))return undefined;
+              return source==="custom"?step.custom?.[key]:labels[source];
+            }}/>
           </div>
         );
       })}

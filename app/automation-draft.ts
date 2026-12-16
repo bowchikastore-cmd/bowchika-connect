@@ -1,4 +1,5 @@
-import { getWhatsAppTemplateRequirements, parseWhatsAppTemplateInput } from "./whatsapp-shared";
+import {compose,templateFields} from "./composer";
+import { getWhatsAppTemplateRequirements } from "./whatsapp-shared";
 
 export const triggerOptions = [
   {value:"ORDER_CREATED",label:"Order placed"},
@@ -11,6 +12,10 @@ export const triggerOptions = [
 
 export const sampleValues = {
   "customer.firstName":"Alex",
+  "customer.lastName":"Shah","customer.name":"Alex Shah","customer.email":"alex@example.com",
+  "customer.phone":"+919000000000","customer.numberOfOrders":"3","customer.amountSpent":"₹3,597.00",
+  "latestOrder.orderDate":"10 Dec 2026","latestOrder.orderName":"1001",
+  "latestOrder.totalPrice":"₹1,199.00","latestOrder.productName":"Gaming T-shirt","custom":"",
   "order.number":"1001",
   "order.products":"Gaming T-shirt · Black · L",
   "order.total":"1199.00",
@@ -22,17 +27,12 @@ export const sampleValues = {
   "product.imageUrl":"https://example.com/product.jpg",
 } as const;
 export type VariableSource=keyof typeof sampleValues;
-export type DraftStep={templateId:string;delaySeconds:number;mapping:Record<string,VariableSource>};
+export type DraftStep={templateId:string;delaySeconds:number;mapping:Record<string,VariableSource>;custom?:Record<string,string>};
 export type TemplateDefinition={id:string;name:string;language:string;category:string;components:string};
 export const variablesFor=(components:string)=>{
   const r=getWhatsAppTemplateRequirements(components);
   if(r.unsupported)throw new Error(r.unsupported);
-  return [
-    ...(r.header?.format==="TEXT"?r.header.variables.map(v=>({key:"header."+v.key,label:"Header "+v.label})):[]),
-    ...(r.header?.format==="IMAGE"?[{key:"image",label:"Header image"}]:[]),
-    ...r.bodyVariables.map(v=>({key:"body."+v.key,label:"Body "+v.label})),
-    ...r.buttons.flatMap(b=>b.variables.map(v=>({key:"button."+b.index+"."+v.key,label:b.label+" "+v.label}))),
-  ];
+  return templateFields(r);
 };
 const record=(v:unknown):v is Record<string,unknown>=>typeof v==="object"&&v!==null&&!Array.isArray(v);
 export function allowedSources(key:string,trigger:string):VariableSource[]{
@@ -54,24 +54,23 @@ export function validateWorkflow(name:unknown,trigger:unknown,value:unknown,temp
     const template=templates.find(t=>t.id===row.templateId);
     if(!template)throw new Error("Choose an approved template from this store for step "+(index+1)+".");
     const mapping:Record<string,VariableSource>={};
+    const custom:Record<string,string>={};
     for(const field of variablesFor(template.components)){
       const source=row.mapping[field.key];
       if(typeof source!=="string"||!allowedSources(field.key,trigger).includes(source as VariableSource))throw new Error("Map "+field.label+" in step "+(index+1)+".");
+      if(source==="custom"){
+        const text=record(row.custom)?row.custom[field.key]:null;
+        if(typeof text!=="string"||!text.trim()||text.length>1024)throw new Error("Enter custom text for "+field.label+".");
+        custom[field.key]=text.trim();
+      }
       mapping[field.key]=source as VariableSource;
     }
-    steps.push({templateId:template.id,delaySeconds:row.delaySeconds,mapping});
+    steps.push({templateId:template.id,delaySeconds:row.delaySeconds,mapping,custom});
   }
   return {name:name.trim(),trigger,steps};
 }
 export function buildDraftPreview(step:DraftStep,template:TemplateDefinition){
-  const r=getWhatsAppTemplateRequirements(template.components);
-  const val=(key:string)=>sampleValues[step.mapping[key]]??"";
-  const input:Record<string,unknown>={};
-  if(r.header?.format==="TEXT"&&r.header.variables.length)input.header={values:r.header.variables.map(v=>val("header."+v.key))};
-  if(r.header?.format==="IMAGE")input.header={value:val("image"),mediaType:"url"};
-  if(r.bodyVariables.length)input.body=r.bodyVariables.map(v=>val("body."+v.key));
-  if(r.buttons.length)input.buttons=Object.fromEntries(r.buttons.map(b=>[String(b.index),b.variables.map(v=>val("button."+b.index+"."+v.key))]));
-  return parseWhatsAppTemplateInput(JSON.stringify(input),template.components).preview;
+  return compose(template.components,key=>step.mapping[key]==="custom"?step.custom?.[key]??"":sampleValues[step.mapping[key]]??"").preview;
 }
 export function planDraftTimes(steps:DraftStep[],triggerAt:Date){
   let time=triggerAt.getTime();

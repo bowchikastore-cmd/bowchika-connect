@@ -11,3 +11,36 @@ assert.throws(()=>validateWorkflow("Bad","ORDER_CREATED",[{...step,delaySeconds:
 assert.throws(()=>validateWorkflow("Bad","ORDER_CREATED",[{...step,mapping:{}}],[template]),/Map/);
 assert.throws(()=>validateWorkflow("Bad","ORDER_CREATED",[{...step,mapping:{"body.1":"shipment.trackingNumber","body.2":"customer.firstName"}}],[template]),/Map/);
 console.log("Passed workflow draft validation, preview, mapping and cumulative delay checks.");
+
+const {customerFields,composeCampaign,customerValue}=await import("./composer.ts");
+const {deliveryPrice,spendText,messageCost}=await import("./meta-cost.ts");
+for(const [id,source] of customerFields){
+  const custom={"body.2":"Bowchika"};
+  const mapped={...step,custom,mapping:{...step.mapping,"body.2":source}};
+  assert.doesNotThrow(()=>validateWorkflow("Field "+id,"ORDER_CREATED",[mapped],[template]));
+}
+const campaign={templateComponents:JSON.stringify([
+  {type:"HEADER",format:"TEXT",text:"Hi {{1}}"},
+  {type:"BODY",text:"{{1}} · {{2}} · {{3}}"},
+  {type:"BUTTONS",buttons:[{type:"URL",text:"Shop",url:"https://example.com/{{1}}"}]}
+]),variableMappingJson:JSON.stringify({"body.1":"latestOrder.orderDate","body.2":"latestOrder.productName","body.3":"custom","custom.body.3":"Offer","button0.1":"custom","custom.button0.1":"sale"}),mediaUrl:null};
+const customer={firstName:"Alex",lastName:"Shah",latestOrder:{processedAt:"2026-12-01T20:00:00Z",lineItemsJson:'[{"title":"Jersey"}]'}};
+const output=composeCampaign(campaign,JSON.stringify(customer));
+assert.match(output.preview,/Hi Alex/);
+assert.match(output.preview,/2 Dec 2026 · Jersey · Offer/);
+assert.match(output.preview,/example.com\/sale/);
+assert.equal(customerValue("name",customer),"Alex Shah");
+assert.throws(()=>composeCampaign(campaign,"{}"));
+const date=new Date("2026-12-16T00:00:00Z");
+const quote=(status,category,type="regular",phone="919000000000")=>deliveryPrice(status,phone,{category,type},date);
+const paid=quote("DELIVERED","marketing");
+assert.equal(paid.units,8631);
+assert.equal(quote("DELIVERED","utility").units,1150);
+assert.equal(quote("DELIVERED","utility","free_customer_service").units,0);
+assert.equal(quote("DELIVERED","marketing","free_entry_point").units,0);
+assert.equal(quote("DELIVERED","marketing","regular","12025550123"),null);
+for(const state of ["SENT","FAILED","READ"])assert.equal(quote(state,"marketing"),null);
+assert.match(spendText(50*paid.units,50,50),/43.16/);
+assert.match(messageCost("READ",paid),/0.8631/);
+assert.match(spendText(0,0,1),/unpriced/);
+console.log("Passed campaign mapping, draft field parity and delivery pricing checks.");

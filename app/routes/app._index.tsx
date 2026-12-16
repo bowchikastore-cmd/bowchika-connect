@@ -1,3 +1,4 @@
+import { spendText } from "../meta-cost";
 import {refreshOwnerFeed} from "../owner-feed.server";
 import type { HeadersFunction, LoaderFunctionArgs } from "react-router";
 import { Form, Link, useLoaderData, useRouteError } from "react-router";
@@ -109,7 +110,29 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     webhookVerification.phoneNumberId === configuredPhoneNumberId
   );
 
+  const today=formatDateInput(now);
+  const startMonth=today.slice(0,7)+"-01";
+  const costs=await prisma.$queryRaw<Array<{period:string;units:bigint;priced:bigint;total:bigint}>>`
+    WITH deliveries AS (
+      SELECT COALESCE(p."deliveredAt", e."eventAt", m."createdAt") AS at_time, p.units
+      FROM "WhatsAppMessage" m
+      JOIN "WhatsAppConversation" c ON c.id=m."conversationId" AND c.shop=m.shop
+      LEFT JOIN "WhatsAppDeliveryPrice" p ON p.shop=m.shop AND p."whatsappMessageId"=m."whatsappMessageId"
+      LEFT JOIN "WhatsAppMessageStatusEvent" e ON e.shop=m.shop AND e."whatsappMessageId"=m."whatsappMessageId" AND e.status='DELIVERED'
+      WHERE m.shop=${shop} AND m.direction='OUTBOUND' AND c."isDemo"=false AND m.status IN ('DELIVERED','READ')
+    ), ranges(period,lo,hi) AS (VALUES
+      ('Today',${parseLocalDate(today)},${now}),
+      ('This month',${parseLocalDate(startMonth)},${now}),
+      ('Selected dates',${from},${to})
+    )
+    SELECT period,COALESCE(SUM(units),0) AS units,COUNT(units) AS priced,COUNT(at_time) AS total
+    FROM ranges LEFT JOIN deliveries ON at_time BETWEEN lo AND hi GROUP BY period
+  `;
   return {
+    spend:["Today","This month","Selected dates"].map(period=>{
+      const row=costs.find(c=>c.period===period)!;
+      return {period,amount:spendText(Number(row.units),Number(row.priced),Number(row.total))};
+    }),
     shop,
     from: formatDateInput(from),
     to: formatDateInput(to),
@@ -205,7 +228,12 @@ export default function Dashboard() {
           </div>
         </header>
 
-        <Form method="get" className="bc-dashboard-toolbar">
+        <section className="bc-spend" aria-label="Estimated Meta spend">
+          <div><strong>Estimated Meta spend</strong><small>India · base rates before taxes · IST</small></div>
+          {data.spend.map(item=><div key={item.period}><small>{item.period}</small><strong>{item.amount}</strong></div>)}
+          <Link to="/app/logs?source=messages">Message costs →</Link>
+        </section>
+        <Form key={data.from+data.to} method="get" className="bc-dashboard-toolbar">
           <div className="bc-dashboard-toolbar-label">
             <strong>Reporting period</strong>
             <span>Campaign and message activity · India Standard Time</span>

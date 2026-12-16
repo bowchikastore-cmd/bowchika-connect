@@ -1497,3 +1497,9 @@ dialog.bc-dialog::backdrop {
 .wa-photo {padding:32px 10px;background:var(--bc-surface-muted);text-align:center;border-radius:8px}
 @media(max-width:760px){.wa-split,.wa-pair {grid-template-columns:minmax(0,1fr)}.wa-preview {position:static;max-height:none}}
 @media(prefers-reduced-motion:no-preference){.wa-bubble,.wa-bubble mark.mapped {animation:wa-show .22s ease-out} @keyframes wa-show {from{opacity:.35;transform:translateY(4px)}}}
+
+.bc-spend {display:flex;align-items:center;flex-wrap:wrap;gap:16px 26px;padding:18px 20px;background:var(--bc-surface);border:1px solid var(--bc-border);border-radius:14px}
+.bc-spend>div {display:grid;gap:4px;flex:1 0 135px}
+.bc-spend small {color:var(--bc-muted)}
+.bc-spend strong {font-variant-numeric:tabular-nums}
+.bc-spend a {color:var(--bc-text)}
