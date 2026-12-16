@@ -1,27 +1,28 @@
-# Production configuration for the Render-hosted app.
-# Keep shopify.app.toml as the Shopify CLI-managed development configuration.
-
+# Production version only, keep the dev preview separate.
 client_id = "697f856bc22d1ade36e6686bdd1ef199"
-application_url = "https://bowchika-connect.onrender.com"
-embedded = true
 name = "bowchika-connect"
+application_url = "https://bowchika-connect-live.bowchika-global.workers.dev"
+embedded = true
 
 [access_scopes]
-scopes = "read_customers,read_orders,read_all_orders,read_products,read_files"
+scopes = "read_all_orders,read_customers,read_files,read_orders,read_products"
+optional_scopes = ["read_fulfillments"]
+use_legacy_install_flow = false
+
+[auth]
+redirect_urls = ["https://bowchika-connect-live.bowchika-global.workers.dev/auth/callback"]
 
 [webhooks]
 api_version = "2026-10"
 
-  [[webhooks.subscriptions]]
-  uri = "/webhooks/app/uninstalled"
-  topics = [ "app/uninstalled" ]
+[[webhooks.subscriptions]]
+topics = ["app/uninstalled"]
+uri = "https://bowchika-connect-live.bowchika-global.workers.dev/webhooks/app/uninstalled"
 
-  [[webhooks.subscriptions]]
-  uri = "/webhooks/app/scopes_update"
-  topics = [ "app/scopes_update" ]
-
-[auth]
-redirect_urls = [ "https://bowchika-connect.onrender.com/auth/callback" ]
+[[webhooks.subscriptions]]
+topics = ["app/scopes_update"]
+uri = "https://bowchika-connect-live.bowchika-global.workers.dev/webhooks/app/scopes_update"
 
 [build]
 automatically_update_urls_on_dev = false
+include_config_on_deploy = true
