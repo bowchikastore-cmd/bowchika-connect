@@ -17,4 +17,13 @@ try {
   assert.equal(home.status,200);
   assert.match(await home.text(),/<html/i);
   assert.equal((await get("/api/campaign-worker")).status,404);
+  // The browser uses the public HTTPS origin even behind a TLS-terminating proxy.
+  // The permitted host must reach the authorization guard, while arbitrary
+  // cross-origin mutations must be rejected by React Router first.
+  const submit = origin => fetch("http://127.0.0.1:3478/api/campaign-worker.data", {
+    method:"POST", redirect:"manual", headers:{origin,"content-type":"application/x-www-form-urlencoded"},
+    body:"intent=probe", signal:AbortSignal.timeout(5000)
+  });
+  assert.equal((await submit("https://untrusted.example")).status,400);
+  assert.equal((await submit("https://bowchika-connect.onrender.com")).status,404);
 } finally {child.kill();}
