@@ -58,6 +58,30 @@ const read = (id) => prisma.whatsAppCampaign.findUniqueOrThrow({ where: { id }, 
 try {
   await prisma.whatsAppDeliverySettings.create({ data: { shop, masterEnabled: true, campaignEnabled: true, inboxEnabled: false } });
 
+  // Cloudflare wake credentials are production-host-only and cannot override
+  // the master/channel controls. The old source becomes a harmless no-op.
+  const previousRender=process.env.RENDER;
+  try {
+    process.env.RENDER="true";
+    process.env.CAMPAIGN_WAKE_SECRET="fake-cloudflare-wake-credential-32-characters";
+    const invoke=(secret,cloudflare)=>action({request:new Request("https://test.invalid/api/campaign-worker",{
+      method:"POST",headers:{Authorization:"Bearer "+secret,...(cloudflare?{"X-Bowchika-Wake":"cloudflare"}:{})}
+    })});
+    await prisma.whatsAppDeliverySettings.update({where:{shop},data:{campaignEnabled:false}});
+    assert.equal((await invoke("wrong",true)).status,404);
+    assert.equal((await (await invoke(process.env.CAMPAIGN_WORKER_SECRET,false)).json()).owner,"cloudflare");
+    assert.equal((await (await invoke(process.env.CAMPAIGN_WAKE_SECRET,true)).json()).disabled,true);
+    assert.equal((await prisma.whatsAppDeliverySettings.findUniqueOrThrow({where:{shop}})).lastWorkerResult,"DISABLED");
+    assert.equal(calls.length,0);
+    process.env.BOWCHIKA_DEV_SHOP=shop;
+    assert.equal((await invoke(process.env.CAMPAIGN_WAKE_SECRET,true)).status,404);
+    delete process.env.BOWCHIKA_DEV_SHOP;
+  }finally{
+    delete process.env.CAMPAIGN_WAKE_SECRET;
+    if(previousRender===undefined)delete process.env.RENDER;else process.env.RENDER=previousRender;
+    await prisma.whatsAppDeliverySettings.update({where:{shop},data:{campaignEnabled:true}});
+  }
+
   const {campaignReports}=await import("./campaign-report.server.ts");
   const incomplete=await createCampaign("Missing variable");
   await prisma.whatsAppCampaign.update({where:{id:incomplete.id},data:{templateComponents:JSON.stringify([{type:"BODY",text:"Hello {{1}}"}])}});

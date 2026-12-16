@@ -6,8 +6,13 @@ import { getWhatsAppConfig, sendAndPersistWhatsAppMessage, getConfiguredWhatsApp
 import { buildWhatsAppTemplatePayload, normalizeE164Phone } from "../whatsapp-shared";
 
 const json=(body:object,status=200)=>Response.json(body,{status});
+const cloudflareWake=(request:Request)=>request.headers.get("x-bowchika-wake")==="cloudflare";
+const wakeSecret=()=>{
+  if(process.env.RENDER!=="true" || process.env.BOWCHIKA_DEV_SHOP) return "";
+  return (process.env.CAMPAIGN_WAKE_SECRET??"").trim();
+};
 const isAuthorized=(request:Request)=>{
-  const secret=(process.env.CAMPAIGN_WORKER_SECRET??"").trim();
+  const secret=cloudflareWake(request)?wakeSecret():(process.env.CAMPAIGN_WORKER_SECRET??"").trim();
   const authorization=request.headers.get("authorization")??"";
   const match=/^Bearer\s+(.+)$/i.exec(authorization);
   const supplied=match?.[1]?.trim()??"";
@@ -22,7 +27,19 @@ export const action=async({request}:ActionFunctionArgs)=>{
   if(!isAuthorized(request)) return new Response("Not found",{status:404});
   const configuredShop=getConfiguredWhatsAppShop();
   if(!configuredShop) return json({error:"WhatsApp shop configuration missing."},503);
-  if(!(await getWhatsAppDeliverySettings(prisma, configuredShop)).campaign) return json({ok:true,disabled:true,processed:0,campaigns:0});
+  // Keep the legacy credential available for rollback but prevent two
+  // independent wake sources. Only the approved Cloudflare cron can dispatch
+  // once its dedicated credential is configured on the production host.
+  if(wakeSecret().length>=32 && !cloudflareWake(request))
+    return json({ok:true,disabled:true,processed:0,campaigns:0,dueCount:0,owner:"cloudflare"});
+  if(!(await getWhatsAppDeliverySettings(prisma, configuredShop)).campaign) {
+    if(cloudflareWake(request)) await prisma.whatsAppDeliverySettings.upsert({
+      where:{shop:configuredShop},
+      create:{shop:configuredShop,lastWorkerAt:new Date(),lastWorkerResult:"DISABLED"},
+      update:{lastWorkerAt:new Date(),lastWorkerResult:"DISABLED"}
+    });
+    return json({ok:true,disabled:true,processed:0,campaigns:0,dueCount:0});
+  }
   const deadline = Date.now() + 120_000;
   await prisma.whatsAppDeliverySettings.upsert({where:{shop:configuredShop},create:{shop:configuredShop,lastWorkerAt:new Date(),lastWorkerResult:"RUNNING"},update:{lastWorkerAt:new Date(),lastWorkerResult:"RUNNING"}});
   let config;
