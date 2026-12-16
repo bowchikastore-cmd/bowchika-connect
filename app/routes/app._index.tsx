@@ -1,3 +1,4 @@
+import { magneticMove, resetMotion, velocityTilt } from "../ui-motion";
 import {indiaTime} from "../india-time";
 import { getWhatsAppDeliverySettings } from "../whatsapp.server";
 import { dashboardSpend,campaignReports } from "../campaign-report.server";
@@ -209,7 +210,7 @@ export default function Dashboard() {
           </div>
           <div className="bc-dashboard-hero-actions">
             <span className="bc-dashboard-live"><span /> Live database</span>
-            <Link className="bc-button bc-button-primary" to="/app/campaigns">Open campaign center</Link>
+            <Link className="bc-button bc-button-primary bc-magnetic" to="/app/campaigns" onPointerMove={magneticMove} onPointerLeave={resetMotion}><span>Open campaign center</span></Link>
           </div>
         </header>
 
@@ -236,7 +237,9 @@ export default function Dashboard() {
           {metrics.map((metric, index) => (
             <article
               key={metric.label}
-              className="bc-dashboard-metric"
+              className="bc-dashboard-metric bc-velocity-tilt"
+              onPointerMove={velocityTilt}
+              onPointerLeave={resetMotion}
               data-tone={metric.tone}
               style={{ animationDelay: (index * 45) + "ms" }}
             >

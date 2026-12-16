@@ -45,6 +45,8 @@ jobs:
         run: npx vite-node app/dev-shop-guard.test.mjs
       - name: Workflow draft validation tests
         run: npx vite-node app/automation-draft.test.mjs
+      - name: UI hold-confirm timing tests
+        run: npx vite-node app/ui-motion.test.mjs
       - name: Durable automation simulation regression
         run: npx vite-node app/run-db-regression.mjs automation-test-engine
       - name: Bulk approved templates regression
@@ -122,6 +124,8 @@ jobs:
         run: npx vite-node app/dev-shop-guard.test.mjs
       - name: Workflow draft validation tests
         run: npx vite-node app/automation-draft.test.mjs
+      - name: UI hold-confirm timing tests
+        run: npx vite-node app/ui-motion.test.mjs
       - name: Durable automation simulation regression
         run: npx vite-node app/run-db-regression.mjs automation-test-engine
       - name: Bulk approved templates regression

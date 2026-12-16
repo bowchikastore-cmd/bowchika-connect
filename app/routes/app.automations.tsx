@@ -293,11 +293,12 @@ function WorkflowEditor({
           + Add message
         </button>
         <button
-          className="bc-button bc-button-primary"
+          className="bc-button bc-button-primary bc-progress-button"
           type="submit"
           disabled={save.state !== "idle"}
+          aria-busy={save.state !== "idle"}
         >
-          Save draft
+          {save.state === "idle" ? "Save draft" : "Saving draft…"}
         </button>
       </div>
       {save.data?.success && <p role="status">{save.data.success}</p>}

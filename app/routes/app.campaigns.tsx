@@ -1,3 +1,4 @@
+import { HoldConfirmButton } from "../ui-motion";
 import {indiaTime,parseSchedule,scheduleInput} from "../india-time";
 import {useVisibleRefresh} from "../use-visible-refresh";
 import {campaignReports} from "../campaign-report.server";
@@ -1376,6 +1377,7 @@ function AudienceAutocompleteField({
         {open && term.length >= 2 && (
           <div
             id={listId}
+            className="bc-origin-menu"
             role="listbox"
             style={{
               position: "absolute",
@@ -1603,14 +1605,14 @@ export default function CampaignCenter() {
     <h1>Shopify customers → WhatsApp campaigns</h1>
     <p>Synced customer and order records, full-store search, bulk selection, approved template mapping and scheduled campaign drafts.</p>
     <syncFetcher.Form method="post" onSubmit={() => { autoSyncContinuation.current = null; }} style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap",marginBottom:16}}>
-      <button name="intent" value="sync" style={style} disabled={syncFetcher.state!=="idle"}>
-        {data.syncJob?.status === "RUNNING" ? "Resume current sync" : "Run full sync (all accessible records)"}
+      <button name="intent" value="sync" className="bc-progress-button" aria-busy={syncFetcher.state!=="idle" && syncFetcher.formData?.get("intent")==="sync"} style={style} disabled={syncFetcher.state!=="idle"}>
+        {syncFetcher.state!=="idle" && syncFetcher.formData?.get("intent")==="sync" ? "Syncing records…" : data.syncJob?.status === "RUNNING" ? "Resume current sync" : "Run full sync (all accessible records)"}
       </button>
-      <button type="button" style={{...style,background:"#e8f5ee",borderColor:"#a6d7b8"}} disabled={templateSyncFetcher.state!=="idle"} onClick={() => templateSyncFetcher.submit({intent:"sync-templates"},{method:"post"})}>
+      <button type="button" className="bc-progress-button" aria-busy={templateSyncFetcher.state!=="idle"} style={{...style,background:"#e8f5ee",borderColor:"#a6d7b8"}} disabled={templateSyncFetcher.state!=="idle"} onClick={() => templateSyncFetcher.submit({intent:"sync-templates"},{method:"post"})}>
         {templateSyncFetcher.state === "idle" ? "Sync Templates" : "Syncing templates…"}
       </button>
-      <button name="intent" value="sync-incremental" style={{...style,background:"#e8f5ee",borderColor:"#a6d7b8"}} disabled={syncFetcher.state!=="idle" || data.syncJob?.status === "RUNNING" || !data.syncJob?.completedAt}>
-        Sync new & updated only
+      <button name="intent" value="sync-incremental" className="bc-progress-button" aria-busy={syncFetcher.state!=="idle" && syncFetcher.formData?.get("intent")==="sync-incremental"} style={{...style,background:"#e8f5ee",borderColor:"#a6d7b8"}} disabled={syncFetcher.state!=="idle" || data.syncJob?.status === "RUNNING" || !data.syncJob?.completedAt}>
+        {syncFetcher.state!=="idle" && syncFetcher.formData?.get("intent")==="sync-incremental" ? "Syncing changes…" : "Sync new & updated only"}
       </button>
       <span>{data.customerCount.toLocaleString("en-IN")} local customers · {data.orderCount.toLocaleString("en-IN")} local orders</span>
     </syncFetcher.Form>
@@ -1651,7 +1653,7 @@ export default function CampaignCenter() {
       <AudienceAutocompleteField kind="collection" label="Purchased collection" name="collectionQuery" value={collectionQuery} onChange={setCollectionQuery} placeholder="Start typing a collection title" inputStyle={inputStyle}/>
       <label style={{display:"flex",gap:8,alignItems:"center"}}><input type="checkbox" checked={orderedOnly} onChange={e=>setOrderedOnly(e.target.checked)}/> Customers who have ordered</label>
       <input type="hidden" name="ordered" value={String(orderedOnly)}/>
-      <div style={{display:"flex",gap:8,alignItems:"end"}}><button type="submit" style={{...style,background:"#155eef",color:"white"}} disabled={navigation.state !== "idle"}>{navigation.state === "idle" ? "Apply filters" : "Applying…"}</button><Link to="/app/campaigns" onClick={()=>{setQuery("");setOrderedOnly(true);setMinOrders("");setMaxOrders("");setMinSpend("");setLastOrderDays("");setProductQuery("");setCollectionQuery("");setSelected([]);setSelectAllMatching(false);}} style={{...style,textDecoration:"none"}}>Clear filters</Link></div>
+      <div style={{display:"flex",gap:8,alignItems:"end"}}><button type="submit" className="bc-progress-button" aria-busy={navigation.state !== "idle"} style={{...style,background:"#155eef",color:"white"}} disabled={navigation.state !== "idle"}>{navigation.state === "idle" ? "Apply filters" : "Applying…"}</button><Link to="/app/campaigns" onClick={()=>{setQuery("");setOrderedOnly(true);setMinOrders("");setMaxOrders("");setMinSpend("");setLastOrderDays("");setProductQuery("");setCollectionQuery("");setSelected([]);setSelectAllMatching(false);}} style={{...style,textDecoration:"none"}}>Clear filters</Link></div>
       <div style={{gridColumn:"1 / -1",fontSize:12,color:"var(--bc-muted)"}}>Product and collection filters use synced Shopify line-item IDs, titles and collections. Partial matches ignore uppercase/lowercase. Orders available through Shopify&apos;s standard access or the historic CSV data are included where their line-item details support the selected filter.</div>
     </Form>
     <fetcher.Form method="post" onSubmit={e=>{if((selectAllMatching&&dirtyFilters)||!window.confirm("Save a campaign for the selected audience? Only recipients with verified WhatsApp opt-in are eligible.")){e.preventDefault();return;}}}>
@@ -1705,7 +1707,7 @@ export default function CampaignCenter() {
         </div>
       </div>}
       {selectAllMatching&&dirtyFilters&&<p role="alert">Apply the changed filters and select the audience again before saving.</p>}
-      <button style={{...style,marginTop:16,background:"#155eef",color:"white"}} disabled={navigation.state!=="idle"||(selectAllMatching&&dirtyFilters)||(!selectAllMatching&&!selected.length)||!template||Boolean(requirements?.unsupported)||fetcher.state!=="idle"}>Save / schedule campaign</button>
+      <button className="bc-progress-button" aria-busy={fetcher.state!=="idle"} style={{...style,marginTop:16,background:"#155eef",color:"white"}} disabled={navigation.state!=="idle"||(selectAllMatching&&dirtyFilters)||(!selectAllMatching&&!selected.length)||!template||Boolean(requirements?.unsupported)||fetcher.state!=="idle"}>{fetcher.state!=="idle" ? "Saving campaign…" : "Save / schedule campaign"}</button>
     </fetcher.Form>
     {controlFetcher.data?.success && <p role="status" style={{color:"#067647"}}>{controlFetcher.data.success}</p>}
     {controlFetcher.data?.error && <p role="alert" style={{color:"#b42318"}}>{controlFetcher.data.error}</p>}
@@ -1791,19 +1793,20 @@ export default function CampaignCenter() {
             >
               <input type="hidden" name="intent" value={pendingCampaignAction.intent} />
               <input type="hidden" name="campaignId" value={pendingCampaignAction.campaignId} />
-              <button
-                type="submit"
-                className={pendingCampaignAction.intent === "delete-campaign" ? "bc-button bc-button-danger" : "bc-button bc-button-primary"}
-                disabled={controlFetcher.state !== "idle"}
-              >
-                {controlFetcher.state !== "idle"
-                  ? pendingCampaignAction.intent === "send-now" ? "Starting…" : "Working…"
-                  : pendingCampaignAction.intent === "send-now"
-                    ? "Start sending now"
-                    : pendingCampaignAction.intent === "delete-campaign"
-                      ? "Delete permanently"
-                      : "Cancel campaign"}
-              </button>
+              {pendingCampaignAction.intent === "cancel-campaign" ? (
+                <button type="submit" className="bc-button bc-button-primary" disabled={controlFetcher.state !== "idle"}>Cancel campaign</button>
+              ) : (
+                <div className="bc-hold-control">
+                  <HoldConfirmButton
+                    key={pendingCampaignAction.intent + pendingCampaignAction.campaignId}
+                    className={pendingCampaignAction.intent === "delete-campaign" ? "bc-button bc-button-danger" : "bc-button bc-button-primary"}
+                    disabled={controlFetcher.state !== "idle"}
+                  >
+                    {pendingCampaignAction.intent === "send-now" ? "Hold to start sending" : "Hold to delete"}
+                  </HoldConfirmButton>
+                  <small id="bc-hold-help">Hold briefly, then release. Keyboard: Enter or Space.</small>
+                </div>
+              )}
             </controlFetcher.Form>
           </div>
         </section>
