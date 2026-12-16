@@ -1,3 +1,4 @@
+import {indiaTime} from "../india-time";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { useFetcher, useLoaderData } from "react-router";
 import { authenticate } from "../shopify.server";
@@ -88,7 +89,7 @@ export default function SettingsPage() {
           {fetcher.data?.success && <p role="status">{fetcher.data.success}</p>}
           {fetcher.data?.error && <p style={{color:"var(--bc-text)"}} role="alert">{fetcher.data.error}</p>}
           {probe && <fetcher.Form method="post"><button className="bc-button" name="intent" value="register-dev-events" disabled={fetcher.state!=="idle"}>Register Dev order and fulfilment webhooks</button></fetcher.Form>}
-          <p style={{fontSize:12,color:"var(--bc-muted)"}}>{probe ? <span>Cloudflare Dev scheduler · Simulation only · Last check-in {lastProbe ? new Date(lastProbe).toLocaleString("en-IN",{timeZone:"Asia/Kolkata"}) + " IST" : "pending"} · Test window ends {new Date(until).toLocaleString("en-IN",{timeZone:"Asia/Kolkata"})} IST. No messages are sent.</span> : <span>Last worker contact: {delivery.lastWorkerAt ? new Date(delivery.lastWorkerAt).toLocaleString("en-IN",{timeZone:"Asia/Kolkata"}) : "Not recorded yet"}. The scheduler must be running to process campaigns when the browser is closed.</span>}</p>
+          <p style={{fontSize:12,color:"var(--bc-muted)"}}>{probe ? <span>Cloudflare Dev scheduler · Simulation only · Last check-in {lastProbe ? indiaTime(lastProbe) : "pending"} · Test window ends {indiaTime(new Date(until))}. No messages are sent.</span> : <span>Last worker contact: {delivery.lastWorkerAt ? indiaTime(delivery.lastWorkerAt) : "Not recorded yet"}. The scheduler must be running to process campaigns when the browser is closed.</span>}</p>
         </section>
         <section className="bc-settings-group" aria-labelledby="appearance-heading">
           <div>

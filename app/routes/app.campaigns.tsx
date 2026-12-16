@@ -1,3 +1,4 @@
+import {indiaTime,parseSchedule,scheduleInput} from "../india-time";
 import {useVisibleRefresh} from "../use-visible-refresh";
 import {campaignReports} from "../campaign-report.server";
 import {MessagePreview} from "../MessagePreview";
@@ -16,34 +17,6 @@ import { buildUpdatedAtSearchQuery, getIncrementalSyncSince } from "../shopify-s
 
 const json = (body: object, status = 200) => Response.json(body, { status });
 const field = (data: FormData, key: string) => String(data.get(key) ?? "").trim();
-
-const parseLocalSchedule = (raw: string, offsetMinutesRaw: string) => {
-  if (!raw) return null;
-  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(raw);
-  if (!match) return new Date(Number.NaN);
-  const parsedOffset = Number(offsetMinutesRaw);
-  const offsetMinutes = Number.isInteger(parsedOffset) && Math.abs(parsedOffset) <= 840
-    ? parsedOffset
-    : 0;
-  return new Date(
-    Date.UTC(
-      Number(match[1]),
-      Number(match[2]) - 1,
-      Number(match[3]),
-      Number(match[4]),
-      Number(match[5]),
-    ) + offsetMinutes * 60_000,
-  );
-};
-
-const toDateTimeLocal = (value: string | Date | null) => {
-  if (!value) return "";
-  const date = new Date(value);
-  if (!Number.isFinite(date.getTime())) return "";
-  return new Date(date.getTime() - date.getTimezoneOffset() * 60_000)
-    .toISOString()
-    .slice(0, 16);
-};
 
 type CampaignActionData = {
   success?: boolean | string;
@@ -319,23 +292,23 @@ type AudienceAutocompleteResponse = {
 
 const findCustomerSearchMatches = (shop: string, rawSearch: string) => {
   const term = rawSearch.trim().toLowerCase();
-  const pattern = `%${term}%`;
+  const pattern = `%${term.replace(/[!%_]/g,"!$&")}%`;
   return prisma.$queryRaw<Array<{ id: string }>>`
     SELECT c."id" AS "id"
     FROM "ShopifyCustomerMirror" AS c
     WHERE c."shop" = ${shop}
       AND (
-        LOWER(COALESCE(c."firstName", '')) LIKE ${pattern}
-        OR LOWER(COALESCE(c."lastName", '')) LIKE ${pattern}
-        OR LOWER(COALESCE(c."firstName", '') || ' ' || COALESCE(c."lastName", '')) LIKE ${pattern}
-        OR LOWER(COALESCE(c."email", '')) LIKE ${pattern}
-        OR LOWER(COALESCE(c."phone", '')) LIKE ${pattern}
+        LOWER(COALESCE(c."firstName", '')) LIKE ${pattern} ESCAPE '!'
+        OR LOWER(COALESCE(c."lastName", '')) LIKE ${pattern} ESCAPE '!'
+        OR LOWER(COALESCE(c."firstName", '') || ' ' || COALESCE(c."lastName", '')) LIKE ${pattern} ESCAPE '!'
+        OR LOWER(COALESCE(c."email", '')) LIKE ${pattern} ESCAPE '!'
+        OR LOWER(COALESCE(c."phone", '')) LIKE ${pattern} ESCAPE '!'
         OR EXISTS (
           SELECT 1
           FROM "ShopifyOrderMirror" AS o
           WHERE o."shop" = c."shop"
             AND o."customerId" = c."id"
-            AND LOWER(COALESCE(o."orderName", '')) LIKE ${pattern}
+            AND LOWER(COALESCE(o."orderName", '')) LIKE ${pattern} ESCAPE '!'
         )
       )
   `;
@@ -495,6 +468,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       ...reports.get(c.id)!
     })),
     syncJob,
+    devLocked:Boolean(process.env.BOWCHIKA_DEV_SHOP),
     campaignSendingEnabled: (await getWhatsAppDeliverySettings(prisma, session.shop)).campaign,
   };
 };
@@ -1153,7 +1127,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       return json({ error: "Pause the campaign before editing it. Completed or cancelled campaigns cannot be edited." }, 409);
     }
     const scheduledAtRaw = field(data, "scheduledAt");
-    const scheduledAt = parseLocalSchedule(scheduledAtRaw, field(data, "scheduleOffsetMinutes"));
+    const scheduledAt = parseSchedule(scheduledAtRaw);
     if (scheduledAt && (!Number.isFinite(scheduledAt.getTime()) || scheduledAt.getTime() < Date.now() + 60_000)) {
       return json({ error: "Choose a valid schedule at least one minute in the future, or leave it blank for immediate queueing." }, 400);
     }
@@ -1186,7 +1160,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (!selectAllMatching && !selectedIds.length) return json({error:"Select at least one customer."},400);
     const template = await prisma.approvedWhatsAppTemplate.findFirst({where:{id:templateId,shop:session.shop}});
     if (!template) return json({error:"Choose a synced approved WhatsApp template."},400);
-    const scheduledAt = parseLocalSchedule(scheduledAtRaw, field(data, "scheduleOffsetMinutes"));
+    const scheduledAt = parseSchedule(scheduledAtRaw);
     if (scheduledAt && (!Number.isFinite(scheduledAt.getTime()) || scheduledAt.getTime() < Date.now() + 60_000)) {
       return json({ error: "Choose a valid schedule at least one minute in the future." }, 400);
     }
@@ -1308,7 +1282,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       await prisma.whatsAppCampaignRecipient.updateMany({where:{campaignId:campaign.id,shop:session.shop,status:"QUEUED"},data:{status:"CANCELLED"}});
       return json({error:"Campaign stopped during preparation. No messages queued."},409);
     }
-    return json({success:`Campaign saved for ${recipientCount} opted-in customers. ${scheduledAt ? "Scheduled for "+scheduledAt.toLocaleString("en-IN") : "Queued for sending"}. Sending worker must be active before any message is sent.`,campaignId:campaign.id});
+    return json({success:`Campaign saved for ${recipientCount} opted-in customers. ${scheduledAt ? "Scheduled for "+indiaTime(scheduledAt) : "Queued for sending"}. Sending worker must be active before any message is sent.`,campaignId:campaign.id});
   }
   return json({error:"Unknown action."},400);
 };
@@ -1405,13 +1379,14 @@ function AudienceAutocompleteField({
             style={{
               position: "absolute",
               zIndex: 30,
+              pointerEvents: suggestions.length?"auto":"none",
               top: "calc(100% + 4px)",
               left: 0,
               right: 0,
               maxHeight: 260,
               overflowY: "auto",
-              background: "white",
-              border: "1px solid #d0d5dd",
+              background: "var(--bc-surface)",
+              border: "1px solid var(--bc-border)",
               borderRadius: 8,
               boxShadow: "0 8px 24px #10182820",
               padding: 4,
@@ -1434,16 +1409,16 @@ function AudienceAutocompleteField({
                   padding: "9px 10px",
                   border: 0,
                   borderRadius: 6,
-                  background: index === activeIndex ? "#f2f4f7" : "white",
-                  color: "#222",
+                  background: index === activeIndex ? "var(--bc-surface-muted)" : "var(--bc-surface)",
+                  color: "var(--bc-text)",
                   cursor: "pointer",
                 }}
               >
                 <span>{suggestion.label}</span>
-                {suggestion.detail && <small style={{ color: "#667085" }}>{suggestion.detail}</small>}
+                {suggestion.detail && <small style={{ color: "var(--bc-muted)" }}>{suggestion.detail}</small>}
               </button>
             )) : (
-              <div style={{ padding: "10px", fontSize: 13, color: "#667085" }}>
+              <div style={{ padding: "10px", fontSize: 13, color: "var(--bc-muted)" }}>
                 {fetcher.state !== "idle" ? "Searching synced records…" : "No matching suggestions in synced records."}
               </div>
             )}
@@ -1679,16 +1654,16 @@ export default function CampaignCenter() {
       <div style={{gridColumn:"1 / -1",fontSize:12,color:"var(--bc-muted)"}}>Product and collection filters use synced Shopify line-item IDs, titles and collections. Partial matches ignore uppercase/lowercase. Orders available through Shopify&apos;s standard access or the historic CSV data are included where their line-item details support the selected filter.</div>
     </Form>
     <fetcher.Form method="post" onSubmit={e=>{if((selectAllMatching&&dirtyFilters)||!window.confirm("Save a campaign for the selected audience? Only recipients with verified WhatsApp opt-in are eligible.")){e.preventDefault();return;}}}>
-      <input type="hidden" name="intent" value="create-campaign"/><input type="hidden" name="scheduleOffsetMinutes" value={String(new Date().getTimezoneOffset())}/><input type="hidden" name="selectAllMatching" value={String(selectAllMatching)}/><input type="hidden" name="audienceSearch" value={query}/><input type="hidden" name="orderedOnly" value={String(orderedOnly)}/>
+      <input type="hidden" name="intent" value="create-campaign"/><input type="hidden" name="selectAllMatching" value={String(selectAllMatching)}/><input type="hidden" name="audienceSearch" value={query}/><input type="hidden" name="orderedOnly" value={String(orderedOnly)}/>
       <input type="hidden" name="minOrders" value={minOrders}/><input type="hidden" name="maxOrders" value={maxOrders}/><input type="hidden" name="minSpend" value={minSpend}/><input type="hidden" name="lastOrderDays" value={lastOrderDays}/><input type="hidden" name="productQuery" value={productQuery}/><input type="hidden" name="collectionQuery" value={collectionQuery}/>
       {selected.map(id=><input key={id} type="hidden" name="customerId" value={id}/>)}
       <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center",marginBottom:10}}><button type="button" style={style} onClick={()=>{setSelected(data.customers.map(c=>c.id));setSelectAllMatching(true)}}>Select all matching ({data.customerCount} customers)</button><span style={{fontSize:13,color:"var(--bc-muted)"}}>{data.eligibleCount} Shopify WhatsApp subscribers</span><button type="button" style={style} onClick={()=>{setSelected([]);setSelectAllMatching(false)}}>Clear selection</button><strong>{selectAllMatching?data.customerCount:selected.length} selected</strong></div>
       {data.nextCursor && <div style={{display:"flex",justifyContent:"flex-end",marginBottom:10}}><Link to={`?${nextPageParams.toString()}`} style={{...style,textDecoration:"none"}}>Next 50 customers →</Link></div>}
-      <div style={{overflowX:"auto",border:"1px solid var(--bc-border)",borderRadius:8,marginBottom:20}}><table style={{borderCollapse:"collapse",width:"100%",minWidth:900}}><thead><tr>{["Select","Customer","Email","Phone","Orders","Latest order","WhatsApp consent"].map(x=><th key={x} style={{padding:10,textAlign:"left",background:"var(--bc-surface-muted)"}}>{x}</th>)}</tr></thead><tbody>{data.customers.map(c=><tr key={c.id} style={{borderTop:"1px solid var(--bc-border)"}}><td style={{padding:10}}><input type="checkbox" checked={selectAllMatching||selected.includes(c.id)} disabled={selectAllMatching} onChange={e=>{setSelectAllMatching(false);setSelected(old=>e.target.checked?[...new Set([...old,c.id])]:old.filter(id=>id!==c.id))}}/></td><td style={{padding:10}}>{[c.firstName,c.lastName].filter(Boolean).join(" ")||"Unnamed"}</td><td style={{padding:10}}>{c.email||"—"}</td><td style={{padding:10}}>{c.phone||"—"}</td><td style={{padding:10}}>{c.numberOfOrders}</td><td style={{padding:10}}>{c.latestOrder?.orderName||"—"}</td><td style={{padding:10}}><strong>{c.whatsappOptOutAt ? "Suppressed" : c.whatsappConsentState}</strong><div style={{fontSize:12,color:"var(--bc-muted)"}}>{c.whatsappConsentUpdatedAt ? new Date(c.whatsappConsentUpdatedAt).toLocaleDateString("en-IN") : "No Shopify consent record"}</div></td></tr>)}</tbody></table></div>
+      <div style={{overflowX:"auto",border:"1px solid var(--bc-border)",borderRadius:8,marginBottom:20}}><table style={{borderCollapse:"collapse",width:"100%",minWidth:900}}><thead><tr>{["Select","Customer","Email","Phone","Orders","Latest order","WhatsApp consent"].map(x=><th key={x} style={{padding:10,textAlign:"left",background:"var(--bc-surface-muted)"}}>{x}</th>)}</tr></thead><tbody>{data.customers.map(c=><tr key={c.id} style={{borderTop:"1px solid var(--bc-border)"}}><td style={{padding:10}}><input type="checkbox" checked={selectAllMatching||selected.includes(c.id)} disabled={selectAllMatching} onChange={e=>{setSelectAllMatching(false);setSelected(old=>e.target.checked?[...new Set([...old,c.id])]:old.filter(id=>id!==c.id))}}/></td><td style={{padding:10}}>{[c.firstName,c.lastName].filter(Boolean).join(" ")||"Unnamed"}</td><td style={{padding:10}}>{c.email||"—"}</td><td style={{padding:10}}>{c.phone||"—"}</td><td style={{padding:10}}>{c.numberOfOrders}</td><td style={{padding:10}}>{c.latestOrder?.orderName||"—"}</td><td style={{padding:10}}><strong>{c.whatsappOptOutAt ? "Suppressed" : c.whatsappConsentState}</strong><div style={{fontSize:12,color:"var(--bc-muted)"}}>{c.whatsappConsentUpdatedAt ? indiaTime(c.whatsappConsentUpdatedAt,true) : "No Shopify consent record"}</div></td></tr>)}</tbody></table></div>
       <h2>Create campaign</h2><div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(260px,1fr))",gap:12}}>
       <label>Campaign name<input name="name" value={name} onChange={e=>setName(e.target.value)} style={{...style,width:"100%",marginTop:6}}/></label>
       <label>Approved template<select name="templateId" value={chosenTemplate} onChange={e=>{setChosenTemplate(e.target.value);setVariableMapping({});setCustomMapping({});}} style={{...style,width:"100%",marginTop:6}}>{data.templates.map(t=><option key={t.id} value={t.id}>{t.name} · {t.language}</option>)}</select></label>
-      <label>Schedule (blank = queue now)<input type="datetime-local" name="scheduledAt" value={scheduledAt} onChange={e=>setScheduledAt(e.target.value)} style={{...style,width:"100%",marginTop:6}}/></label>
+      <label>Schedule in IST (blank = queue now)<input type="datetime-local" name="scheduledAt" value={scheduledAt} onChange={e=>setScheduledAt(e.target.value)} style={{...style,width:"100%",marginTop:6}}/></label>
       {requirements?.header?.format==="IMAGE"&&<div style={{display:"grid",gap:8}}>
         <label>Image header<input name="mediaUrl" value={mediaUrl} onChange={e=>setMediaUrl(e.target.value)} placeholder="Paste a public HTTPS image URL" style={{...inputStyle,marginTop:6}}/></label>
         <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}><button type="button" style={style} onClick={pickShopifyImage} disabled={imagePickerBusy || imageFetcher.state!=="idle"}>{imagePickerBusy || imageFetcher.state!=="idle" ? "Opening Shopify Files…" : "Choose from Shopify Files"}</button><small style={{color:"var(--bc-muted)"}}>Uses your store&apos;s native Files picker</small></div>
@@ -1739,7 +1714,7 @@ export default function CampaignCenter() {
       <td style={{padding:10}}><Link to={"/app/logs?source=campaign&campaignId="+encodeURIComponent(c.id)}>{c.name}</Link><div style={{fontSize:12,color:"var(--bc-muted)"}}>{c.templateName} · {c.templateLanguage}</div></td>
       <td style={{padding:10}}>{c.status}</td>
       <td style={{padding:10}}>{c.audienceCount}</td>
-      <td style={{padding:10}}>{c.scheduledAt?new Date(c.scheduledAt).toLocaleString("en-IN"):"Immediate"}</td>
+      <td style={{padding:10}}>{c.scheduledAt?indiaTime(c.scheduledAt):"Immediate"}</td>
       <td style={{padding:10}}><strong>Est. spend {c.spend}</strong>
         <div>Sent {c.sent} · Delivered {c.delivered} · Read {c.counts.READ??0}</div>
         <div>Failed {c.counts.FAILED??0} · Queued {c.counts.QUEUED??0} · Review {c.counts.NEEDS_REVIEW??0}</div></td>
@@ -1755,9 +1730,9 @@ export default function CampaignCenter() {
         {["QUEUED","SCHEDULED","PAUSED"].includes(c.status) && <details>
           <summary style={{cursor:"pointer",fontSize:12,color:"#155eef"}}>Edit name / schedule</summary>
           <controlFetcher.Form method="post" style={{display:"grid",gap:6,marginTop:8}}>
-            <input type="hidden" name="intent" value="update-campaign"/><input type="hidden" name="campaignId" value={c.id}/><input type="hidden" name="scheduleOffsetMinutes" value={String(new Date().getTimezoneOffset())}/>
+            <input type="hidden" name="intent" value="update-campaign"/><input type="hidden" name="campaignId" value={c.id}/>
             <label style={{display:"grid",gap:4,fontSize:12}}>Campaign name<input name="name" defaultValue={c.name} maxLength={120} required style={inputStyle}/></label>
-            <label style={{display:"grid",gap:4,fontSize:12}}>Schedule (blank = queue immediately after resuming)<input name="scheduledAt" type="datetime-local" defaultValue={toDateTimeLocal(c.scheduledAt)} style={inputStyle}/></label>
+            <label style={{display:"grid",gap:4,fontSize:12}}>Schedule in IST (blank = queue immediately after resuming)<input name="scheduledAt" type="datetime-local" defaultValue={scheduleInput(c.scheduledAt)} style={inputStyle}/></label>
             <button type="submit" style={style} disabled={controlFetcher.state!=="idle"}>Save changes</button>
           </controlFetcher.Form>
         </details>}
@@ -1766,7 +1741,7 @@ export default function CampaignCenter() {
     <p role="status" style={{fontSize:12,marginTop:20,color:data.campaignSendingEnabled?"#067647":"#b42318"}}>
       {data.campaignSendingEnabled
         ? "WhatsApp campaign sending is ON. Send now queues the selected campaign for the next worker cycle. Scheduled campaigns wait for their scheduled time."
-        : "WhatsApp campaign sending is OFF. Campaigns can be saved. Enable campaign sending in Settings to allow background delivery."}
+        : data.devLocked ? "Dev is isolated. You can save campaigns, but live sending stays off." : "WhatsApp campaign sending is OFF. Campaigns can be saved. Enable campaign sending in Settings to allow background delivery."}
     </p>
     {pendingCampaignAction && (
       <div

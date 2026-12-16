@@ -44,3 +44,11 @@ assert.match(spendText(50*paid.units,50,50),/43.16/);
 assert.match(messageCost("READ",paid),/0.8631/);
 assert.match(spendText(0,0,1),/unpriced/);
 console.log("Passed campaign mapping, draft field parity and delivery pricing checks.");
+
+const {indiaTime,scheduleInput,parseSchedule}=await import("./india-time.ts");
+assert.equal(parseSchedule("2026-12-17T00:05").toISOString(),"2026-12-16T18:35:00.000Z");
+assert.equal(scheduleInput("2026-12-16T18:35:00Z"),"2026-12-17T00:05");
+assert.equal(indiaTime("2026-12-16T18:35:00Z"),"17/12/2026 · 00:05 IST");
+assert.equal(parseSchedule(""),null);
+assert.ok(Number.isNaN(parseSchedule("2026-02-30T00:00").getTime()));
+assert.match(messageCost("SIMULATED"),/0.00/);

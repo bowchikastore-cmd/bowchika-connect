@@ -1,3 +1,4 @@
+import {indiaTime} from "../india-time";
 import {useVisibleRefresh} from "../use-visible-refresh";
 import { MessagePreview } from "../MessagePreview";
 import { inputMap } from "../composer";
@@ -959,7 +960,7 @@ export default function InboxPage() {
                   <span className="bc-conversation-bottom">
                     <span>WhatsApp</span>
                     <time dateTime={conversation.lastMessageAt.toISOString()}>
-                      {conversation.lastMessageAt.toLocaleString()}
+                      {indiaTime(conversation.lastMessageAt)}
                     </time>
                   </span>
                 </Link>
@@ -1012,7 +1013,7 @@ export default function InboxPage() {
                       <p>{message.text}</p>
                       <footer>
                         <time dateTime={message.createdAt.toISOString()}>
-                          {message.createdAt.toLocaleString()}
+                          {indiaTime(message.createdAt)}
                         </time>
                         {message.direction === "OUTBOUND" && (
                           <span className="bc-delivery-status">{message.status}</span>

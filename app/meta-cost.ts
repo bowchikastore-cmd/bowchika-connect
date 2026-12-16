@@ -23,6 +23,7 @@ export function spendText(units:number,known:number,total:number){
   return (known||!missing?rupees(units):"Unavailable")+(missing?" · "+missing+" unpriced":"");
 }
 export function messageCost(status:string,price?:{category:string;units:number}){
+  if(status==="SIMULATED")return "Test · "+rupees(0);
   if(price)return rupees(price.units,true)+" · "+price.category;
   if(["DELIVERED","READ","NEEDS_REVIEW"].includes(status))return "Unpriced";
   return ["FAILED","CANCELLED","SKIPPED"].includes(status)?rupees(0):"Pending";

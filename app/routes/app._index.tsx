@@ -1,3 +1,4 @@
+import {indiaTime} from "../india-time";
 import { getWhatsAppDeliverySettings } from "../whatsapp.server";
 import { dashboardSpend,campaignReports } from "../campaign-report.server";
 import {refreshOwnerFeed} from "../owner-feed.server";
@@ -191,7 +192,7 @@ export default function Dashboard() {
   ];
   const syncReady = data.syncJob?.status === "COMPLETED" && Boolean(data.syncJob.completedAt);
   const healthItems = [
-    { label: "Shopify customer and order sync", detail: data.syncJob?.completedAt ? "Last complete " + new Date(data.syncJob.completedAt).toLocaleString("en-IN") : "Initial sync not completed", state: syncReady ? "ready" : data.syncJob?.status === "RUNNING" ? "working" : "attention" },
+    { label: "Shopify customer and order sync", detail: data.syncJob?.completedAt ? "Last complete " + indiaTime(data.syncJob.completedAt) : "Initial sync not completed", state: syncReady ? "ready" : data.syncJob?.status === "RUNNING" ? "working" : "attention" },
     { label: "Meta webhook", detail: data.webhookVerified ? "Verified for the configured WhatsApp number" : "Not verified or configured number does not match", state: data.webhookVerified ? "ready" : "attention" },
     { label: "Campaign sending", detail: data.campaignSendingEnabled ? "Enabled" : "Safely disabled", state: data.campaignSendingEnabled ? "ready" : "off" },
     { label: "Inbox sending", detail: data.inboxSendingEnabled ? "Enabled" : "Safely disabled", state: data.inboxSendingEnabled ? "ready" : "off" },
@@ -329,7 +330,7 @@ export default function Dashboard() {
                   <div className="bc-dashboard-activity-item" key={campaign.id}>
                     <div className="bc-dashboard-activity-copy">
                       <Link to={"/app/logs?source=campaign&campaignId="+encodeURIComponent(campaign.id)}><strong>{campaign.name}</strong></Link>
-                      <span>{campaign.audienceCount.toLocaleString("en-IN")} recipients · {campaign.scheduledAt ? new Date(campaign.scheduledAt).toLocaleString("en-IN") : "Immediate"}</span>
+                      <span>{campaign.audienceCount.toLocaleString("en-IN")} recipients · {campaign.scheduledAt ? indiaTime(campaign.scheduledAt) : "Immediate"}</span>
                       <small>Est. spend {campaign.spend} · {Object.entries(campaign.counts).map(([status, count]) => status + ": " + count).join(" · ") || "No recipient records"}</small>
                     </div>
                     <span className="bc-dashboard-status" data-status={campaign.status}>{campaign.status}</span>
@@ -352,7 +353,7 @@ export default function Dashboard() {
                   <div className="bc-dashboard-activity-item" key={message.id}>
                     <div className="bc-dashboard-activity-copy">
                       <strong>{message.customerName || message.phoneNumber}</strong>
-                      <span>{message.phoneNumber} · {message.type} · {new Date(message.createdAt).toLocaleString("en-IN")}</span>
+                      <span>{message.phoneNumber} · {message.type} · {indiaTime(message.createdAt)}</span>
                       <small>{message.text.slice(0, 140)}{message.text.length > 140 ? "…" : ""}</small>
                     </div>
                     <span className="bc-dashboard-status" data-status={message.status}>{message.status}</span>

@@ -1,3 +1,4 @@
+import {indiaTime} from "../india-time";
 import {useVisibleRefresh} from "../use-visible-refresh";
 import { campaignReports } from "../campaign-report.server";
 import { messageCost } from "../meta-cost";
@@ -117,7 +118,7 @@ export const loader = async ({request}:LoaderFunctionArgs) => {
 };
 
 const localDateTime = (value: string | null) =>
-  value ? new Date(value).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }) : "—";
+  indiaTime(value);
 
 export default function MessageLogsPage() {
   const data = useLoaderData<typeof loader>();
