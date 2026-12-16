@@ -10,6 +10,7 @@ import { Form, Link, isRouteErrorResponse, useFetcher, useLoaderData, useNavigat
 import { useAppBridge } from "@shopify/app-bridge-react";
 import { authenticate } from "../shopify.server";
 import prisma from "../db.server";
+import {persistApprovedTemplates, type ApprovedTemplateInput} from "../template-sync.server";
 import { normalizeE164Phone, getWhatsAppTemplateRequirements } from "../whatsapp-shared";
 import { getConfiguredWhatsAppShop, getWhatsAppDeliverySettings, getWhatsAppConfig, getWhatsAppBusinessAccountId, WhatsAppApiError, whatsAppApiErrorMessage } from "../whatsapp.server";
 import { parseShopifyOrderCsv } from "../shopify-order-csv.server";
@@ -481,16 +482,19 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (getConfiguredWhatsAppShop() !== session.shop) {
       return json({ error: "WhatsApp is not configured for this shop." }, 403);
     }
+    let stage = "configuration";
     try {
       const config = getWhatsAppConfig();
       const waba = getWhatsAppBusinessAccountId();
       if (!waba || !/^\d{5,30}$/.test(waba)) {
         return json({ error: "Configure the WhatsApp Business Account ID on the server." }, 400);
       }
-      const approved = new Map<string, { metaTemplateId: string; name: string; language: string; category: string; components: string }>();
+      const approved = new Map<string, ApprovedTemplateInput>();
+      stage = "fetch";
       let after: string | undefined;
       const seen = new Set<string>();
       do {
+        stage = "fetch";
         const url = new URL("https://graph.facebook.com/" + config.apiVersion + "/" + waba + "/message_templates");
         url.searchParams.set("fields", "id,name,language,category,status,components");
         url.searchParams.set("limit", "100");
@@ -506,6 +510,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           paging?: { next?: string; cursors?: { after?: string } };
         };
         if (!response.ok || page.error) throw new WhatsAppApiError(response.status, page.error?.code);
+        stage = "validate";
         if (!Array.isArray(page.data)) throw new Error("Invalid template response");
         for (const item of page.data) {
           if (item.status !== "APPROVED") continue;
@@ -517,18 +522,21 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         after = page.paging?.next ? page.paging.cursors?.after : undefined;
         if (page.paging?.next && (!after || seen.has(after))) throw new Error("Invalid template pagination");
         if (after) seen.add(after);
+        if (seen.size > 25) throw new Error("Template pagination exceeded safe limit");
       } while (after);
-      const syncedAt = new Date();
-      await prisma.$transaction([...approved.values()].map(template =>
-        prisma.approvedWhatsAppTemplate.upsert({
-          where: { shop_metaTemplateId: { shop: session.shop, metaTemplateId: template.metaTemplateId } },
-          create: { ...template, shop: session.shop, syncedAt },
-          update: { ...template, syncedAt },
-        })
-      ));
+      stage = "persist";
+      await persistApprovedTemplates(prisma, session.shop, [...approved.values()]);
       return json({ message: "Template sync complete: " + approved.size + " approved WhatsApp templates imported or refreshed." });
     } catch (error) {
-      return json({ error: whatsAppApiErrorMessage(error) }, 502);
+      // Only safe phase and error codes; never log provider responses or credentials.
+      const code = error && typeof error === "object" && "code" in error
+        ? String(error.code).match(/^(?:P[0-9]{4}|[0-9]{1,8})$/)?.[0] : undefined;
+      console.warn("connect.templates.sync_failed", stage, code ?? "unknown",
+        error instanceof WhatsAppApiError ? error.status : "");
+      const detail = stage === "persist" ? "Template database refresh failed. Existing templates were retained."
+        : stage === "validate" ? "Meta returned incomplete template data. Existing templates were retained."
+        : whatsAppApiErrorMessage(error);
+      return json({ error: detail }, 502);
     }
   }
   if (intent === "resolve-image-file") {
