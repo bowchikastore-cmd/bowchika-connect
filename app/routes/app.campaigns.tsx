@@ -1601,31 +1601,31 @@ export default function CampaignCenter() {
   });
   if (data.nextCursor) nextPageParams.set("cursor", data.nextCursor);
 
-  return <s-page inlineSize="large" heading="Customer & Campaign Center"><div style={{width:"100%",minWidth:0,boxSizing:"border-box",padding:12,color:"var(--bc-text, #222)"}}>
+  return <s-page inlineSize="large" heading="Customer & Campaign Center"><div style={{width:"100%",minWidth:0,boxSizing:"border-box",padding:12,color:"var(--bc-text)"}}>
     <h1>Shopify customers → WhatsApp campaigns</h1>
     <p>Synced customer and order records, full-store search, bulk selection, approved template mapping and scheduled campaign drafts.</p>
     <syncFetcher.Form method="post" onSubmit={() => { autoSyncContinuation.current = null; }} style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap",marginBottom:16}}>
       <button name="intent" value="sync" className="bc-progress-button" aria-busy={syncFetcher.state!=="idle" && syncFetcher.formData?.get("intent")==="sync"} style={style} disabled={syncFetcher.state!=="idle"}>
         {syncFetcher.state!=="idle" && syncFetcher.formData?.get("intent")==="sync" ? "Syncing records…" : data.syncJob?.status === "RUNNING" ? "Resume current sync" : "Run full sync (all accessible records)"}
       </button>
-      <button type="button" className="bc-progress-button" aria-busy={templateSyncFetcher.state!=="idle"} style={{...style,background:"#e8f5ee",borderColor:"#a6d7b8"}} disabled={templateSyncFetcher.state!=="idle"} onClick={() => templateSyncFetcher.submit({intent:"sync-templates"},{method:"post"})}>
+      <button type="button" className="bc-progress-button" aria-busy={templateSyncFetcher.state!=="idle"} style={{...style,background:"var(--bc-success-bg)",borderColor:"var(--bc-success-border)",color:"var(--bc-success)"}} disabled={templateSyncFetcher.state!=="idle"} onClick={() => templateSyncFetcher.submit({intent:"sync-templates"},{method:"post"})}>
         {templateSyncFetcher.state === "idle" ? "Sync Templates" : "Syncing templates…"}
       </button>
-      <button name="intent" value="sync-incremental" className="bc-progress-button" aria-busy={syncFetcher.state!=="idle" && syncFetcher.formData?.get("intent")==="sync-incremental"} style={{...style,background:"#e8f5ee",borderColor:"#a6d7b8"}} disabled={syncFetcher.state!=="idle" || data.syncJob?.status === "RUNNING" || !data.syncJob?.completedAt}>
+      <button name="intent" value="sync-incremental" className="bc-progress-button" aria-busy={syncFetcher.state!=="idle" && syncFetcher.formData?.get("intent")==="sync-incremental"} style={{...style,background:"var(--bc-success-bg)",borderColor:"var(--bc-success-border)",color:"var(--bc-success)"}} disabled={syncFetcher.state!=="idle" || data.syncJob?.status === "RUNNING" || !data.syncJob?.completedAt}>
         {syncFetcher.state!=="idle" && syncFetcher.formData?.get("intent")==="sync-incremental" ? "Syncing changes…" : "Sync new & updated only"}
       </button>
       <span>{data.customerCount.toLocaleString("en-IN")} local customers · {data.orderCount.toLocaleString("en-IN")} local orders</span>
     </syncFetcher.Form>
     {templateSyncFetcher.data?.message && <p role="status">{templateSyncFetcher.data.message}</p>}
-    {templateSyncFetcher.data?.error && <p role="alert" style={{color:"#b42318"}}>{templateSyncFetcher.data.error}</p>}
+    {templateSyncFetcher.data?.error && <p role="alert" style={{color:"var(--bc-danger)"}}>{templateSyncFetcher.data.error}</p>}
     <p style={{fontSize:13,color:"var(--bc-muted)",marginTop:0}}>Use incremental sync for normal daily updates. It checks Shopify customers and orders changed since the previous completed sync, with a 24-hour overlap to catch late updates safely; records are upserted by Shopify ID. A full sync is only for initial setup or deliberate reconciliation. Shopify exposes only the default recent 60-day order window unless the app receives read_all_orders approval.</p>
-    <div style={{padding:14,border:"1px solid var(--bc-border)",borderRadius:8,margin:"16px 0",background:"white"}}>
+    <div style={{padding:14,border:"1px solid var(--bc-border)",borderRadius:8,margin:"16px 0",background:"var(--bc-surface)"}}>
       <h2 style={{marginTop:0}}>Import historical Shopify orders</h2>
       <p style={{fontSize:13,color:"var(--bc-muted)"}}>Upload the Shopify Orders CSV export. Bowchika Connect groups line items by Shopify order ID, matches customers by unique email/phone, and keeps existing API orders instead of duplicating or overwriting them. Unmatched orders are still stored, but remain unlinked until they can be matched.</p>
       <importFetcher.Form method="post" encType="multipart/form-data" style={{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap"}}>
         <input type="file" name="csvFile" accept=".csv,text/csv" required onChange={event=>{const selectedFile=event.currentTarget.files?.[0];setCsvFileKey(selectedFile?selectedFile.name+":"+selectedFile.size:"");}}/>
         <button type="submit" name="intent" value="preview-csv" style={style} disabled={importFetcher.state!=="idle"}>Preview CSV</button>
-        {importFetcher.data?.importPreview && (importFetcher.data.importPreview.fileName+":"+importFetcher.data.importPreview.fileSize)===csvFileKey && <button type="submit" name="intent" value="import-csv" style={{...style,background:"#155eef",color:"white"}} disabled={importFetcher.state!=="idle" || importFetcher.data.importPreview.newOrders===0}>Confirm import {importFetcher.data.importPreview.newOrders.toLocaleString("en-IN")} new orders</button>}
+        {importFetcher.data?.importPreview && (importFetcher.data.importPreview.fileName+":"+importFetcher.data.importPreview.fileSize)===csvFileKey && <button type="submit" name="intent" value="import-csv" style={{...style,background:"var(--bc-primary)",borderColor:"var(--bc-primary)",color:"var(--bc-primary-contrast)"}} disabled={importFetcher.state!=="idle" || importFetcher.data.importPreview.newOrders===0}>Confirm import {importFetcher.data.importPreview.newOrders.toLocaleString("en-IN")} new orders</button>}
       </importFetcher.Form>
       {importFetcher.data?.importPreview && (importFetcher.data.importPreview.fileName+":"+importFetcher.data.importPreview.fileSize)===csvFileKey && <div role="status" style={{marginTop:12,padding:12,background:"var(--bc-surface-muted)",borderRadius:8}}>
         <strong>Import preview</strong>
@@ -1633,15 +1633,15 @@ export default function CampaignCenter() {
         <p style={{margin:"6px 0"}}>{importFetcher.data.importPreview.duplicates.toLocaleString("en-IN")} already in Bowchika Connect · {importFetcher.data.importPreview.newOrders.toLocaleString("en-IN")} new orders</p>
         <p style={{margin:"6px 0"}}>{importFetcher.data.importPreview.matchedNewOrders.toLocaleString("en-IN")} new orders matched to a Shopify customer · {importFetcher.data.importPreview.unmatchedNewOrders.toLocaleString("en-IN")} will be stored without a customer link for later reconciliation</p>
       </div>}
-      {importFetcher.data?.error && <p role="alert" style={{color:"#b42318"}}>{importFetcher.data.error}</p>}
+      {importFetcher.data?.error && <p role="alert" style={{color:"var(--bc-danger)"}}>{importFetcher.data.error}</p>}
       {importFetcher.data?.success && <p role="status">{importFetcher.data.success}</p>}
       {importFetcher.data?.importStats && <p style={{fontSize:13,color:"var(--bc-muted)"}}>Imported line items: {importFetcher.data.importStats.importedLineItems.toLocaleString("en-IN")} · Existing orders linked: {importFetcher.data.importStats.linkedExistingOrders.toLocaleString("en-IN")} · Unmatched new orders: {importFetcher.data.importStats.unmatchedOrders.toLocaleString("en-IN")}</p>}
     </div>
 
     {(syncFetcher.data?.message || data.syncJob) && <p role="status">{syncFetcher.data?.message || ("Last sync: " + data.syncJob?.status + " · " + (data.syncJob?.customersProcessed ?? 0).toLocaleString("en-IN") + " customers · " + (data.syncJob?.ordersProcessed ?? 0).toLocaleString("en-IN") + " orders")}</p>}
-    {syncFetcher.data?.error && <p role="alert" style={{color:"#b42318"}}>{syncFetcher.data.error}</p>}
-    {data.syncJob?.lastError && !syncFetcher.data?.error && <p role="alert" style={{color:"#b42318"}}>{data.syncJob.lastError}</p>}{typeof fetcher.data?.success === "string" && <p role="status">{fetcher.data.success}</p>}{fetcher.data?.error && <p role="alert" style={{color:"#b42318"}}>{fetcher.data.error}</p>}
-    <Form method="get" onSubmit={()=>{setSelected([]);setSelectAllMatching(false)}} style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(180px,1fr))",gap:10,marginBottom:16,padding:14,border:"1px solid var(--bc-border)",borderRadius:8,background:"white"}}>
+    {syncFetcher.data?.error && <p role="alert" style={{color:"var(--bc-danger)"}}>{syncFetcher.data.error}</p>}
+    {data.syncJob?.lastError && !syncFetcher.data?.error && <p role="alert" style={{color:"var(--bc-danger)"}}>{data.syncJob.lastError}</p>}{typeof fetcher.data?.success === "string" && <p role="status">{fetcher.data.success}</p>}{fetcher.data?.error && <p role="alert" style={{color:"var(--bc-danger)"}}>{fetcher.data.error}</p>}
+    <Form method="get" onSubmit={()=>{setSelected([]);setSelectAllMatching(false)}} style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(180px,1fr))",gap:10,marginBottom:16,padding:14,border:"1px solid var(--bc-border)",borderRadius:8,background:"var(--bc-surface)"}}>
       <div style={{gridColumn:"1 / -1"}}><AudienceAutocompleteField kind="customer" label="Search customers" name="q" value={query} onChange={setQuery} placeholder="Name, email, phone or order number" inputStyle={inputStyle}/></div>
       <label>Minimum orders<input name="minOrders" type="number" min="0" value={minOrders} onChange={e=>setMinOrders(e.target.value)} placeholder="e.g. 2" style={{...inputStyle,marginTop:6}}/></label>
       <label>Maximum orders<input name="maxOrders" type="number" min="0" value={maxOrders} onChange={e=>setMaxOrders(e.target.value)} placeholder="Any" style={{...inputStyle,marginTop:6}}/></label>
@@ -1653,7 +1653,7 @@ export default function CampaignCenter() {
       <AudienceAutocompleteField kind="collection" label="Purchased collection" name="collectionQuery" value={collectionQuery} onChange={setCollectionQuery} placeholder="Start typing a collection title" inputStyle={inputStyle}/>
       <label style={{display:"flex",gap:8,alignItems:"center"}}><input type="checkbox" checked={orderedOnly} onChange={e=>setOrderedOnly(e.target.checked)}/> Customers who have ordered</label>
       <input type="hidden" name="ordered" value={String(orderedOnly)}/>
-      <div style={{display:"flex",gap:8,alignItems:"end"}}><button type="submit" className="bc-progress-button" aria-busy={navigation.state !== "idle"} style={{...style,background:"#155eef",color:"white"}} disabled={navigation.state !== "idle"}>{navigation.state === "idle" ? "Apply filters" : "Applying…"}</button><Link to="/app/campaigns" onClick={()=>{setQuery("");setOrderedOnly(true);setMinOrders("");setMaxOrders("");setMinSpend("");setLastOrderDays("");setProductQuery("");setCollectionQuery("");setSelected([]);setSelectAllMatching(false);}} style={{...style,textDecoration:"none"}}>Clear filters</Link></div>
+      <div style={{display:"flex",gap:8,alignItems:"end"}}><button type="submit" className="bc-progress-button" aria-busy={navigation.state !== "idle"} style={{...style,background:"var(--bc-primary)",borderColor:"var(--bc-primary)",color:"var(--bc-primary-contrast)"}} disabled={navigation.state !== "idle"}>{navigation.state === "idle" ? "Apply filters" : "Applying…"}</button><Link to="/app/campaigns" onClick={()=>{setQuery("");setOrderedOnly(true);setMinOrders("");setMaxOrders("");setMinSpend("");setLastOrderDays("");setProductQuery("");setCollectionQuery("");setSelected([]);setSelectAllMatching(false);}} style={{...style,textDecoration:"none"}}>Clear filters</Link></div>
       <div style={{gridColumn:"1 / -1",fontSize:12,color:"var(--bc-muted)"}}>Product and collection filters use synced Shopify line-item IDs, titles and collections. Partial matches ignore uppercase/lowercase. Orders available through Shopify&apos;s standard access or the historic CSV data are included where their line-item details support the selected filter.</div>
     </Form>
     <fetcher.Form method="post" onSubmit={e=>{if((selectAllMatching&&dirtyFilters)||!window.confirm("Save a campaign for the selected audience? Only recipients with verified WhatsApp opt-in are eligible.")){e.preventDefault();return;}}}>
@@ -1670,10 +1670,10 @@ export default function CampaignCenter() {
       {requirements?.header?.format==="IMAGE"&&<div style={{display:"grid",gap:8}}>
         <label>Image header<input name="mediaUrl" value={mediaUrl} onChange={e=>setMediaUrl(e.target.value)} placeholder="Paste a public HTTPS image URL" style={{...inputStyle,marginTop:6}}/></label>
         <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}><button type="button" style={style} onClick={pickShopifyImage} disabled={imagePickerBusy || imageFetcher.state!=="idle"}>{imagePickerBusy || imageFetcher.state!=="idle" ? "Opening Shopify Files…" : "Choose from Shopify Files"}</button><small style={{color:"var(--bc-muted)"}}>Uses your store&apos;s native Files picker</small></div>
-        {imagePickerError && <p role="alert" style={{color:"#b42318",margin:0}}>{imagePickerError}</p>}
+        {imagePickerError && <p role="alert" style={{color:"var(--bc-danger)",margin:0}}>{imagePickerError}</p>}
       </div>}
       </div>
-      {requirements?.unsupported&&<p style={{color:"#b42318"}}>Current sender does not support this template: {requirements.unsupported}</p>}
+      {requirements?.unsupported&&<p style={{color:"var(--bc-danger)"}}>Current sender does not support this template: {requirements.unsupported}</p>}
       {requirements&&<div style={{marginTop:16,padding:14,border:"1px solid var(--bc-border)",borderRadius:8}}>
         <h3>Choose what each variable means</h3>
         <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(300px,1fr))",gap:12}}>
@@ -1707,10 +1707,10 @@ export default function CampaignCenter() {
         </div>
       </div>}
       {selectAllMatching&&dirtyFilters&&<p role="alert">Apply the changed filters and select the audience again before saving.</p>}
-      <button className="bc-progress-button" aria-busy={fetcher.state!=="idle"} style={{...style,marginTop:16,background:"#155eef",color:"white"}} disabled={navigation.state!=="idle"||(selectAllMatching&&dirtyFilters)||(!selectAllMatching&&!selected.length)||!template||Boolean(requirements?.unsupported)||fetcher.state!=="idle"}>{fetcher.state!=="idle" ? "Saving campaign…" : "Save / schedule campaign"}</button>
+      <button className="bc-progress-button" aria-busy={fetcher.state!=="idle"} style={{...style,marginTop:16,background:"var(--bc-primary)",borderColor:"var(--bc-primary)",color:"var(--bc-primary-contrast)"}} disabled={navigation.state!=="idle"||(selectAllMatching&&dirtyFilters)||(!selectAllMatching&&!selected.length)||!template||Boolean(requirements?.unsupported)||fetcher.state!=="idle"}>{fetcher.state!=="idle" ? "Saving campaign…" : "Save / schedule campaign"}</button>
     </fetcher.Form>
-    {controlFetcher.data?.success && <p role="status" style={{color:"#067647"}}>{controlFetcher.data.success}</p>}
-    {controlFetcher.data?.error && <p role="alert" style={{color:"#b42318"}}>{controlFetcher.data.error}</p>}
+    {controlFetcher.data?.success && <p role="status" style={{color:"var(--bc-success)"}}>{controlFetcher.data.success}</p>}
+    {controlFetcher.data?.error && <p role="alert" style={{color:"var(--bc-danger)"}}>{controlFetcher.data.error}</p>}
     <h2 style={{marginTop:32}}>Campaign management</h2>
     <p style={{fontSize:12,color:"var(--bc-muted)"}}>Pause stops the worker from claiming more recipients. Delete removes the campaign and its recipient/queue records; actual WhatsApp messages remain in Message Logs and Inbox for an auditable communication history.</p>
     <div style={{overflowX:"auto"}}><table style={{width:"100%",borderCollapse:"collapse",minWidth:980}}><thead><tr>{["Campaign","Status","Audience","Schedule","Recipient states","Controls"].map(x=><th key={x} style={{padding:10,textAlign:"left",background:"var(--bc-surface-muted)"}}>{x}</th>)}</tr></thead><tbody>{data.campaigns.map(c=><tr key={c.id} style={{borderTop:"1px solid var(--bc-border)",verticalAlign:"top"}}>
@@ -1724,14 +1724,14 @@ export default function CampaignCenter() {
       <td style={{padding:10,minWidth:240}}>
         <div style={{display:"flex",gap:6,flexWrap:"wrap",marginBottom:8}}>
           <button type="button" style={style} onClick={()=>reuseCampaign(c)}>Duplicate</button>
-          {data.campaignSendingEnabled && ["DRAFT","QUEUED","SCHEDULED","PAUSED","SENDING"].includes(c.status) && Number(c.counts.QUEUED ?? 0) > 0 && <button type="button" style={{...style,background:"#067647",color:"white",borderColor:"#067647"}} disabled={controlFetcher.state!=="idle"} onClick={()=>setPendingCampaignAction({intent:"send-now",campaignId:c.id,campaignName:c.name,queuedCount:Number(c.counts.QUEUED ?? 0),scheduledAt:c.scheduledAt})}>{c.status==="SENDING"?"Resume queued":"Send now"}</button>}
+          {data.campaignSendingEnabled && ["DRAFT","QUEUED","SCHEDULED","PAUSED","SENDING"].includes(c.status) && Number(c.counts.QUEUED ?? 0) > 0 && <button type="button" style={{...style,background:"var(--bc-primary)",color:"var(--bc-primary-contrast)",borderColor:"var(--bc-primary)"}} disabled={controlFetcher.state!=="idle"} onClick={()=>setPendingCampaignAction({intent:"send-now",campaignId:c.id,campaignName:c.name,queuedCount:Number(c.counts.QUEUED ?? 0),scheduledAt:c.scheduledAt})}>{c.status==="SENDING"?"Resume queued":"Send now"}</button>}
           {["QUEUED","SCHEDULED","SENDING"].includes(c.status) && <controlFetcher.Form method="post"><input type="hidden" name="intent" value="pause-campaign"/><input type="hidden" name="campaignId" value={c.id}/><button type="submit" style={style} disabled={controlFetcher.state!=="idle"}>Pause</button></controlFetcher.Form>}
           {c.status==="PAUSED" && <controlFetcher.Form method="post"><input type="hidden" name="intent" value="resume-campaign"/><input type="hidden" name="campaignId" value={c.id}/><button type="submit" style={style} disabled={controlFetcher.state!=="idle"}>Resume</button></controlFetcher.Form>}
           {["QUEUED","SCHEDULED","SENDING","PAUSED","PREPARING"].includes(c.status) && <button type="button" style={style} disabled={controlFetcher.state!=="idle"} onClick={()=>setPendingCampaignAction({intent:"cancel-campaign",campaignId:c.id,campaignName:c.name})}>Cancel</button>}
-          <button type="button" style={{...style,color:"#b42318",borderColor:"#f0b4b4"}} disabled={controlFetcher.state!=="idle"} onClick={()=>setPendingCampaignAction({intent:"delete-campaign",campaignId:c.id,campaignName:c.name})}>Delete</button>
+          <button type="button" style={{...style,color:"var(--bc-danger)",borderColor:"var(--bc-danger-border)"}} disabled={controlFetcher.state!=="idle"} onClick={()=>setPendingCampaignAction({intent:"delete-campaign",campaignId:c.id,campaignName:c.name})}>Delete</button>
         </div>
         {["QUEUED","SCHEDULED","PAUSED"].includes(c.status) && <details>
-          <summary style={{cursor:"pointer",fontSize:12,color:"#155eef"}}>Edit name / schedule</summary>
+          <summary style={{cursor:"pointer",fontSize:12,color:"var(--bc-link)"}}>Edit name / schedule</summary>
           <controlFetcher.Form method="post" style={{display:"grid",gap:6,marginTop:8}}>
             <input type="hidden" name="intent" value="update-campaign"/><input type="hidden" name="campaignId" value={c.id}/>
             <label style={{display:"grid",gap:4,fontSize:12}}>Campaign name<input name="name" defaultValue={c.name} maxLength={120} required style={inputStyle}/></label>
@@ -1741,7 +1741,7 @@ export default function CampaignCenter() {
         </details>}
       </td>
     </tr>)}</tbody></table></div>
-    <p role="status" style={{fontSize:12,marginTop:20,color:data.campaignSendingEnabled?"#067647":"#b42318"}}>
+    <p role="status" style={{fontSize:12,marginTop:20,color:data.campaignSendingEnabled?"var(--bc-success)":"var(--bc-danger)"}}>
       {data.campaignSendingEnabled
         ? "WhatsApp campaign sending is ON. Send now queues the selected campaign for the next worker cycle. Scheduled campaigns wait for their scheduled time."
         : data.devLocked ? "Dev is isolated. You can save campaigns, but live sending stays off." : "WhatsApp campaign sending is OFF. Campaigns can be saved. Enable campaign sending in Settings to allow background delivery."}
@@ -1842,11 +1842,11 @@ export function ErrorBoundary() {
         <pre style={{
           whiteSpace: "pre-wrap",
           overflowWrap: "anywhere",
-          background: "#fff4f4",
-          border: "1px solid #f0b4b4",
+          background: "var(--bc-danger-bg)",
+          border: "1px solid var(--bc-danger-border)",
           borderRadius: 8,
           padding: 14,
-          color: "#7a271a",
+          color: "var(--bc-danger)",
         }}>{safeDetail || "No additional error details were provided."}</pre>
         <p>Your synced customer and order records have not been deleted by this page error.</p>
       </div>

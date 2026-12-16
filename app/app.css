@@ -23,6 +23,9 @@
   --bc-success-border: #b6d9c2;
   --bc-danger: #b42318;
   --bc-danger-bg: #fff1f0;
+  --bc-danger-border: #edb7b2;
+  --bc-danger-solid: #b42318;
+  --bc-danger-contrast: #ffffff;
   --bc-warning: #8b6415;
   --bc-card-padding: 18px;
   --bc-control-padding: 10px 12px;
@@ -53,6 +56,9 @@
   --bc-success-border: #365c45;
   --bc-danger: #ff928a;
   --bc-danger-bg: #3a2423;
+  --bc-danger-border: #754744;
+  --bc-danger-solid: #a62d26;
+  --bc-danger-contrast: #ffffff;
   --bc-warning: #e4c27c;
 }
 
@@ -926,9 +932,9 @@ dialog.bc-dialog::backdrop {
 }
 
 .bc-button-danger {
-  border: 1px solid var(--bc-danger);
-  color: #ffffff;
-  background: var(--bc-danger);
+  border: 1px solid var(--bc-danger-border);
+  color: var(--bc-danger-contrast);
+  background: var(--bc-danger-solid);
 }
 
 .bc-button-danger:hover:not(:disabled) {
@@ -1646,3 +1652,10 @@ dialog.bc-dialog::backdrop {
 @media (prefers-reduced-motion: reduce) {
   .bc-hold-confirm[data-holding="true"]::before { transform: none; opacity: .07; }
 }
+
+/* Native form controls match the same semantic palette in both themes. */
+#bowchika-app input[type="file"] { max-width: 100%; border: 1px solid var(--bc-border); border-radius: 8px; padding: 4px; }
+#bowchika-app input[type="file"]::file-selector-button { font: inherit; padding: 7px 10px; margin-inline-end: 8px; border: 1px solid var(--bc-border); border-radius: 5px; background: var(--bc-secondary-button); color: var(--bc-text); cursor: pointer; }
+#bowchika-app textarea { color: var(--bc-text); background: var(--bc-surface); }
+#bowchika-app textarea::placeholder { color: var(--bc-placeholder); opacity: 1; }
+#bowchika-app textarea:focus-visible { outline: 2px solid var(--bc-focus); outline-offset: 2px; }
