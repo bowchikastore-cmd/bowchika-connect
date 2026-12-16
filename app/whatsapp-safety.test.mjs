@@ -557,6 +557,12 @@ try {
     const costs=await prisma.whatsAppDeliveryPrice.findMany({where:{shop,whatsappMessageId:deliveredId}});
     assert.equal(costs.length,1);
     assert.equal(costs[0].units,8631);
+    const {dashboardSpend}=await import("./campaign-report.server.ts");
+    const start=new Date("2026-12-16T00:00:00Z");
+    const end=new Date("2026-12-16T23:59:59Z");
+    const summary=await dashboardSpend(shop,start,start,end,start,end);
+    assert.equal(summary.length,3);
+    for(const row of summary)assert.match(row.amount,/0.86/);
     const duplicateRead = await sendEvent({
       statuses: [{ id: deliveredId, status: "read", timestamp }],
     });

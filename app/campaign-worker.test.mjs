@@ -64,6 +64,17 @@ try {
   await run(incomplete.id);
   assert.equal((await read(incomplete.id)).recipients[0].status,"SKIPPED");
   assert.equal((await campaignReports(shop,[incomplete.id])).get(incomplete.id).counts.SKIPPED,1);
+  const bulk=await prisma.whatsAppCampaign.create({data:{
+    shop,name:"100 attempted sends",templateId:"mock",templateName:"mock",templateLanguage:"en",templateComponents:"[]",status:"COMPLETED",audienceCount:100
+  }});
+  const rows=Array.from({length:100},(_,i)=>({campaignId:bulk.id,shop,phoneNumber:"+9190000000"+String(i).padStart(2,"0"),
+    whatsappMessageId:"test-"+bulk.id+"-"+i,status:i<10?"READ":i<50?"DELIVERED":i<95?"FAILED":"SENT",sentAt:new Date()}));
+  await prisma.whatsAppCampaignRecipient.createMany({data:rows});
+  await prisma.whatsAppDeliveryPrice.createMany({data:rows.slice(0,50).map(r=>({shop,whatsappMessageId:r.whatsappMessageId,category:"marketing",units:8631,deliveredAt:new Date()}))});
+  const report=(await campaignReports(shop,[bulk.id])).get(bulk.id);
+  assert.deepEqual([report.sent,report.delivered,report.counts.READ,report.counts.FAILED,report.paid],[100,50,10,45,50]);
+  assert.match(report.spend,/43.16/);
+  assert.equal((await campaignReports("another.myshopify.com",[bulk.id])).get(bulk.id).paid,0);
   // Keep the first provider request in flight while a second worker attempts the same campaign.
   const concurrent = await createCampaign("Concurrent worker");
   let entered, release;
@@ -131,6 +142,12 @@ try {
   assert.equal(calls.length, 1);
 
   calls = [];
+  const missingPhone=await createCampaign("Removed customer phone");
+  await prisma.shopifyCustomerMirror.update({where:{id:missingPhone.recipients[0].customerId},data:{phone:null}});
+  await run(missingPhone.id);
+  assert.equal((await read(missingPhone.id)).recipients[0].status,"SKIPPED");
+  assert.equal(calls.length,0);
+
   const revoked = await createCampaign("Consent missing", 1, false);
   await run(revoked.id);
   assert.equal((await read(revoked.id)).recipients[0].status, "SKIPPED");
@@ -153,6 +170,7 @@ try {
   console.log("Passed isolated concurrent dispatch, pause/resume, backoff, uncertainty, consent, engine ownership and batch limit tests. No external messages sent.");
 } finally {
   globalThis.fetch = originalFetch;
+  await prisma.whatsAppDeliveryPrice.deleteMany({where:{shop}});
   await prisma.whatsAppCampaign.deleteMany({ where: { shop } });
   await prisma.whatsAppMessageStatusEvent.deleteMany({ where: { shop } });
   await prisma.whatsAppConversation.deleteMany({ where: { shop } });

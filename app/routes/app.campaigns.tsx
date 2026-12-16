@@ -261,17 +261,6 @@ const buildAudienceWhere = (shop: string, filters: {
   collectionQuery: string;
 }) => {
   const and: Record<string, unknown>[] = [];
-  if (filters.search) {
-    and.push({
-      OR: [
-        { firstName: { contains: filters.search } },
-        { lastName: { contains: filters.search } },
-        { email: { contains: filters.search } },
-        { phone: { contains: filters.search } },
-        { orders: { some: { orderName: { contains: filters.search } } } },
-      ],
-    });
-  }
   if (filters.productQuery || filters.collectionQuery || filters.lastOrderDays !== null) {
     const orderAnd: Record<string, unknown>[] = [];
     if (filters.productQuery) orderAnd.push({ lineItemsSearch: { contains: filters.productQuery.toLowerCase() } });

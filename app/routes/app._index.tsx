@@ -1,4 +1,5 @@
-import { spendText } from "../meta-cost";
+import { getWhatsAppDeliverySettings } from "../whatsapp.server";
+import { dashboardSpend,campaignReports } from "../campaign-report.server";
 import {refreshOwnerFeed} from "../owner-feed.server";
 import type { HeadersFunction, LoaderFunctionArgs } from "react-router";
 import { Form, Link, useLoaderData, useRouteError } from "react-router";
@@ -85,7 +86,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       where: { shop },
       orderBy: { updatedAt: "desc" },
       take: 6,
-      include: { recipients: { select: { status: true } } },
+      select: { id:true,name:true,status:true,audienceCount:true,scheduledAt:true },
     }),
     prisma.whatsAppMessage.findMany({
       where: { shop, direction: "OUTBOUND", createdAt: range, conversation: { isDemo: false } },
@@ -112,27 +113,13 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 
   const today=formatDateInput(now);
   const startMonth=today.slice(0,7)+"-01";
-  const costs=await prisma.$queryRaw<Array<{period:string;units:bigint;priced:bigint;total:bigint}>>`
-    WITH deliveries AS (
-      SELECT COALESCE(p."deliveredAt", e."eventAt", m."createdAt") AS at_time, p.units
-      FROM "WhatsAppMessage" m
-      JOIN "WhatsAppConversation" c ON c.id=m."conversationId" AND c.shop=m.shop
-      LEFT JOIN "WhatsAppDeliveryPrice" p ON p.shop=m.shop AND p."whatsappMessageId"=m."whatsappMessageId"
-      LEFT JOIN "WhatsAppMessageStatusEvent" e ON e.shop=m.shop AND e."whatsappMessageId"=m."whatsappMessageId" AND e.status='DELIVERED'
-      WHERE m.shop=${shop} AND m.direction='OUTBOUND' AND c."isDemo"=false AND m.status IN ('DELIVERED','READ')
-    ), ranges(period,lo,hi) AS (VALUES
-      ('Today',${parseLocalDate(today)},${now}),
-      ('This month',${parseLocalDate(startMonth)},${now}),
-      ('Selected dates',${from},${to})
-    )
-    SELECT period,COALESCE(SUM(units),0) AS units,COUNT(units) AS priced,COUNT(at_time) AS total
-    FROM ranges LEFT JOIN deliveries ON at_time BETWEEN lo AND hi GROUP BY period
-  `;
+  const [spend, reports, delivery]=await Promise.all([
+    dashboardSpend(shop,parseLocalDate(today)!,parseLocalDate(startMonth)!,now,from,to),
+    campaignReports(shop,recentCampaigns.map(c=>c.id)),
+    getWhatsAppDeliverySettings(prisma,shop),
+  ]);
   return {
-    spend:["Today","This month","Selected dates"].map(period=>{
-      const row=costs.find(c=>c.period===period)!;
-      return {period,amount:spendText(Number(row.units),Number(row.priced),Number(row.total))};
-    }),
+    spend,
     shop,
     from: formatDateInput(from),
     to: formatDateInput(to),
@@ -153,8 +140,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     approvedTemplateCount,
     webhookVerified,
     webhookVerifiedAt: webhookVerified ? webhookVerification?.verifiedAt.toISOString() ?? null : null,
-    campaignSendingEnabled: process.env.WHATSAPP_CAMPAIGN_SENDING_ENABLED === "true",
-    inboxSendingEnabled: process.env.WHATSAPP_INBOX_SENDING_ENABLED === "true",
+    campaignSendingEnabled: delivery.campaign,
+    inboxSendingEnabled: delivery.inbox,
     syncJob: syncJob ? {
       status: syncJob.status,
       customersProcessed: syncJob.customersProcessed,
@@ -168,10 +155,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       status: campaign.status,
       audienceCount: campaign.audienceCount,
       scheduledAt: campaign.scheduledAt?.toISOString() ?? null,
-      counts: campaign.recipients.reduce((result, recipient) => {
-        result[recipient.status] = (result[recipient.status] ?? 0) + 1;
-        return result;
-      }, {} as Record<string, number>),
+      ...reports.get(campaign.id)!,
     })),
     recentMessages: recentMessages.map((message) => ({
       id: message.id,
@@ -344,9 +328,9 @@ export default function Dashboard() {
                 {data.recentCampaigns.map((campaign) => (
                   <div className="bc-dashboard-activity-item" key={campaign.id}>
                     <div className="bc-dashboard-activity-copy">
-                      <strong>{campaign.name}</strong>
+                      <Link to={"/app/logs?source=campaign&campaignId="+encodeURIComponent(campaign.id)}><strong>{campaign.name}</strong></Link>
                       <span>{campaign.audienceCount.toLocaleString("en-IN")} recipients · {campaign.scheduledAt ? new Date(campaign.scheduledAt).toLocaleString("en-IN") : "Immediate"}</span>
-                      <small>{Object.entries(campaign.counts).map(([status, count]) => status + ": " + count).join(" · ") || "No recipient records"}</small>
+                      <small>Est. spend {campaign.spend} · {Object.entries(campaign.counts).map(([status, count]) => status + ": " + count).join(" · ") || "No recipient records"}</small>
                     </div>
                     <span className="bc-dashboard-status" data-status={campaign.status}>{campaign.status}</span>
                   </div>

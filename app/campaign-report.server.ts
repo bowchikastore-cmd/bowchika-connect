@@ -31,3 +31,27 @@ export async function campaignReports(shop:string,ids:string[]){
   }
   return result;
 }
+
+// Compare timestamp parameters directly to the typed column. In particular,
+// PostgreSQL must not infer untyped VALUES parameters as text.
+export async function dashboardSpend(shop:string,today:Date,month:Date,now:Date,from:Date,to:Date){
+  const rows=await prisma.$queryRaw<Array<{period:string;units:bigint;priced:bigint;total:bigint}>>`
+    WITH deliveries AS (
+      SELECT COALESCE(p."deliveredAt", e."eventAt", m."createdAt") AS at_time, p.units
+      FROM "WhatsAppMessage" m
+      JOIN "WhatsAppConversation" c ON c.id=m."conversationId" AND c.shop=m.shop
+      LEFT JOIN "WhatsAppDeliveryPrice" p ON p.shop=m.shop AND p."whatsappMessageId"=m."whatsappMessageId"
+      LEFT JOIN "WhatsAppMessageStatusEvent" e ON e.shop=m.shop AND e."whatsappMessageId"=m."whatsappMessageId" AND e.status='DELIVERED'
+      WHERE m.shop=${shop} AND m.direction='OUTBOUND' AND c."isDemo"=false AND m.status IN ('DELIVERED','READ')
+    )
+    SELECT 'Today' AS period,COALESCE(SUM(units),0) AS units,COUNT(units) AS priced,COUNT(*) AS total
+    FROM deliveries WHERE at_time BETWEEN ${today} AND ${now}
+    UNION ALL
+    SELECT 'This month',COALESCE(SUM(units),0),COUNT(units),COUNT(*)
+    FROM deliveries WHERE at_time BETWEEN ${month} AND ${now}
+    UNION ALL
+    SELECT 'Selected dates',COALESCE(SUM(units),0),COUNT(units),COUNT(*)
+    FROM deliveries WHERE at_time BETWEEN ${from} AND ${to}
+  `;
+  return rows.map(row=>({period:row.period,amount:spendText(Number(row.units),Number(row.priced),Number(row.total))}));
+}

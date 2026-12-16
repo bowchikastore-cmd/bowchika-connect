@@ -120,6 +120,9 @@ export const formatWhatsAppProviderError = (value: unknown): string | null => {
 
 // Retry only explicit Meta throttling rejections, never ambiguous transport/5xx
 // outcomes, recipient policy restrictions or post-acceptance delivery failures.
+export const uncertainSend = (error:unknown) =>
+  !(error instanceof WhatsAppApiError && error.explicitlyRejected && error.status>=400 && error.status<500);
+
 export const isRetryableWhatsAppRejection = (error: unknown) =>
   error instanceof WhatsAppApiError && error.explicitlyRejected &&
   error.status >= 400 && error.status < 500 &&
@@ -308,7 +311,7 @@ export const sendAndPersistWhatsAppMessage = async (
   } catch (error) {
     await database.whatsAppMessage.updateMany({
       where: { id: pendingMessage.messageId, shop: input.shop },
-      data: { status: "FAILED", providerError: error instanceof WhatsAppApiError ? error.providerError ?? whatsAppApiErrorMessage(error) : "Unexpected send error; verify outcome before retry." },
+      data: { status: uncertainSend(error) ? "NEEDS_REVIEW" : "FAILED", providerError: error instanceof WhatsAppApiError ? error.providerError ?? whatsAppApiErrorMessage(error) : "Unexpected send error; verify outcome before retry." },
     });
     return { pendingMessage, whatsappMessageId: null, error };
   }

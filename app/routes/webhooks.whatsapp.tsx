@@ -313,6 +313,12 @@ export const action = async ({ request }: ActionFunctionArgs) => {
             },
             data: { status: transition.status, ...(providerError ? { providerError } : {}) },
           });
+          if(transition.status==="DELIVERED"){
+            // A late delivery receipt must fill the timestamp without downgrading READ.
+            await transaction.whatsAppCampaignRecipient.updateMany({
+              where:{shop,whatsappMessageId,status:"READ",deliveredAt:null},data:{deliveredAt:eventAt}
+            });
+          }
           const campaignStatusData: { status: string; deliveredAt?: Date; readAt?: Date; failedAt?: Date; error?: string } = {
             status: transition.status,
             ...(transition.status === "DELIVERED" ? { deliveredAt: eventAt } : {}),

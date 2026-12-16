@@ -2,7 +2,7 @@ import {composeCampaign} from "../composer";
 import { claimRecipient, findDueCampaigns } from "../campaign-queue.server";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
-import { getWhatsAppConfig, sendAndPersistWhatsAppMessage, getConfiguredWhatsAppShop, getWhatsAppDeliverySettings, isRetryableWhatsAppRejection, WhatsAppApiError, whatsAppApiErrorMessage, safeStringEqual } from "../whatsapp.server";
+import { getWhatsAppConfig, sendAndPersistWhatsAppMessage, getConfiguredWhatsAppShop, getWhatsAppDeliverySettings, isRetryableWhatsAppRejection, uncertainSend, WhatsAppApiError, whatsAppApiErrorMessage, safeStringEqual } from "../whatsapp.server";
 import { buildWhatsAppTemplatePayload, normalizeE164Phone } from "../whatsapp-shared";
 
 const json=(body:object,status=200)=>Response.json(body,{status});
@@ -56,8 +56,7 @@ export const action=async({request}:ActionFunctionArgs)=>{
       requestedCampaignId = payload.campaignId.trim().slice(0, 128);
     }
   } catch {
-    // The scheduled GitHub Actions worker sends an empty POST body and processes
-    // all due campaigns. Manual UI triggers include one campaignId to scope the run.
+    // A bodyless scheduled request processes due campaigns.
   }
   const now=new Date();
   const activeStatuses = ["QUEUED", "SCHEDULED", "SENDING"];
@@ -108,7 +107,7 @@ export const action=async({request}:ActionFunctionArgs)=>{
         where:{id:recipient.customerId,shop:campaign.shop},
         select:{whatsappOptIn:true,whatsappConsentState:true,phone:true},
       }):null;
-      const phone=normalizeE164Phone(current?.phone??recipient.phoneNumber);
+      const phone=normalizeE164Phone(current?.phone??"");
       const suppression = await prisma.whatsAppContactSuppression.findUnique({
         where:{shop_phoneNumber:{shop:campaign.shop,phoneNumber:normalizeE164Phone(recipient.phoneNumber)??recipient.phoneNumber}},
         select:{id:true},
@@ -143,7 +142,7 @@ export const action=async({request}:ActionFunctionArgs)=>{
         if(result.error) {
           const apiError = result.error instanceof WhatsAppApiError ? result.error : null;
           const retry = isRetryableWhatsAppRejection(result.error) && recipient.attempts < 3;
-          const ambiguous = !apiError?.explicitlyRejected || apiError.status >= 500;
+          const ambiguous = uncertainSend(result.error);
           const reason = apiError?.providerError ?? whatsAppApiErrorMessage(result.error);
           await prisma.whatsAppCampaignRecipient.update({where:{id:recipient.id},data:{
             status: ambiguous ? "NEEDS_REVIEW" : retry ? "QUEUED" : "FAILED",
@@ -161,13 +160,14 @@ export const action=async({request}:ActionFunctionArgs)=>{
             orderBy:{eventAt:"desc"},
             select:{status:true,eventAt:true,providerError:true},
           });
-          const terminalStatus = earlyStatus.find((event)=>["READ","DELIVERED","FAILED"].includes(event.status));
+          const delivered=earlyStatus.find(event=>event.status==="DELIVERED");
+          const terminalStatus = earlyStatus.find(event=>event.status==="READ")??delivered??earlyStatus.find(event=>event.status==="FAILED");
           if(terminalStatus){
             await prisma.whatsAppCampaignRecipient.updateMany({
               where:{id:recipient.id,shop:campaign.shop,whatsappMessageId:acceptedMessageId,status:"SENT"},
               data:{
                 status:terminalStatus.status,
-                ...(terminalStatus.status==="DELIVERED"?{deliveredAt:terminalStatus.eventAt}:{}),
+                ...(delivered?{deliveredAt:delivered.eventAt}:{}),
                 ...(terminalStatus.status==="READ"?{readAt:terminalStatus.eventAt}:{}),
                 ...(terminalStatus.status==="FAILED"?{failedAt:terminalStatus.eventAt,error:terminalStatus.providerError??"Meta reported delivery failure."}:{}),
               },
@@ -180,7 +180,7 @@ export const action=async({request}:ActionFunctionArgs)=>{
       }
       processed++;
     }
-    const counts=await prisma.whatsAppCampaignRecipient.groupBy({by:["status"],where:{campaignId:campaign.id},_count:{_all:true}});
+    const counts=await prisma.whatsAppCampaignRecipient.groupBy({by:["status"],where:{campaignId:campaign.id,shop:campaign.shop},_count:{_all:true}});
     const hasUnprocessed = counts.some((count) => ["QUEUED", "PROCESSING"].includes(count.status));
     const needsReview = counts.some((count) => count.status === "NEEDS_REVIEW");
     const terminal = counts.length > 0 && counts.every((count) =>

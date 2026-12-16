@@ -423,6 +423,12 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   try {
     const latestDelivery = await getWhatsAppDeliverySettings(prisma, session.shop);
     if (!latestDelivery.master || (inboxSending && !latestDelivery.inbox)) return json({ error: "WhatsApp sending was turned off in Settings." }, 403);
+    if(isTemplate){
+      const suppressed=await prisma.whatsAppContactSuppression.findUnique({
+        where:{shop_phoneNumber:{shop:session.shop,phoneNumber:recipientPhone}},select:{id:true}
+      });
+      if(suppressed)return json({error:"This number opted out. Templates are blocked until consent is renewed."},403);
+    }
     sendResult = await sendAndPersistWhatsAppMessage(
       prisma,
       config,
