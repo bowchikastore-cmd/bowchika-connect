@@ -85,3 +85,16 @@ export async function recordDevSchedulerProbe(connectionString: string, schedule
 }
 
 export {syncInBackground} from "./owner-feed.server";
+
+// Read-only production preflight: validate actual Hyperdrive identity and the
+// existing offline session without printing or refreshing any credential.
+export async function verifyProductionDatabase(connectionString:string){
+  await withRequestPrisma(connectionString,async()=>{
+    const client=getRequestPrisma();
+    const rows=await client.$queryRaw<Array<{database_name:string;role_name:string}>>`SELECT current_database()::text AS database_name,current_user::text AS role_name`;
+    if(rows[0]?.database_name!=="neondb" || rows[0]?.role_name!=="connect_cloudflare_runtime")throw new Error("Unexpected production database identity");
+    const session=await client.session.findFirst({where:{shop:"2dcdue-dq.myshopify.com",isOnline:false},select:{id:true}});
+    if(!session)throw new Error("Production offline session missing");
+    await client.whatsAppDeliverySettings.findUnique({where:{shop:"2dcdue-dq.myshopify.com"},select:{senderEngine:true}});
+  });
+}

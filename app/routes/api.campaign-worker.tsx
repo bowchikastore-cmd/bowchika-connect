@@ -32,8 +32,9 @@ export const action=async({request}:ActionFunctionArgs)=>{
   // once its dedicated credential is configured on the production host.
   if(wakeSecret().length>=32 && !cloudflareWake(request))
     return json({ok:true,disabled:true,processed:0,campaigns:0,dueCount:0,owner:"cloudflare"});
-  if(!(await getWhatsAppDeliverySettings(prisma, configuredShop)).campaign) {
-    if(cloudflareWake(request)) await prisma.whatsAppDeliverySettings.upsert({
+  const delivery=await getWhatsAppDeliverySettings(prisma, configuredShop);
+  if(!delivery.campaign) {
+    if(delivery.engineMatches && !process.env.BOWCHIKA_DEV_SHOP && (cloudflareWake(request) || process.env.BOWCHIKA_SENDER_ENGINE==="cloudflare")) await prisma.whatsAppDeliverySettings.upsert({
       where:{shop:configuredShop},
       create:{shop:configuredShop,lastWorkerAt:new Date(),lastWorkerResult:"DISABLED"},
       update:{lastWorkerAt:new Date(),lastWorkerResult:"DISABLED"}

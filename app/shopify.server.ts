@@ -23,7 +23,7 @@ function getRequestSessionStorage() {
   return storage;
 }
 
-const devShop = () => process.env.BOWCHIKA_DEV_SHOP;
+const devShop = () => process.env.BOWCHIKA_DEV_SHOP || process.env.BOWCHIKA_PROD_SHOP;
 async function deleteAllowedSession(id: string) {
   const storage = getRequestSessionStorage();
   if (devShop()) {

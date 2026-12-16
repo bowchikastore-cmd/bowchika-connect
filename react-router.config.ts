@@ -7,6 +7,7 @@ export default {
   allowedActionOrigins: [
     "bowchika-connect.onrender.com",
     "bowchika-connect-dev.bowchika-global.workers.dev",
+    "bowchika-connect-live.bowchika-global.workers.dev",
     "admin.shopify.com",
   ],
 } satisfies Config;
