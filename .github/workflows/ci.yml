@@ -130,3 +130,5 @@ jobs:
         run: npx vite-node app/run-db-regression.mjs shopify-sync
       - name: Build against PostgreSQL generated client
         run: npm run build
+      - name: Verify actual Node server, SSR, migrated schema and private worker
+        run: node scripts/check-render.mjs

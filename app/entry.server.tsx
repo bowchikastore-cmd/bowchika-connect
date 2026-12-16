@@ -1,7 +1,7 @@
 import {runOwnerUtilityCheck} from "./whatsapp.server";
 import { simulateScheduledCampaign } from "./dev-campaign-probe.server";
-// React 18 selects its browser server renderer under Worker's module conditions.
-import * as serverRenderer from "react-dom/server";
+// Use the Web Streams renderer on both Node and Workers.
+import * as serverRenderer from "react-dom/server.browser";
 import { ServerRouter, type EntryContext } from "react-router";
 import { isbot } from "isbot";
 import { addDocumentResponseHeaders } from "./shopify.server";

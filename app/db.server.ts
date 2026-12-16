@@ -4,9 +4,24 @@ import { PrismaPg } from "@prisma/adapter-pg";
 
 const clients = new AsyncLocalStorage<{ connectionString?: string; source?: string; client?: PrismaClient }>();
 
+// A long-running Render process shares one bounded pool. Cloudflare requests
+// still require their own Hyperdrive context and never use this fallback.
+let renderClient: PrismaClient | undefined;
+function renderDatabase() {
+  const connectionString = process.env.DATABASE_URL;
+  if (process.env.RENDER !== "true" || process.env.BOWCHIKA_DEV_SHOP ||
+      (process.env.BOWCHIKA_SENDER_ENGINE ?? "render") !== "render" ||
+      !connectionString || !/^postgres(ql)?:\/\//.test(connectionString)) {
+    throw new Error("Prisma requires a Worker request context.");
+  }
+  return renderClient ??= new PrismaClient({
+    adapter: new PrismaPg({ connectionString, max: 5, connectionTimeoutMillis: 15000 }),
+  });
+}
+
 export function getRequestPrisma() {
   const request = clients.getStore();
-  if (!request) throw new Error("Prisma requires a Worker request context.");
+  if (!request) return renderDatabase();
   if (!request.client) {
     if (!request.connectionString) throw new Error("The Worker Hyperdrive binding is missing.");
     // SQLite is used only by isolated local regression tests. Hosted Hyperdrive

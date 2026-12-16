@@ -1,3 +1,4 @@
+import {releaseWindow,checkRelease} from "../release-check.server";
 import {indiaTime} from "../india-time";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { useFetcher, useLoaderData } from "react-router";
@@ -12,13 +13,17 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const probe = process.env.BOWCHIKA_SCHEDULER_MODE === "probe" &&
     session.shop === "bowchika-connect-dev.myshopify.com" && delivery.emergencyStopped;
   const heartbeat = probe ? await prisma.$queryRaw<Array<{received_at: Date}>>`SELECT received_at FROM connect_dev_probe.heartbeat WHERE id='scheduler'` : [];
-  return {delivery, probe, lastProbe: heartbeat[0]?.received_at ?? null,
+  return {delivery, ownerCheck:releaseWindow(session.shop), probe, lastProbe: heartbeat[0]?.received_at ?? null,
     until: probe ? Number(process.env.BOWCHIKA_DEV_PROBE_UNTIL || 0) : 0};
 };
 
 export const action = async ({request}: ActionFunctionArgs) => {
   const {session,admin}=await authenticate.admin(request);
   const form=await request.formData();
+  if (form.get("intent") === "owner-check") {
+    try { return Response.json(await checkRelease(session.shop)); }
+    catch { return Response.json({error:"Check the owner message log. No automatic retry."},{status:409}); }
+  }
   if (form.get("intent") === "register-dev-events") {
     const origin = "https://bowchika-connect-dev.bowchika-global.workers.dev";
     if (session.shop !== "bowchika-connect-dev.myshopify.com" || session.shop !== process.env.BOWCHIKA_DEV_SHOP ||
@@ -61,7 +66,7 @@ export const action = async ({request}: ActionFunctionArgs) => {
 
 export default function SettingsPage() {
   const { theme, density, setTheme, setDensity } = usePreferences();
-  const {delivery,probe,lastProbe,until}=useLoaderData<typeof loader>();
+  const {delivery,ownerCheck,probe,lastProbe,until}=useLoaderData<typeof loader>();
   const fetcher=useFetcher<{success?:string;error?:string}>();
   const switches=[
     {key:"masterEnabled",label:"All WhatsApp sending",enabled:delivery.masterPreference,description:"Emergency pause for campaigns, inbox and test sends. Inbound webhooks remain active."},
@@ -88,6 +93,8 @@ export default function SettingsPage() {
           <p role="status" style={{fontSize:13,color:"var(--bc-text)"}}>Effective state: Campaigns {delivery.campaign?"ON":"OFF"} · Inbox {delivery.inbox?"ON":"OFF"}</p>
           {fetcher.data?.success && <p role="status">{fetcher.data.success}</p>}
           {fetcher.data?.error && <p style={{color:"var(--bc-text)"}} role="alert">{fetcher.data.error}</p>}
+          {ownerCheck && delivery.master && !delivery.campaignPreference && !delivery.inboxPreference &&
+            <fetcher.Form method="post"><button className="bc-button" name="intent" value="owner-check" disabled={fetcher.state!=="idle"}>Send one utility test to verified owner</button></fetcher.Form>}
           {probe && <fetcher.Form method="post"><button className="bc-button" name="intent" value="register-dev-events" disabled={fetcher.state!=="idle"}>Register Dev order and fulfilment webhooks</button></fetcher.Form>}
           <p style={{fontSize:12,color:"var(--bc-muted)"}}>{probe ? <span>Cloudflare Dev scheduler · Simulation only · Last check-in {lastProbe ? indiaTime(lastProbe) : "pending"} · Test window ends {indiaTime(new Date(until))}. No messages are sent.</span> : <span>Last worker contact: {delivery.lastWorkerAt ? indiaTime(delivery.lastWorkerAt) : "Not recorded yet"}. The scheduler must be running to process campaigns when the browser is closed.</span>}</p>
         </section>
