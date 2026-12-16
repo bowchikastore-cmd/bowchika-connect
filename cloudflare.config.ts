@@ -69,6 +69,8 @@ const productionActivated=process.env.BOWCHIKA_PRODUCTION_ACTIVATED==="true";
 const productionConfig=defineConfig({
   worker:{
     name:"bowchika-connect-live",
+    workersDev:true,
+    previewUrls:false,
     entrypoint:"./workers/app.ts",
     compatibilityDate:"2026-12-11",
     compatibilityFlags:["nodejs_compat"],
