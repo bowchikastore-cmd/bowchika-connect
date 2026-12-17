@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { PrismaClient } from "@prisma/client";
 import { PrismaPg } from "@prisma/adapter-pg";
 
-const clients = new AsyncLocalStorage<{ connectionString?: string; source?: string; client?: PrismaClient }>();
+const clients = new AsyncLocalStorage<{ connectionString?: string; source?: string; client?: PrismaClient; memo?: Map<string,Promise<unknown>> }>();
 
 // A long-running Render process shares one bounded pool. Cloudflare requests
 // still require their own Hyperdrive context and never use this fallback.
@@ -18,6 +18,18 @@ function renderDatabase() {
     adapter: new PrismaPg({ connectionString, max: 5, connectionTimeoutMillis: 15000 }),
     transactionOptions: {maxWait: 10000, timeout: 60000},
   });
+}
+
+// Cache only within a single Worker request. Never share authorization across requests.
+export function memoizeRequest<T>(key:string, factory:()=>Promise<T>):Promise<T> {
+  const context=clients.getStore();
+  if(!context)return factory();
+  const memo=context.memo??=new Map();
+  const cached=memo.get(key) as Promise<T>|undefined;
+  if(cached)return cached;
+  const value=factory();
+  memo.set(key,value);
+  return value;
 }
 
 export function getRequestPrisma() {
