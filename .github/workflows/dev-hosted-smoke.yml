@@ -45,9 +45,10 @@ jobs:
           assert.equal(page.status, 200, 'Hosted landing page');
           assert.match(page.headers.get('content-type') || '', /text\/html/);
           const html = await page.text();
-          const script = html.match(/"(\/assets\/entry\.client-[^"\/]+\.js)"/);
-          assert.ok(script, 'Hosted SSR client entry');
-          assert.equal((await get(script[1])).status, 200, 'Hosted client asset');
+          assert.match(html,/Open Shopify app/,'Hosted lightweight launch page');
+          const launch=await get('/?shop=bowchika-connect-dev.myshopify.com');
+          assert.equal(launch.status,302,'Store-specific launch redirect');
+          assert.equal(new URL(launch.headers.get('location'),base).pathname,'/app');
           assert.equal((await get('/bowchika-mark.svg')).status, 200, 'Hosted brand asset');
           const app = await get('/app');
           assert.ok([302, 303, 307, 308, 401, 403, 410].includes(app.status), 'Unauthenticated app access must be blocked or redirected');
