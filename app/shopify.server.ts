@@ -6,7 +6,7 @@ import {
 } from "@shopify/shopify-app-react-router/server";
 import type { PrismaClient } from "@prisma/client";
 import { PrismaSessionStorage } from "@shopify/shopify-app-session-storage-prisma";
-import { getRequestPrisma } from "./db.server";
+import { getRequestPrisma, memoizeRequest } from "./db.server";
 import { assertDevAdminRequest, assertDevShop, permitsDevShop } from "./dev-shop-guard";
 
 type Storage = PrismaSessionStorage<PrismaClient>;
@@ -76,7 +76,7 @@ export const authenticate = {
   ...shopify.authenticate,
   admin: async (request: Request) => {
     assertDevAdminRequest(request,devShop());
-    const context = await shopify.authenticate.admin(request);
+    const context = await memoizeRequest("shopify-admin:"+request.method+":"+request.url,()=>shopify.authenticate.admin(request));
     assertDevShop(context.session.shop,devShop());
     return context;
   },
