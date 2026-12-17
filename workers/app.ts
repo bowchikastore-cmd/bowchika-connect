@@ -27,8 +27,21 @@ const isIsolatedDev = (env: Bindings) =>
        env.WHATSAPP_CAMPAIGN_SENDING_ENABLED === "false" && env.WHATSAPP_INBOX_SENDING_ENABLED === "false" &&
        env.BOWCHIKA_SCHEDULER_MODE === "probe"));
 
+function launchPage(request:Request,env:Bindings):Response|null {
+  const url=new URL(request.url);
+  if(url.pathname!=="/" || !["GET","HEAD"].includes(request.method))return null;
+  const expected=env.BOWCHIKA_DEV_SHOP??"2dcdue-dq.myshopify.com";
+  if(url.searchParams.get("shop")===expected)return Response.redirect(new URL("/app"+url.search,url),302);
+  // The root is not a public app or login form. The actual app is authenticated in Shopify.
+  const store=env.BOWCHIKA_DEV_SHOP?"bowchika-connect-dev":"2dcdue-dq";
+  const body='<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Bowchika Connect</title><style>body{margin:0;display:grid;min-height:100vh;place-items:center;background:#151619;color:#f2f3f4;font:16px system-ui}main{max-width:400px;padding:32px}a{display:inline-block;padding:11px 18px;background:#345d49;color:white;border-radius:8px;text-decoration:none}p{color:#b9c0c5;line-height:1.5}</style><main><h1>Bowchika Connect</h1><p>Open your Shopify admin to manage customers, campaigns, and conversations securely.</p><a href="https://admin.shopify.com/store/'+store+'/apps/bowchika-connect/app">Open Shopify app</a></main></html>';
+  return new Response(request.method==="HEAD"?null:body,{headers:{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store","Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'","X-Content-Type-Options":"nosniff"}});
+}
+
 export default {
   fetch(request: Request, env: Bindings) {
+    const launch=launchPage(request,env);
+    if(launch)return launch;
     // Non-sensitive, bounded readiness evidence; no database or provider access.
     if (new URL(request.url).pathname === "/_connect/dev-health") {
       if (!isIsolatedDev(env)) return new Response("Not found",{status:404});
