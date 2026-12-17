@@ -11,6 +11,7 @@ const runtime = serverBuild.entry.module as ServerBuild["entry"]["module"] & {
   withRequestPrisma: typeof withRequestPrisma;
   recordDevSchedulerProbe: typeof recordDevSchedulerProbe;
   verifyProductionDatabase: typeof verifyProductionDatabase;
+  runScheduledShopifySync: (shop:string)=>Promise<{processed:number;dueCount:number;disabled?:boolean}>;
 };
 
 type Bindings = SchedulerEnv & { OWNER_FEED?: { connectionString: string }; WHATSAPP_TEST_SENDING_ENABLED?:string; WHATSAPP_CAMPAIGN_SENDING_ENABLED?:string; WHATSAPP_INBOX_SENDING_ENABLED?:string; HYPERDRIVE?: { connectionString: string }; SHOPIFY_APP_URL?:string; BOWCHIKA_DEV_SHOP?:string; BOWCHIKA_DEV_PROBE_UNTIL?:string; BOWCHIKA_DEV_RELEASE?:string; BOWCHIKA_PROD_SHOP?:string; BOWCHIKA_PROD_RELEASE?:string; BOWCHIKA_PROD_PREFLIGHT_UNTIL?:string; SHOPIFY_API_SECRET?:string; META_APP_SECRET?:string; WHATSAPP_ACCESS_TOKEN?:string; WHATSAPP_WEBHOOK_VERIFY_TOKEN?:string };
@@ -30,8 +31,23 @@ const isIsolatedDev = (env: Bindings) =>
 
 const isProduction = (env:Bindings) => env.BOWCHIKA_PROD_SHOP==="2dcdue-dq.myshopify.com" && env.SHOPIFY_APP_URL==="https://bowchika-connect-live.bowchika-global.workers.dev" && !env.BOWCHIKA_DEV_SHOP;
 const credentialsReady = (env:Bindings) => Boolean(env.SHOPIFY_API_SECRET && env.META_APP_SECRET && env.WHATSAPP_ACCESS_TOKEN && env.WHATSAPP_WEBHOOK_VERIFY_TOKEN && (env.CAMPAIGN_WORKER_SECRET?.length??0)>=32);
+function launchPage(request:Request,env:Bindings):Response|null {
+  const url=new URL(request.url);
+  if(url.pathname!=="/" || !["GET","HEAD"].includes(request.method))return null;
+  // Keep the local preview\u0027s SSR smoke path; hosted Workers use the cheap launch page.
+  if(env.BOWCHIKA_DEV_RELEASE==="local")return null;
+  const expected=env.BOWCHIKA_DEV_SHOP??"2dcdue-dq.myshopify.com";
+  if(url.searchParams.get("shop")===expected)return Response.redirect(new URL("/app"+url.search,url),302);
+  // The root is not a public app or login form. The actual app is authenticated in Shopify.
+  const store=env.BOWCHIKA_DEV_SHOP?"bowchika-connect-dev":"2dcdue-dq";
+  const body='<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Bowchika Connect</title><style>body{margin:0;display:grid;min-height:100vh;place-items:center;background:#151619;color:#f2f3f4;font:16px system-ui}main{max-width:400px;padding:32px}a{display:inline-block;padding:11px 18px;background:#345d49;color:white;border-radius:8px;text-decoration:none}p{color:#b9c0c5;line-height:1.5}</style><main><h1>Bowchika Connect</h1><p>Open your Shopify admin to manage customers, campaigns, and conversations securely.</p><a href="https://admin.shopify.com/store/'+store+'/apps/bowchika-connect/app">Open Shopify app</a></main></html>';
+  return new Response(request.method==="HEAD"?null:body,{headers:{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store","Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'","X-Content-Type-Options":"nosniff"}});
+}
+
 export default {
   fetch(request: Request, env: Bindings) {
+    const launch=launchPage(request,env);
+    if(launch)return launch;
     if(new URL(request.url).pathname==="/_connect/live-health"){
       if(!isProduction(env))return new Response("Not found",{status:404});
       if(request.method!=="GET")return new Response("Method not allowed",{status:405});
@@ -75,8 +91,8 @@ export default {
         console.error("connect.owner.sync.failed", /^[A-Z0-9]{1,12}$/.test(code)?code:"unknown");
       }
     }
-    if (env.BOWCHIKA_SCHEDULER_MODE === "probe" && (!isIsolatedDev(env) || !isProbeOpen(env,controller.scheduledTime) || !isProbeOpen(env,Date.now()))) return;
-    await enqueueScheduled(env,controller.scheduledTime);
+    if (env.BOWCHIKA_SCHEDULER_MODE === "probe" && !isIsolatedDev(env)) return;
+    await enqueueScheduled(env,controller.scheduledTime,isProbeOpen(env,controller.scheduledTime)&&isProbeOpen(env,Date.now()));
   },
   async queue(batch:{messages:{body:unknown;ack():void;retry(options?:{delaySeconds:number}):void}[]},env:Bindings){
     await consumeScheduled(env,batch.messages,async()=>{
@@ -93,6 +109,9 @@ export default {
       if (!isProbeOpen(env,job.scheduledAt) || !isProbeOpen(env,Date.now())) throw new Error("Dev probe window closed");
       if (!isIsolatedDev(env) || !env.HYPERDRIVE) throw new Error("Unsafe Dev probe environment");
       await runtime.recordDevSchedulerProbe(env.HYPERDRIVE.connectionString,job.scheduledAt);
+    },async()=>{
+      if(!isProduction(env)||!credentialsReady(env)||!env.HYPERDRIVE||!env.BOWCHIKA_PROD_SHOP)throw new Error("Unsafe scheduled sync environment");
+      return runtime.withRequestPrisma(env.HYPERDRIVE.connectionString,()=>runtime.runScheduledShopifySync(env.BOWCHIKA_PROD_SHOP!));
     });
   },
 };
