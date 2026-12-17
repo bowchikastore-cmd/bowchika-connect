@@ -44,17 +44,10 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   await refreshOwnerFeed(shop).catch(()=>console.warn("connect.owner.sync.delayed"));
 
   const [
-    customerCount,
-    optedInCustomerCount,
+    customerGroups,
     orderCount,
-    campaignCount,
-    scheduledCampaignCount,
-    activeCampaignCount,
-    outboundMessageCount,
-    sentMessageCount,
-    deliveredMessageCount,
-    readMessageCount,
-    failedMessageCount,
+    campaignGroups,
+    messageGroups,
     conversationCount,
     unreadConversationCount,
     unreadTotal,
@@ -64,17 +57,11 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     recentCampaigns,
     recentMessages,
   ] = await Promise.all([
-    prisma.shopifyCustomerMirror.count({ where: { shop } }),
-    prisma.shopifyCustomerMirror.count({ where: { shop, whatsappOptIn: true } }),
+    // Group in PostgreSQL rather than creating a separate Prisma request per card.
+    prisma.shopifyCustomerMirror.groupBy({ by:["whatsappOptIn"], where:{shop}, _count:{_all:true} }),
     prisma.shopifyOrderMirror.count({ where: { shop } }),
-    prisma.whatsAppCampaign.count({ where: { shop, createdAt: range } }),
-    prisma.whatsAppCampaign.count({ where: { shop, createdAt: range, status: "SCHEDULED" } }),
-    prisma.whatsAppCampaign.count({ where: { shop, createdAt: range, status: { in: ["QUEUED", "SENDING", "PAUSED"] } } }),
-    prisma.whatsAppMessage.count({ where: { shop, direction: "OUTBOUND", createdAt: range } }),
-    prisma.whatsAppMessage.count({ where: { shop, direction: "OUTBOUND", createdAt: range, status: { in: ["SENT", "DELIVERED", "READ"] } } }),
-    prisma.whatsAppMessage.count({ where: { shop, direction: "OUTBOUND", createdAt: range, status: { in: ["DELIVERED", "READ"] } } }),
-    prisma.whatsAppMessage.count({ where: { shop, direction: "OUTBOUND", createdAt: range, status: "READ" } }),
-    prisma.whatsAppMessage.count({ where: { shop, direction: "OUTBOUND", createdAt: range, status: "FAILED" } }),
+    prisma.whatsAppCampaign.groupBy({ by:["status"], where:{shop,createdAt:range}, _count:{_all:true} }),
+    prisma.whatsAppMessage.groupBy({ by:["status"], where:{shop,direction:"OUTBOUND",createdAt:range}, _count:{_all:true} }),
     prisma.whatsAppConversation.count({ where: { shop, isDemo: false } }),
     prisma.whatsAppConversation.count({ where: { shop, isDemo: false, unreadCount: { gt: 0 } } }),
     prisma.whatsAppConversation.aggregate({ where: { shop, isDemo: false }, _sum: { unreadCount: true } }),
@@ -105,6 +92,19 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       },
     }),
   ]);
+
+  const customerCount = customerGroups.reduce((n, group) => n + group._count._all, 0);
+  const optedInCustomerCount = customerGroups.find(group => group.whatsappOptIn)?._count._all ?? 0;
+  const countStatuses = (groups: {status:string;_count:{_all:number}}[], statuses?: string[]) =>
+    groups.reduce((n, group) => n + (!statuses || statuses.includes(group.status) ? group._count._all : 0), 0);
+  const campaignCount = countStatuses(campaignGroups);
+  const scheduledCampaignCount = countStatuses(campaignGroups, ["SCHEDULED"]);
+  const activeCampaignCount = countStatuses(campaignGroups, ["QUEUED", "SENDING", "PAUSED"]);
+  const outboundMessageCount = countStatuses(messageGroups);
+  const sentMessageCount = countStatuses(messageGroups, ["SENT", "DELIVERED", "READ"]);
+  const deliveredMessageCount = countStatuses(messageGroups, ["DELIVERED", "READ"]);
+  const readMessageCount = countStatuses(messageGroups, ["READ"]);
+  const failedMessageCount = countStatuses(messageGroups, ["FAILED"]);
 
   const configuredPhoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID?.trim() ?? "";
   const webhookVerified = Boolean(
