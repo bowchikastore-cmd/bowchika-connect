@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import {randomUUID} from "node:crypto";
 import prisma from "./db.server.ts";
 import {normalizeLifecycleReceipt} from "./shopify-lifecycle.server.ts";
-import {captureAndPlanTestEvent,processDueTestJobs,setWorkflowTestMode,reviseWorkflow} from "./automation-test-engine.server.ts";
+import {captureAndPlanTestEvent,processDueTestJobs,setWorkflowTestMode,reviseWorkflow,validateLiveWorkflow,liveAutomationAllowed} from "./automation-test-engine.server.ts";
 
 const shop="automation-ci-"+randomUUID()+".myshopify.com";
 const other=shop.replace("automation-ci","other-ci");
@@ -12,6 +12,9 @@ const event=(topic,id,seconds,deliveryId=randomUUID())=>normalizeLifecycleReceip
 try {
   const template=await prisma.approvedWhatsAppTemplate.create({data:{shop,metaTemplateId:randomUUID(),name:"ci_order",language:"en",category:"UTILITY",components:JSON.stringify([{type:"BODY",text:"Order {{1}}"}])}});
   const step={templateId:template.id,delaySeconds:0,mapping:{"body.1":"order.number"}};
+  assert.equal(liveAutomationAllowed(shop),false);
+  assert.doesNotThrow(()=>validateLiveWorkflow("Payment","ORDER_PAID",[step],[template]));
+  assert.throws(()=>validateLiveWorkflow("Marketing","ORDER_PAID",[step],[{...template,category:"MARKETING"}]),/utility/);
   const data={name:"Test order workflow",trigger:"ORDER_CREATED",stepsJson:JSON.stringify([step,{...step,delaySeconds:60}])};
   const draft=await prisma.automationWorkflowDraft.create({data:{shop,...data}});
   assert.equal(await setWorkflowTestMode(prisma,other,draft.id,1,true,time),false);
@@ -39,6 +42,14 @@ try {
   assert.equal(await prisma.automationTestJob.count({where:{shop,status:"QUEUED"}}),0);
   await captureAndPlanTestEvent(prisma,shop,event("ORDERS_CREATE",105,4));
   assert.equal(await prisma.automationTestJob.count({where:{shop}}),4,"Editing disables test workflow");
+  const paid=await prisma.automationWorkflowDraft.create({data:{shop,...data,name:"Payment received",trigger:"ORDER_PAID",stepsJson:JSON.stringify([step])}});
+  assert.equal(await setWorkflowTestMode(prisma,shop,paid.id,1,true,time),true);
+  await captureAndPlanTestEvent(prisma,shop,event("ORDERS_CREATE",106,5));
+  assert.equal(await prisma.automationTestJob.count({where:{shop,workflowId:paid.id}}),0,"An order is not proof of payment");
+  await captureAndPlanTestEvent(prisma,shop,event("ORDERS_PAID",106,6));
+  await captureAndPlanTestEvent(prisma,shop,event("ORDERS_PAID",106,7));
+  assert.equal(await prisma.automationTestJob.count({where:{shop,workflowId:paid.id}}),1,"Duplicate payment events schedule once");
+  assert.equal(await processDueTestJobs(prisma,shop,at(7)),1);
   assert.equal(await prisma.whatsAppMessage.count({where:{shop}}),0,"No provider messages");
   console.log("Passed durable test workflow scheduling, event deduplication, due-time execution, tenant isolation, cancellation, revision protection and zero-message safety.");
 } finally {

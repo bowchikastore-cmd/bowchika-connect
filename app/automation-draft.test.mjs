@@ -52,3 +52,16 @@ assert.equal(indiaTime("2026-12-16T18:35:00Z"),"17/12/2026 · 00:05 IST");
 assert.equal(parseSchedule(""),null);
 assert.ok(Number.isNaN(parseSchedule("2026-02-30T00:00").getTime()));
 assert.match(messageCost("SIMULATED"),/0.00/);
+
+assert.doesNotThrow(()=>validateWorkflow("Payment confirmed","ORDER_PAID",[step],[template]));
+assert.throws(()=>validateWorkflow("Payment confirmed","ORDER_PAID",[{...step,mapping:{"body.1":"shipment.trackingNumber","body.2":"customer.firstName"}}],[template]),/Map/);
+
+const {verifiedOrderContext}=await import("./automation-context.ts");
+const order={id:"gid://shopify/Order/1",name:"#1001",cancelledAt:null,displayFinancialStatus:"PARTIALLY_PAID",phone:"+919000000000",currentTotalPriceSet:{shopMoney:{amount:"1199",currencyCode:"INR"}},shippingAddress:{address1:"Example",city:"Delhi",country:"India",phone:"+919000000000"},customer:{id:"gid://shopify/Customer/1",firstName:"Alex",lastName:"Shah",numberOfOrders:1,amountSpent:{amount:"1199",currencyCode:"INR"},defaultEmailAddress:null,defaultPhoneNumber:{phoneNumber:"+919000000000",whatsAppMarketingConsent:{state:"SUBSCRIBED",updatedAt:null}}},lineItems:{pageInfo:{hasNextPage:false},nodes:[{name:"Gaming Tee",quantity:1}]}};
+assert.equal(verifiedOrderContext(order,"ORDER_PAID"),null);
+assert.equal(verifiedOrderContext({...order,displayFinancialStatus:"PAID"},"ORDER_PAID").values["order.total"],"1199.00");
+assert.equal(verifiedOrderContext({...order,cancelledAt:"2026-12-17T00:00:00Z"},"ORDER_CREATED"),null);
+assert.equal(verifiedOrderContext({...order,phone:"+919000000001"},"ORDER_CREATED"),null);
+assert.equal(verifiedOrderContext({...order,customer:{...order.customer,defaultPhoneNumber:{...order.customer.defaultPhoneNumber,whatsAppMarketingConsent:{state:"UNSUBSCRIBED"}}}},"ORDER_CREATED"),null);
+assert.equal(verifiedOrderContext({...order,lineItems:{...order.lineItems,pageInfo:{hasNextPage:true}}},"ORDER_CREATED").values["order.products"],"");
+console.log("Verified send-time order, payment, cancellation, recipient and consent safeguards.");

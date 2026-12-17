@@ -9,7 +9,7 @@ const id=(v:unknown,kind:"Order"|"Fulfillment")=>{
 };
 const boundedId=(v:string|null)=>v&&/^[A-Za-z0-9_-]{1,128}$/.test(v)?v:null;
 const statuses=new Set(["CONFIRMED","IN_TRANSIT","OUT_FOR_DELIVERY","DELIVERED","ATTEMPTED_DELIVERY","FAILURE","NOT_DELIVERED","CANCELED","CANCELLED","FULFILLED","SUCCESS","PENDING","ERROR","OPEN","CARRIER_PICKED_UP","PICKED_UP","LABEL_PRINTED","LABEL_PURCHASED","READY_FOR_PICKUP","DELAYED"]);
-const topics=new Set(["ORDERS_CREATE","ORDERS_CANCELLED","FULFILLMENTS_CREATE","FULFILLMENTS_UPDATE","FULFILLMENT_EVENTS_CREATE"]);
+const topics=new Set(["ORDERS_CREATE","ORDERS_PAID","ORDERS_CANCELLED","FULFILLMENTS_CREATE","FULFILLMENTS_UPDATE","FULFILLMENT_EVENTS_CREATE"]);
 export function normalizeLifecycleReceipt(topic:string,payload:unknown,headers:Headers){
   if(!topics.has(topic)||!record(payload))throw new Error("Unsupported event");
   const deliveryId=boundedId(headers.get("X-Shopify-Webhook-Id"));
@@ -21,10 +21,10 @@ export function normalizeLifecycleReceipt(topic:string,payload:unknown,headers:H
   const rawStatus=typeof payload.status==="string"?payload.status.toUpperCase():"";
   const reportedStatus=statuses.has(rawStatus)?rawStatus:null;
   let orderId:string|null=null,fulfillmentId:string|null=null,trigger:string|null=null,hasTracking=false;
-  if(topic==="ORDERS_CREATE"||topic==="ORDERS_CANCELLED"){
+  if(["ORDERS_CREATE","ORDERS_PAID","ORDERS_CANCELLED"].includes(topic)){
     orderId=id(payload.admin_graphql_api_id,"Order")??id(payload.id,"Order");
     if(!orderId)throw new Error("Missing order identifier");
-    trigger=topic==="ORDERS_CREATE"?"ORDER_CREATED":"ORDER_CANCELLED";
+    trigger=topic==="ORDERS_CREATE"?"ORDER_CREATED":topic==="ORDERS_PAID"?"ORDER_PAID":"ORDER_CANCELLED";
   }else if(topic==="FULFILLMENTS_CREATE"||topic==="FULFILLMENTS_UPDATE"){
     orderId=id(payload.order_id,"Order");
     fulfillmentId=id(payload.admin_graphql_api_id,"Fulfillment")??id(payload.id,"Fulfillment");
