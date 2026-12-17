@@ -6,7 +6,7 @@ import {MessagePreview} from "../MessagePreview";
 import {campaignKey,customerFields,customerValue,templateFields} from "../composer";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
-import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
+import type { ActionFunctionArgs, LoaderFunctionArgs, ShouldRevalidateFunction } from "react-router";
 import { Form, Link, isRouteErrorResponse, useFetcher, useLoaderData, useNavigation, useRouteError } from "react-router";
 import { useAppBridge } from "@shopify/app-bridge-react";
 import { authenticate } from "../shopify.server";
@@ -20,6 +20,18 @@ import { buildUpdatedAtSearchQuery, getIncrementalSyncSince } from "../shopify-s
 
 const json = (body: object, status = 200) => Response.json(body, { status });
 const field = (data: FormData, key: string) => String(data.get(key) ?? "").trim();
+// Bound the interactive payload and sync work to a small page. Cursors remain resumable.
+const AUDIENCE_PAGE_SIZE = 20;
+
+export const shouldRevalidate: ShouldRevalidateFunction = ({ formData, actionResult, currentUrl, nextUrl, defaultShouldRevalidate }) => {
+  const intent = formData?.get("intent");
+  const progress = actionResult as CampaignActionData | undefined;
+  // Each successful intermediate batch only changes sync progress; the action response
+  // already contains it. Refresh all audience data after the last batch or any error.
+  if (currentUrl.href === nextUrl.href && (intent === "sync" || intent === "sync-incremental" || intent === "sync-next") &&
+      progress?.hasMore === true && progress.continuation && !progress.error) return false;
+  return defaultShouldRevalidate;
+};
 
 type CampaignActionData = {
   success?: boolean | string;
@@ -115,14 +127,14 @@ type ShopifyOrderNode = {
 };
 const customerQuery = `#graphql
 query BowchikaCustomerMirror($after: String) {
-  customers(first: 100, after: $after, sortKey: CREATED_AT) {
+  customers(first: 25, after: $after, sortKey: CREATED_AT) {
     pageInfo { hasNextPage endCursor }
     nodes { id firstName lastName createdAt updatedAt tags numberOfOrders defaultEmailAddress { emailAddress } defaultPhoneNumber { phoneNumber whatsAppMarketingConsent { state updatedAt collectedFrom optInLevel } } amountSpent { amount currencyCode } }
   }
 }`;
 const orderQuery = `#graphql
 query BowchikaOrderMirror($after: String) {
-  orders(first: 100, after: $after, sortKey: CREATED_AT, reverse: true) {
+  orders(first: 10, after: $after, sortKey: CREATED_AT, reverse: true) {
     pageInfo { hasNextPage endCursor }
     nodes { id name number createdAt processedAt updatedAt displayFinancialStatus displayFulfillmentStatus customer { id firstName lastName updatedAt tags numberOfOrders amountSpent { amount currencyCode } defaultEmailAddress { emailAddress } defaultPhoneNumber { phoneNumber whatsAppMarketingConsent { state updatedAt collectedFrom optInLevel } } } email phone billingAddress { phone name } totalPriceSet { shopMoney { amount currencyCode } } lineItems(first: 100) { nodes { name quantity sku variantTitle product { id title productType collections(first: 20) { nodes { id title } } } variant { id title } } } }
   }
@@ -130,7 +142,7 @@ query BowchikaOrderMirror($after: String) {
 
 const incrementalCustomerQuery = `#graphql
 query BowchikaIncrementalCustomers($after: String, $query: String) {
-  customers(first: 100, after: $after, query: $query, sortKey: UPDATED_AT) {
+  customers(first: 25, after: $after, query: $query, sortKey: UPDATED_AT) {
     pageInfo { hasNextPage endCursor }
     nodes { id firstName lastName createdAt updatedAt tags numberOfOrders defaultEmailAddress { emailAddress } defaultPhoneNumber { phoneNumber whatsAppMarketingConsent { state updatedAt collectedFrom optInLevel } } amountSpent { amount currencyCode } }
   }
@@ -138,7 +150,7 @@ query BowchikaIncrementalCustomers($after: String, $query: String) {
 
 const incrementalOrderQuery = `#graphql
 query BowchikaIncrementalOrders($after: String, $query: String) {
-  orders(first: 100, after: $after, query: $query, sortKey: UPDATED_AT) {
+  orders(first: 10, after: $after, query: $query, sortKey: UPDATED_AT) {
     pageInfo { hasNextPage endCursor }
     nodes { id name number createdAt processedAt updatedAt displayFinancialStatus displayFulfillmentStatus customer { id firstName lastName updatedAt tags numberOfOrders amountSpent { amount currencyCode } defaultEmailAddress { emailAddress } defaultPhoneNumber { phoneNumber whatsAppMarketingConsent { state updatedAt collectedFrom optInLevel } } } email phone billingAddress { phone name } totalPriceSet { shopMoney { amount currencyCode } } lineItems(first: 100) { nodes { name quantity sku variantTitle product { id title productType collections(first: 20) { nodes { id title } } } variant { id title } } } }
   }
@@ -438,9 +450,11 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     prisma.shopifyCustomerMirror.findMany({
       where: customerWhere,
       orderBy: [{ updatedAtShopify: "desc" }, { lastName: "asc" }, { id: "asc" }],
-      take: 50,
+      take: AUDIENCE_PAGE_SIZE,
       ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
-      include: { orders: { orderBy: [{processedAt:"desc"},{createdAtShopify:"desc"}], take: 1 } },
+      select: { id:true, firstName:true, lastName:true, email:true, phone:true, numberOfOrders:true, amountSpent:true, currencyCode:true, whatsappOptIn:true, whatsappConsentState:true, whatsappConsentUpdatedAt:true, whatsappOptOutAt:true,
+        orders: { orderBy: [{processedAt:"desc"},{createdAtShopify:"desc"}], take: 1,
+          select: { orderName:true, processedAt:true, createdAtShopify:true, totalPrice:true, currencyCode:true, lineItemsJson:true } } },
     }),
     prisma.shopifyCustomerMirror.count({ where: customerWhere }),
     prisma.shopifyCustomerMirror.count({ where: { ...customerWhere, whatsappOptIn: true } }),
@@ -453,11 +467,11 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     filters,
     search: filters.search,
     orderedOnly: filters.orderedOnly,
-    nextCursor: customers.length === 50 ? customers[customers.length - 1]?.id ?? null : null,
+    nextCursor: customers.length === AUDIENCE_PAGE_SIZE ? customers[customers.length - 1]?.id ?? null : null,
     customerCount,
     eligibleCount,
     templates: templates.map(t => ({id:t.id,name:t.name,language:t.language,category:t.category,components:t.components})),
-    customers: customers.map(c => ({...c,tags:JSON.parse(c.tagsJson || "[]") as string[],latestOrder:c.orders[0]??null})),
+    customers: customers.map(({orders, ...customer}) => ({...customer,latestOrder:orders[0]??null})),
     orderCount,
     campaigns: campaigns.map(c => ({
       id:c.id,name:c.name,status:c.status,audienceCount:c.audienceCount,scheduledAt:c.scheduledAt,
@@ -1661,7 +1675,7 @@ export default function CampaignCenter() {
       <input type="hidden" name="minOrders" value={minOrders}/><input type="hidden" name="maxOrders" value={maxOrders}/><input type="hidden" name="minSpend" value={minSpend}/><input type="hidden" name="lastOrderDays" value={lastOrderDays}/><input type="hidden" name="productQuery" value={productQuery}/><input type="hidden" name="collectionQuery" value={collectionQuery}/>
       {selected.map(id=><input key={id} type="hidden" name="customerId" value={id}/>)}
       <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center",marginBottom:10}}><button type="button" style={style} onClick={()=>{setSelected(data.customers.map(c=>c.id));setSelectAllMatching(true)}}>Select all matching ({data.customerCount} customers)</button><span style={{fontSize:13,color:"var(--bc-muted)"}}>{data.eligibleCount} Shopify WhatsApp subscribers</span><button type="button" style={style} onClick={()=>{setSelected([]);setSelectAllMatching(false)}}>Clear selection</button><strong>{selectAllMatching?data.customerCount:selected.length} selected</strong></div>
-      {data.nextCursor && <div style={{display:"flex",justifyContent:"flex-end",marginBottom:10}}><Link to={`?${nextPageParams.toString()}`} style={{...style,textDecoration:"none"}}>Next 50 customers →</Link></div>}
+      {data.nextCursor && <div style={{display:"flex",justifyContent:"flex-end",marginBottom:10}}><Link to={`?${nextPageParams.toString()}`} style={{...style,textDecoration:"none"}}>Next {AUDIENCE_PAGE_SIZE} customers →</Link></div>}
       <div style={{overflowX:"auto",border:"1px solid var(--bc-border)",borderRadius:8,marginBottom:20}}><table style={{borderCollapse:"collapse",width:"100%",minWidth:900}}><thead><tr>{["Select","Customer","Email","Phone","Orders","Latest order","WhatsApp consent"].map(x=><th key={x} style={{padding:10,textAlign:"left",background:"var(--bc-surface-muted)"}}>{x}</th>)}</tr></thead><tbody>{data.customers.map(c=><tr key={c.id} style={{borderTop:"1px solid var(--bc-border)"}}><td style={{padding:10}}><input type="checkbox" checked={selectAllMatching||selected.includes(c.id)} disabled={selectAllMatching} onChange={e=>{setSelectAllMatching(false);setSelected(old=>e.target.checked?[...new Set([...old,c.id])]:old.filter(id=>id!==c.id))}}/></td><td style={{padding:10}}>{[c.firstName,c.lastName].filter(Boolean).join(" ")||"Unnamed"}</td><td style={{padding:10}}>{c.email||"—"}</td><td style={{padding:10}}>{c.phone||"—"}</td><td style={{padding:10}}>{c.numberOfOrders}</td><td style={{padding:10}}>{c.latestOrder?.orderName||"—"}</td><td style={{padding:10}}><strong>{c.whatsappOptOutAt ? "Suppressed" : c.whatsappConsentState}</strong><div style={{fontSize:12,color:"var(--bc-muted)"}}>{c.whatsappConsentUpdatedAt ? indiaTime(c.whatsappConsentUpdatedAt,true) : "No Shopify consent record"}</div></td></tr>)}</tbody></table></div>
       <h2>Create campaign</h2><div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(260px,1fr))",gap:12}}>
       <label>Campaign name<input name="name" value={name} onChange={e=>setName(e.target.value)} style={{...style,width:"100%",marginTop:6}}/></label>
@@ -1817,38 +1831,16 @@ export default function CampaignCenter() {
 export function ErrorBoundary() {
   const error = useRouteError();
   const status = isRouteErrorResponse(error) ? error.status : 500;
-  const detail = isRouteErrorResponse(error)
-    ? [
-        error.statusText,
-        typeof error.data === "string"
-          ? error.data
-          : error.data && typeof error.data === "object" && "message" in error.data
-            ? String(error.data.message)
-            : JSON.stringify(error.data ?? {}),
-      ].filter(Boolean).join(": ")
-    : error instanceof Error
-      ? `${error.name}: ${error.message}`
-      : String(error);
-  const safeDetail = detail
-    .replace(/(token|secret|password)[=: ]+\S+/gi, "$1=[redacted]")
-    .slice(0, 1200);
-  console.error("Customer & Campaign Center route error", { status, detail: safeDetail });
-
+  // Do not render an upstream HTML document, tokens, or raw provider error data.
+  const temporarilyUnavailable = status === 503 || status === 502 || status === 504;
+  console.error("Customer & Campaign Center route error", { status });
   return (
     <s-page inlineSize="large" heading="Customer &amp; Campaign Center">
-      <div style={{ maxWidth: 900, margin: "0 auto", padding: 24 }}>
+      <div role="alert" style={{ maxWidth: 760, margin: "0 auto", padding: 24, color:"var(--bc-text)" }}>
         <h2>Customer &amp; Campaign Center could not load</h2>
-        <p>Request status: {status}</p>
-        <pre style={{
-          whiteSpace: "pre-wrap",
-          overflowWrap: "anywhere",
-          background: "var(--bc-danger-bg)",
-          border: "1px solid var(--bc-danger-border)",
-          borderRadius: 8,
-          padding: 14,
-          color: "var(--bc-danger)",
-        }}>{safeDetail || "No additional error details were provided."}</pre>
-        <p>Your synced customer and order records have not been deleted by this page error.</p>
+        <p style={{color:"var(--bc-muted)"}}>{temporarilyUnavailable ? "The app server is temporarily unavailable. Please try again shortly." : "The page ran into a problem. Please reload it to try again."} (Error {status})</p>
+        <button type="button" onClick={() => window.location.reload()} style={{padding:10,borderRadius:8,border:"1px solid var(--bc-border)",background:"var(--bc-primary)",color:"var(--bc-primary-contrast)"}}>Reload page</button>
+        <p style={{color:"var(--bc-muted)"}}>This page error does not delete your saved customer or order records.</p>
       </div>
     </s-page>
   );
