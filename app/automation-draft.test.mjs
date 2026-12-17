@@ -65,3 +65,18 @@ assert.equal(verifiedOrderContext({...order,phone:"+919000000001"},"ORDER_CREATE
 assert.equal(verifiedOrderContext({...order,customer:{...order.customer,defaultPhoneNumber:{...order.customer.defaultPhoneNumber,whatsAppMarketingConsent:{state:"UNSUBSCRIBED"}}}},"ORDER_CREATED"),null);
 assert.equal(verifiedOrderContext({...order,lineItems:{...order.lineItems,pageInfo:{hasNextPage:true}}},"ORDER_CREATED").values["order.products"],"");
 console.log("Verified send-time order, payment, cancellation, recipient and consent safeguards.");
+
+// A conversation draft reuses the shared template renderer without the large preview header.
+const {createElement}=await import("react");
+const {renderToStaticMarkup}=await import("react-dom/server");
+const {MessagePreview}=await import("./MessagePreview.tsx");
+const {getWhatsAppTemplateRequirements}=await import("./whatsapp-shared.ts");
+const previewContent=getWhatsAppTemplateRequirements(JSON.stringify([{type:"BODY",text:"Hello *{{1}}* and {{2}}"}]));
+const inlinePreview=renderToStaticMarkup(createElement(MessagePreview,{variant:"conversation",content:previewContent,resolve:key=>key==="body.1"?"Alex":undefined}));
+assert.match(inlinePreview,/wa-preview-conversation/);
+assert.match(inlinePreview,/<strong>.*Alex.*<\/strong>/);
+assert.match(inlinePreview,/body 2/);
+assert.doesNotMatch(inlinePreview,/wa-title|\*Alex\*/);
+const cardPreview=renderToStaticMarkup(createElement(MessagePreview,{content:previewContent,resolve:()=>undefined}));
+assert.match(cardPreview,/wa-title/);
+console.log("Verified inline conversation preview, live variable rendering and shared card preview.");

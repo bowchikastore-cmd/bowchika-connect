@@ -1709,3 +1709,73 @@ dialog.bc-dialog::backdrop {
   .bc-message { max-width:88%; }
   .bc-message-history { padding:10px 12px; }
 }
+
+
+/* The composer occupies one row in text mode. Template fields use a
+   dedicated left column; the unsent message appears inside the thread. */
+.bc-reply-form.bc-text-composer { max-height: none; overflow: visible; padding:10px 12px; }
+.bc-reply-line { display:flex; align-items:stretch; gap:8px; min-width:0; }
+.bc-reply-line textarea {
+  flex:1 1 0; width:0; min-width:0; min-height:42px; max-height:140px;
+  resize:vertical; border-radius:10px; padding:10px 12px; line-height:1.45;
+}
+.bc-reply-line > button { flex:0 0 auto; min-width:92px; white-space:nowrap; border-radius:9px; }
+.bc-reply-mode { align-items:center; flex-wrap:nowrap; gap:3px; padding:3px; border:1px solid var(--bc-border); border-radius:10px; background:var(--bc-surface-muted); }
+.bc-reply-mode button { padding:7px 9px; font-size:12px; border-color:transparent; border-radius:7px; background:transparent; white-space:nowrap; }
+.bc-reply-mode button[aria-pressed="true"] { border-color:var(--bc-success-border); background:var(--bc-success-bg); color:var(--bc-success); }
+.bc-reply-line .bc-reply-mode { flex:0 0 auto; align-self:center; }
+.bc-visually-hidden { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
+.bc-reply-form .bc-inbox-hint,.bc-reply-form .bc-inbox-notice,.bc-reply-form .bc-inbox-error { margin:0; padding:8px 10px; font-size:12px; }
+.bc-inbox-action-feedback { display:grid; gap:4px; flex-shrink:0; padding:4px 12px; }
+.bc-inbox-action-feedback > p { margin:0; padding:6px 9px; font-size:12px; }
+.bc-message-panel.is-template-mode {
+  display:grid;
+  grid-template-columns: minmax(235px, 34%) minmax(0,1fr);
+  grid-template-rows: auto minmax(0,1fr) auto;
+}
+.is-template-mode > .bc-message-header { grid-row:1; grid-column:1/-1; }
+.is-template-mode > .bc-message-history { grid-row:2; grid-column:2; min-width:0; }
+.is-template-mode > .bc-inbox-action-feedback { grid-row:3; grid-column:1/-1; }
+.is-template-mode > .bc-template-editor {
+  grid-row:2; grid-column:1; display:flex; flex-direction:column;
+  align-items:stretch; min-width:0; min-height:0; max-height:none;
+  overflow:hidden; border-top:0; border-right:1px solid var(--bc-border); padding:10px; gap:10px;
+}
+.bc-template-editor > .bc-reply-mode { align-self:stretch; justify-content:space-between; flex:0 0 auto; }
+.bc-template-editor > .bc-reply-mode button { flex:1 1 auto; }
+.bc-template-editor-scroll { display:grid; align-content:start; gap:8px; min-height:0; min-width:0; flex:1 1 auto; overflow:auto; overscroll-behavior:contain; padding:2px 4px 6px 2px; }
+.bc-template-editor .bc-template-input { gap:4px; min-width:0; }
+.bc-template-editor .bc-template-input input,.bc-template-editor .bc-template-input select,.bc-template-editor-scroll > select,.bc-template-editor-scroll > input { min-width:0; padding:8px 10px; }
+.bc-template-editor .bc-template-validation { margin:0; color:var(--bc-muted); font-size:11px; overflow-wrap:anywhere; }
+.bc-template-editor-footer { display:grid; gap:10px; flex:0 0 auto; padding:9px 0 0; border-top:1px solid var(--bc-border); }
+.bc-template-editor-footer .bc-marketing-opt-in { font-size:11px; line-height:1.45; font-weight:400; }
+.bc-template-editor-footer .bc-marketing-opt-in input { flex-shrink:0; }
+.bc-template-editor-footer button { width:100%; min-height:40px; }
+.bc-inbox-draft-preview { align-self:flex-end; width:min(100%, 480px); min-width:0; margin:12px 0 4px; }
+.bc-inbox-draft-label { display:flex; align-items:center; justify-content:space-between; gap:8px; margin:0 3px 6px; font-size:11px; color:var(--bc-muted); }
+.bc-inbox-draft-label span { border:1px solid var(--bc-border); border-radius:999px; padding:3px 8px; }
+.wa-preview.wa-preview-conversation { position:static; width:100%; overflow:visible; max-height:none; background:none; border:0; border-radius:0; }
+.wa-preview-conversation .wa-bubble {
+  margin:0; padding:12px 14px; background:var(--bc-success-bg);
+  border:1px solid var(--bc-success-border); border-radius:12px 12px 3px 12px;
+  color:var(--bc-text); box-shadow:0 1px 2px #0001; font-size:13px;
+}
+.wa-preview-conversation .wa-bubble mark { font-size:inherit; }
+.wa-preview-conversation .wa-bubble mark.mapped { background:transparent; color:inherit; border:none; padding:0; font-weight:inherit; }
+.wa-preview-conversation .wa-empty { text-align:left; padding:18px; color:var(--bc-muted); border:1px dashed var(--bc-border); border-radius:12px; }
+@media(max-width:1100px) {
+  .bc-reply-line { flex-wrap:wrap; }
+  .bc-reply-line .bc-reply-mode { flex-basis:auto; margin-left:auto; }
+}
+@media(max-width:850px) {
+  .bc-message-panel.is-template-mode { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr) auto auto; }
+  .is-template-mode > .bc-message-history { grid-row:2; grid-column:1; }
+  .is-template-mode > .bc-template-editor { grid-row:3; grid-column:1; max-height: min(260px, 46%); border-right:0; border-top:1px solid var(--bc-border); }
+  .is-template-mode > .bc-inbox-action-feedback { grid-row:4; grid-column:1; }
+}
+@media(max-width:640px) {
+  .bc-reply-line .bc-reply-mode { margin-left:0; flex-basis:100%; }
+  .bc-reply-line .bc-reply-mode button { flex:1; }
+  .is-template-mode > .bc-template-editor { max-height:250px; }
+  .bc-message-panel.is-template-mode { height: max(620px,80dvh); }
+}
