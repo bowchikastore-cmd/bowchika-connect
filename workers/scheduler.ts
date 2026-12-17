@@ -18,9 +18,9 @@ const valid=(v:unknown):v is SchedulerJob=>{
   return j.v===1&&(j.kind==="probe"||j.kind==="campaign"||j.kind==="sync")&&typeof j.scheduledAt==="number"&&Number.isSafeInteger(j.scheduledAt)&&typeof j.hop==="number"&&Number.isSafeInteger(j.hop)&&j.hop>=0&&j.hop<=10;
 };
 const dispatchAllowed=(env:SchedulerEnv)=>env.BOWCHIKA_SCHEDULER_MODE==="dispatch"&&env.BOWCHIKA_SENDER_ENGINE==="cloudflare"&&env.WHATSAPP_EMERGENCY_STOP==="false"&&(env.CAMPAIGN_WORKER_SECRET?.length??0)>=32;
-export async function enqueueScheduled(env:SchedulerEnv,scheduledAt:number){
+export async function enqueueScheduled(env:SchedulerEnv,scheduledAt:number,probeAllowed=true){
   if(!env.BOWCHIKA_JOB_QUEUE)return;
-  if(env.BOWCHIKA_SCHEDULER_MODE==="probe")await env.BOWCHIKA_JOB_QUEUE.send({v:1,kind:"probe",scheduledAt,hop:0});
+  if(env.BOWCHIKA_SCHEDULER_MODE==="probe"&&probeAllowed)await env.BOWCHIKA_JOB_QUEUE.send({v:1,kind:"probe",scheduledAt,hop:0});
   else if(dispatchAllowed(env))await env.BOWCHIKA_JOB_QUEUE.send({v:1,kind:"campaign",scheduledAt,hop:0});
   if(env.BOWCHIKA_SYNC_ENABLED==="true"&&["probe","dispatch"].includes(env.BOWCHIKA_SCHEDULER_MODE??"")&&new Date(scheduledAt).getUTCMinutes()%5===0)await env.BOWCHIKA_JOB_QUEUE.send({v:1,kind:"sync",scheduledAt,hop:0});
 }
