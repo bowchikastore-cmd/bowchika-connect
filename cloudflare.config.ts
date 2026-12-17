@@ -31,6 +31,7 @@ export default defineConfig({
     env: {
       ...(probeQueue?{BOWCHIKA_JOB_QUEUE:bindings.queue({name:probeQueue})}:{}),
       BOWCHIKA_SCHEDULER_MODE:bindings.text(probeQueue?"probe":"off"),
+      BOWCHIKA_AUTOMATION_TEST_ENABLED:bindings.text(hostedDevBuild && storePreview && devClientId?"true":"false"),
       BOWCHIKA_SYNC_ENABLED:bindings.text(hostedDevBuild&&storePreview&&devClientId?"true":"false"),
       // A bounded acceptance window per hosted build, never an indefinitely running DB probe.
       BOWCHIKA_DEV_PROBE_UNTIL:bindings.text(hostedDevBuild ? String(Date.now()+60*60*1000) : "0"),

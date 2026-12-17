@@ -68,8 +68,6 @@ export async function recordDevSchedulerProbe(connectionString: string, schedule
         ON CONFLICT (id) DO UPDATE SET scheduled_at = EXCLUDED.scheduled_at, received_at = EXCLUDED.received_at
         WHERE connect_dev_probe.heartbeat.scheduled_at < EXCLUDED.scheduled_at
       `;
-      stage = "automation";
-      await processDueTestJobs(tx,"bowchika-connect-dev.myshopify.com",new Date(),10);
       stage = "campaign";
       await simulateScheduledCampaign(tx, new Date());
       });
@@ -88,4 +86,6 @@ export {syncInBackground} from "./owner-feed.server";
 
 export { runScheduledShopifySync } from "./shopify-sync.server";
 
-export { processDueLiveAutomation } from "./automation-delivery.server";
+import {processDueLiveAutomation} from "./automation-delivery.server";
+export async function runScheduledLiveAutomation(shop:string){return processDueLiveAutomation(getRequestPrisma(),shop);}
+export async function runScheduledDevAutomation(shop:string){const processed=await processDueTestJobs(getRequestPrisma(),shop,new Date(),10);return {processed,dueCount:0};}

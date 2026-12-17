@@ -14,10 +14,8 @@ export const devAutomationTestAllowed = (shop: string) =>
   shop === devStore && process.env.BOWCHIKA_DEV_SHOP === devStore &&
   process.env.WHATSAPP_EMERGENCY_STOP === "true";
 
-export const liveAutomationAllowed=(shop:string)=>
-  shop==="2dcdue-dq.myshopify.com" && process.env.BOWCHIKA_PROD_SHOP===shop &&
-  !process.env.BOWCHIKA_DEV_SHOP && process.env.BOWCHIKA_AUTOMATIONS_ENABLED==="true" &&
-  process.env.BOWCHIKA_SENDER_ENGINE==="cloudflare";
+export const productionLifecycleAllowed=(shop:string)=>shop==="2dcdue-dq.myshopify.com" && process.env.BOWCHIKA_PROD_SHOP===shop && !process.env.BOWCHIKA_DEV_SHOP && process.env.SHOPIFY_APP_URL==="https://bowchika-connect-live.bowchika-global.workers.dev" && process.env.BOWCHIKA_SENDER_ENGINE==="cloudflare" && process.env.BOWCHIKA_LIFECYCLE_CAPTURE_ENABLED==="true";
+export const liveAutomationAllowed=(shop:string)=>productionLifecycleAllowed(shop)&&process.env.BOWCHIKA_AUTOMATIONS_ENABLED==="true";
 export type AutomationMode="TEST"|"LIVE";
 
 // Utility workflows are the only initial production release; marketing needs

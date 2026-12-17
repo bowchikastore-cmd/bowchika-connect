@@ -42,3 +42,7 @@ const automationEnv={...live,BOWCHIKA_AUTOMATIONS_ENABLED:"true"};
 await enqueueScheduled(automationEnv,now);const autoJob=sent.at(-1);assert.equal(autoJob.kind,"automation");let autoRuns=0;
 await consumeScheduled(automationEnv,[message(autoJob)],run,()=>{},now,undefined,undefined,async()=>{autoRuns++;return{processed:1,dueCount:0}});assert.equal(autoRuns,1);assert.equal(runs,1);
 await consumeScheduled({...automationEnv,WHATSAPP_EMERGENCY_STOP:"true"},[message(autoJob)],run,()=>{},now,undefined,undefined,async()=>{autoRuns++;return{processed:1,dueCount:0}});assert.equal(autoRuns,1);
+
+const testEnv={...env,BOWCHIKA_AUTOMATION_TEST_ENABLED:"true"};const n=sent.length;await enqueueScheduled(testEnv,now,false);assert.equal(sent.length,n+1);const testJob=sent.at(-1);assert.equal(testJob.kind,"automation-test");let testRuns=0;
+await consumeScheduled(testEnv,[message(testJob)],run,()=>{},now,undefined,undefined,undefined,async()=>{testRuns++;return{processed:1,dueCount:0}});assert.equal(testRuns,1);assert.equal(runs,1);
+await consumeScheduled({...testEnv,WHATSAPP_EMERGENCY_STOP:"false"},[message(testJob)],run,()=>{},now,undefined,undefined,undefined,async()=>{testRuns++;return{processed:1,dueCount:0}});assert.equal(testRuns,1);

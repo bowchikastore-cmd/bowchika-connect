@@ -11,6 +11,7 @@ const runtime = serverBuild.entry.module as ServerBuild["entry"]["module"] & {
   withRequestPrisma: typeof withRequestPrisma;
   recordDevSchedulerProbe: typeof recordDevSchedulerProbe;
   runScheduledShopifySync: (shop:string)=>Promise<{processed:number;dueCount:number;disabled?:boolean}>;
+  runScheduledDevAutomation: (shop:string)=>Promise<{processed:number;dueCount:number}>;
 };
 
 type Bindings = SchedulerEnv & { OWNER_FEED?: { connectionString: string }; WHATSAPP_TEST_SENDING_ENABLED?:string; WHATSAPP_CAMPAIGN_SENDING_ENABLED?:string; WHATSAPP_INBOX_SENDING_ENABLED?:string; HYPERDRIVE?: { connectionString: string }; SHOPIFY_APP_URL?:string; BOWCHIKA_DEV_SHOP?:string; BOWCHIKA_DEV_PROBE_UNTIL?:string; BOWCHIKA_DEV_RELEASE?:string };
@@ -93,6 +94,9 @@ export default {
     },async()=>{
       if(!isIsolatedDev(env)||!env.HYPERDRIVE||!env.BOWCHIKA_DEV_SHOP)throw new Error("Unsafe scheduled sync environment");
       return runtime.withRequestPrisma(env.HYPERDRIVE.connectionString,()=>runtime.runScheduledShopifySync(env.BOWCHIKA_DEV_SHOP!));
+    },undefined,async()=>{
+      if(!isIsolatedDev(env)||env.WHATSAPP_EMERGENCY_STOP!=="true"||!env.HYPERDRIVE||!env.BOWCHIKA_DEV_SHOP)throw new Error("Unsafe Dev automation test environment");
+      return runtime.withRequestPrisma(env.HYPERDRIVE.connectionString,()=>runtime.runScheduledDevAutomation(env.BOWCHIKA_DEV_SHOP!));
     });
   },
 };

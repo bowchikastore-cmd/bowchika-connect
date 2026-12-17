@@ -21,7 +21,7 @@ export const loader=async({request}:LoaderFunctionArgs)=>{
     prisma.shopifyLifecycleReceipt.findMany({where:{shop:session.shop},orderBy:{receivedAt:"desc"},take:20,select:{id:true,topic:true,trigger:true,reportedStatus:true,hasTracking:true,receivedAt:true}}),
     (testAllowed||liveAllowed)?prisma.automationTestJob.findMany({where:{shop:session.shop,mode:liveAllowed?"LIVE":"TEST"},orderBy:{createdAt:"desc"},take:50,select:{id:true,workflowName:true,templateName:true,stepIndex:true,dueAt:true,status:true,reason:true,finishedAt:true}}):[],
   ]);
-  const testWindowOpen=Number(process.env.BOWCHIKA_DEV_PROBE_UNTIL??"0")>Date.now();
+  const testWindowOpen=process.env.BOWCHIKA_AUTOMATION_TEST_ENABLED==="true";
   return {templates,drafts,receipts,jobs,testAllowed,liveAllowed,testWindowOpen,selected:selected?{...selected,steps:JSON.parse(selected.stepsJson) as DraftStep[]}:null};
 };
 export const action=async({request}:ActionFunctionArgs)=>{
@@ -335,8 +335,8 @@ function TestControls({
       <p>
         {enabled ? "Enabled for new test events" : "Disabled"} ·{" "}
         {windowOpen
-          ? "Scheduler acceptance window open"
-          : "Scheduler acceptance window closed"}
+          ? "Test scheduler active"
+          : "Test scheduler paused"}
       </p>
       <small>
         Test events create durable simulation jobs. Editing or disabling the
