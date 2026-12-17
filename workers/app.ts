@@ -72,8 +72,8 @@ export default {
         console.error("connect.owner.sync.failed", /^[A-Z0-9]{1,12}$/.test(code)?code:"unknown");
       }
     }
-    if (env.BOWCHIKA_SCHEDULER_MODE === "probe" && (!isIsolatedDev(env) || !isProbeOpen(env,controller.scheduledTime) || !isProbeOpen(env,Date.now()))) return;
-    await enqueueScheduled(env,controller.scheduledTime);
+    if (env.BOWCHIKA_SCHEDULER_MODE === "probe" && !isIsolatedDev(env)) return;
+    await enqueueScheduled(env,controller.scheduledTime,isProbeOpen(env,controller.scheduledTime)&&isProbeOpen(env,Date.now()));
   },
   async queue(batch:{messages:{body:unknown;ack():void;retry(options?:{delaySeconds:number}):void}[]},env:Bindings){
     await consumeScheduled(env,batch.messages,async()=>{
