@@ -3,6 +3,7 @@ import { getWhatsAppTemplateRequirements } from "./whatsapp-shared";
 
 export const triggerOptions = [
   {value:"ORDER_CREATED",label:"Order placed"},
+  {value:"ORDER_PAID",label:"Payment confirmed"},
   {value:"TRACKING_ASSIGNED",label:"Tracking assigned"},
   {value:"OUT_FOR_DELIVERY",label:"Out for delivery"},
   {value:"DELIVERED",label:"Shipment delivered"},
@@ -38,8 +39,8 @@ const record=(v:unknown):v is Record<string,unknown>=>typeof v==="object"&&v!==n
 export function allowedSources(key:string,trigger:string):VariableSource[]{
   if(key==="image")return ["product.imageUrl"];
   // URL suffixes must be values like AWB, not arbitrary external URLs.
-  if(key.startsWith("button."))return trigger==="ORDER_CREATED"||trigger==="ORDER_CANCELLED"?["order.number"]:["shipment.trackingNumber","order.number"];
-  return (Object.keys(sampleValues) as VariableSource[]).filter(v=>v!=="product.imageUrl"&&(!v.startsWith("shipment.")||!["ORDER_CREATED","ORDER_CANCELLED"].includes(trigger)));
+  if(key.startsWith("button."))return ["ORDER_CREATED","ORDER_PAID","ORDER_CANCELLED"].includes(trigger)?["order.number"]:["shipment.trackingNumber","order.number"];
+  return (Object.keys(sampleValues) as VariableSource[]).filter(v=>v!=="product.imageUrl"&&(!v.startsWith("shipment.")||!["ORDER_CREATED","ORDER_PAID","ORDER_CANCELLED"].includes(trigger)));
 }
 export function validateWorkflow(name:unknown,trigger:unknown,value:unknown,templates:TemplateDefinition[]){
   if(typeof name!=="string"||!name.trim()||name.length>100)throw new Error("Enter a workflow name (1–100 characters).");

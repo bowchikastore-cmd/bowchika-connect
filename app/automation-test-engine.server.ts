@@ -16,7 +16,7 @@ export const devAutomationTestAllowed = (shop: string) =>
 
 function eventKey(receipt: Receipt) {
   if (!receipt.orderId || !receipt.trigger) return null;
-  const orderEvent = ["ORDER_CREATED","ORDER_CANCELLED"].includes(receipt.trigger);
+  const orderEvent = ["ORDER_CREATED","ORDER_PAID","ORDER_CANCELLED"].includes(receipt.trigger);
   const subject = orderEvent ? receipt.orderId : receipt.fulfillmentId;
   return subject ? receipt.trigger + ":" + subject : null;
 }

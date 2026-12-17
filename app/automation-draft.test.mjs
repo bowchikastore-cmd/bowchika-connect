@@ -52,3 +52,6 @@ assert.equal(indiaTime("2026-12-16T18:35:00Z"),"17/12/2026 · 00:05 IST");
 assert.equal(parseSchedule(""),null);
 assert.ok(Number.isNaN(parseSchedule("2026-02-30T00:00").getTime()));
 assert.match(messageCost("SIMULATED"),/0.00/);
+
+assert.doesNotThrow(()=>validateWorkflow("Payment confirmed","ORDER_PAID",[step],[template]));
+assert.throws(()=>validateWorkflow("Payment confirmed","ORDER_PAID",[{...step,mapping:{"body.1":"shipment.trackingNumber","body.2":"customer.firstName"}}],[template]),/Map/);

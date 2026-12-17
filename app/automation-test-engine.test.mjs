@@ -39,6 +39,14 @@ try {
   assert.equal(await prisma.automationTestJob.count({where:{shop,status:"QUEUED"}}),0);
   await captureAndPlanTestEvent(prisma,shop,event("ORDERS_CREATE",105,4));
   assert.equal(await prisma.automationTestJob.count({where:{shop}}),4,"Editing disables test workflow");
+  const paid=await prisma.automationWorkflowDraft.create({data:{shop,...data,name:"Payment received",trigger:"ORDER_PAID",stepsJson:JSON.stringify([step])}});
+  assert.equal(await setWorkflowTestMode(prisma,shop,paid.id,1,true,time),true);
+  await captureAndPlanTestEvent(prisma,shop,event("ORDERS_CREATE",106,5));
+  assert.equal(await prisma.automationTestJob.count({where:{shop,workflowId:paid.id}}),0,"An order is not proof of payment");
+  await captureAndPlanTestEvent(prisma,shop,event("ORDERS_PAID",106,6));
+  await captureAndPlanTestEvent(prisma,shop,event("ORDERS_PAID",106,7));
+  assert.equal(await prisma.automationTestJob.count({where:{shop,workflowId:paid.id}}),1,"Duplicate payment events schedule once");
+  assert.equal(await processDueTestJobs(prisma,shop,at(7)),1);
   assert.equal(await prisma.whatsAppMessage.count({where:{shop}}),0,"No provider messages");
   console.log("Passed durable test workflow scheduling, event deduplication, due-time execution, tenant isolation, cancellation, revision protection and zero-message safety.");
 } finally {
