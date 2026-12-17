@@ -448,6 +448,33 @@ try {
     });
     assert.equal(mediaMessage?.type, "IMAGE");
     assert.equal(mediaMessage?.text, "Local image caption");
+    const {readSnapshot}=await import("./inbox-read.server.ts");
+    assert.equal(await readSnapshot(prisma,shop,conversation.id,conversation.updatedAt.toISOString(),1),"stale");
+    const latest=await prisma.whatsAppConversation.findUniqueOrThrow({where:{id:conversation.id}});
+    assert.equal(latest.unreadCount,2);
+    const version=latest.updatedAt.toISOString();
+    assert.equal(await readSnapshot(prisma,"other.myshopify.com",conversation.id,version,2),"stale");
+    assert.equal(await readSnapshot(prisma,shop,conversation.id,version,2),"local");
+    assert.equal(await readSnapshot(prisma,shop,conversation.id,version,2),"stale");
+    assert.equal((await prisma.whatsAppConversation.findUniqueOrThrow({where:{id:conversation.id}})).unreadCount,0);
+  });
+
+  await check("owner feed replays preserve read state and never downgrade a delivery", async()=>{
+    const {mergeOwnerEvents}=await import("./owner-feed.server.ts");
+    const at=new Date();
+    const mid="wamid.fixture."+randomUUID();
+    const incoming={kind:"message",mid:mid+".in",type:"TEXT",direction:"INBOUND",text:"test",status:"RECEIVED",at};
+    const outgoing={...incoming,mid,direction:"OUTBOUND",status:"SENT"};
+    const receipt={kind:"receipt",mid,at,status:"READ"};
+    const run=rows=>prisma.$transaction(tx=>mergeOwnerEvents(tx,shop,recipient,rows));
+    await run([incoming,outgoing,receipt]);
+    const get=()=>prisma.whatsAppConversation.findUniqueOrThrow({where:{shop_phoneNumber:{shop,phoneNumber:recipient}}});
+    assert.equal((await get()).unreadCount,1);
+    await prisma.whatsAppConversation.update({where:{id:(await get()).id},data:{unreadCount:0}});
+    await run([incoming,outgoing,receipt,{...receipt,status:"DELIVERED"}]);
+    assert.equal((await get()).unreadCount,0);
+    assert.equal((await prisma.whatsAppMessage.findUniqueOrThrow({where:{shop_whatsappMessageId:{shop,whatsappMessageId:mid}}})).status,"READ");
+    assert.equal(await prisma.whatsAppMessageStatusEvent.count({where:{shop,whatsappMessageId:mid}}),2);
   });
 
   await check("spaced opt-out keyword creates phone suppression and revokes local campaign eligibility", async () => {
@@ -524,6 +551,18 @@ try {
       });
       assert.equal(response.status, 200);
     }
+    const pricedDelivery={id:deliveredId,status:"delivered",recipient_id:"919000000000",
+      timestamp:String(Date.parse("2026-12-16T00:00:00Z")/1000),pricing:{type:"regular",category:"marketing"}};
+    for(let i=0;i<2;i++)assert.equal((await sendEvent({statuses:[pricedDelivery]})).status,200);
+    const costs=await prisma.whatsAppDeliveryPrice.findMany({where:{shop,whatsappMessageId:deliveredId}});
+    assert.equal(costs.length,1);
+    assert.equal(costs[0].units,8631);
+    const {dashboardSpend}=await import("./campaign-report.server.ts");
+    const start=new Date("2026-12-16T00:00:00Z");
+    const end=new Date("2026-12-16T23:59:59Z");
+    const summary=await dashboardSpend(shop,start,start,end,start,end);
+    assert.equal(summary.length,3);
+    for(const row of summary)assert.match(row.amount,/0.86/);
     const duplicateRead = await sendEvent({
       statuses: [{ id: deliveredId, status: "read", timestamp }],
     });
@@ -769,10 +808,64 @@ try {
     }
   });
 
+  await check("campaign worker finalizes recovered recipients without resending or starving due campaigns", async () => {
+    const originalFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls += 1;
+      throw new Error("This recovery test must not call the provider");
+    };
+    const old = new Date(Date.now() - 60 * 60 * 1000);
+    const future = new Date(Date.now() + 60 * 60 * 1000);
+    const createCampaign = (name, recipientStatus, recipientFields = {}, campaignFields = {}) =>
+      prisma.whatsAppCampaign.create({
+        data: {
+          shop, name, templateId: "local-test-template", templateName: "local_test",
+          templateLanguage: "en_US", templateComponents: "[]", audienceCount: 1,
+          status: "SENDING", createdAt: old,
+          ...campaignFields,
+          recipients: { create: { shop, phoneNumber: recipient, status: recipientStatus, ...recipientFields } },
+        },
+        include: { recipients: true },
+      });
+    try {
+      await prisma.whatsAppDeliverySettings.upsert({
+        where: { shop },
+        create: { shop, masterEnabled: true, campaignEnabled: true, inboxEnabled: false },
+        update: { masterEnabled: true, campaignEnabled: true, inboxEnabled: false },
+      });
+      // Three delayed retries used to fill all three campaign slots.
+      for (let i = 0; i < 3; i++) {
+        await createCampaign("Delayed retry " + i, "QUEUED", { nextAttemptAt: future }, { createdAt: new Date(old.getTime() - 1000 * (i + 1)) });
+      }
+      const recovered = await createCampaign("Interrupted send", "PROCESSING", { attempts: 1, updatedAt: old });
+      const terminal = await createCampaign("Last recipient already sent", "SENT");
+      const scheduled = await createCampaign("Not due", "QUEUED", {}, { status: "SCHEDULED", scheduledAt: future });
+      const response = await campaignWorkerAction({
+        request: new Request("https://local.test/api/campaign-worker", {
+          method: "POST", headers: { Authorization: "Bearer " + process.env.CAMPAIGN_WORKER_SECRET },
+        }),
+      });
+      assert.equal(response.status, 200);
+      assert.equal((await response.json()).ok, true);
+      assert.equal((await prisma.whatsAppCampaign.findUniqueOrThrow({ where: { id: recovered.id } })).status, "NEEDS_REVIEW");
+      assert.equal((await prisma.whatsAppCampaignRecipient.findUniqueOrThrow({ where: { id: recovered.recipients[0].id } })).status, "NEEDS_REVIEW");
+      assert.equal((await prisma.whatsAppCampaign.findUniqueOrThrow({ where: { id: terminal.id } })).status, "COMPLETED");
+      assert.equal((await prisma.whatsAppCampaign.findUniqueOrThrow({ where: { id: scheduled.id } })).status, "SCHEDULED");
+      assert.equal(await prisma.whatsAppCampaignRecipient.count({ where: { shop, status: "QUEUED" } }), 4);
+      assert.equal(calls, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+      await prisma.whatsAppCampaign.deleteMany({ where: { shop } });
+      await prisma.whatsAppDeliverySettings.deleteMany({ where: { shop } });
+    }
+  });
+
   assert.equal(process.env.WHATSAPP_TEST_SENDING_ENABLED, "false");
   assert.equal(process.env.WHATSAPP_LIVE_SENDING_ENABLED, "false");
   console.log(`Passed ${checked.length} safe local WhatsApp checks; no Meta message send was attempted.`);
 } finally {
+  await prisma.whatsAppDeliveryPrice.deleteMany({where:{shop}});
   await prisma.whatsAppMessageStatusEvent.deleteMany({ where: { shop } });
   await prisma.whatsAppWebhookVerification.deleteMany({ where: { shop } });
   await prisma.whatsAppConversation.deleteMany({ where: { shop } });

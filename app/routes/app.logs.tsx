@@ -1,5 +1,10 @@
-import { Form, Link, useLoaderData, useNavigation, useRevalidator } from "react-router";
-import { useEffect } from "react";
+import {indiaTime} from "../india-time";
+import {useVisibleRefresh} from "../use-visible-refresh";
+import { campaignReports } from "../campaign-report.server";
+import { messageCost } from "../meta-cost";
+import {refreshOwnerFeed} from "../owner-feed.server";
+import { Form, Link, useLoaderData, useNavigation } from "react-router";
+
 import type { LoaderFunctionArgs } from "react-router";
 import { authenticate } from "../shopify.server";
 import prisma from "../db.server";
@@ -25,8 +30,11 @@ type LogRow = {
 
 export const loader = async ({request}:LoaderFunctionArgs) => {
   const {session}=await authenticate.admin(request);
+  await refreshOwnerFeed(session.shop).catch(()=>console.warn("connect.owner.sync.delayed"));
   const url=new URL(request.url);
-  const source=url.searchParams.get("source")==="messages"?"messages":"campaign";
+  const view=url.searchParams.get("source");
+  const source=view==="messages"?"messages":view==="campaign"?"campaign":"summary";
+  const campaignId=(url.searchParams.get("campaignId")??"").slice(0,128);
   const search=(url.searchParams.get("q")??"").trim().slice(0,120);
   const statusFilter=(url.searchParams.get("status")??"").toUpperCase().slice(0,40);
   const fromRaw=url.searchParams.get("from")??"";
@@ -39,9 +47,26 @@ export const loader = async ({request}:LoaderFunctionArgs) => {
   const dates={...(from?{gte:from}:{}),...(to?{lte:to}:{})};
   const match={contains:search,...(process.env.DATABASE_URL?.startsWith("postgres")?{mode:"insensitive" as const}:{})};
   let rows:LogRow[]=[];
+  let summaries: Array<{id:string;name:string;templateName:string;status:string;createdAt:string;scheduledAt:string|null;audience:number;delivered:number;read:number;failed:number;pending:number;sent:number;spend:string;other:number}> = [];
+  let summaryNextUrl: string|null = null;
+  if(source==="summary"){
+    const campaigns=await prisma.whatsAppCampaign.findMany({where:{shop:session.shop,createdAt:dates,...(search?{OR:[{name:match},{templateName:match}]}:{}),...(cursor?{AND:[{OR:[{createdAt:{lt:cursor}},{createdAt:cursor,id:{lt:beforeId}}]}]}:{})},orderBy:[{createdAt:"desc"},{id:"desc"}],take:26,select:{id:true,name:true,templateName:true,status:true,createdAt:true,scheduledAt:true}});
+    const page=campaigns.slice(0,25);
+    const reports=await campaignReports(session.shop,page.map(c=>c.id));
+    summaries=page.map(c=>{
+      const {counts:m,sent,spend,delivered}=reports.get(c.id)!;
+      const audience=Object.values(m).reduce((a,b)=>a+b,0);
+      const failed=m.FAILED??0;
+      const pending=(m.QUEUED??0)+(m.PROCESSING??0)+(m.PENDING??0)+(m.SENT??0);
+      return {...c,createdAt:c.createdAt.toISOString(),scheduledAt:c.scheduledAt?.toISOString()??null,
+        audience,sent,spend,delivered,read:m.READ??0,failed,pending,other:audience-delivered-failed-pending};
+    });
+    const last=page[page.length-1];
+    if(campaigns.length>25&&last){const q=new URLSearchParams({q:search,from:fromRaw,to:toRaw,before:last.createdAt.toISOString(),beforeId:last.id});summaryNextUrl="/app/logs?"+q.toString();}
+  }
   if(source==="campaign"){
     const recipients=await prisma.whatsAppCampaignRecipient.findMany({
-      where:{shop:session.shop,...(statusFilter?{status:statusFilter}:{}),queuedAt:dates,
+      where:{shop:session.shop,...(campaignId?{campaignId}:{}),...(statusFilter?{status:statusFilter}:{}),queuedAt:dates,
         AND:[
           ...(cursor?[{OR:[{queuedAt:{lt:cursor}},{queuedAt:cursor,id:{lt:beforeId}}]}]:[]),
           ...(search?[{OR:[{phoneNumber:match},{customerName:match},{whatsappMessageId:match},{error:match},{campaign:{name:match}},{campaign:{templateName:match}}]}]:[]),
@@ -50,7 +75,7 @@ export const loader = async ({request}:LoaderFunctionArgs) => {
       select:{id:true,phoneNumber:true,customerName:true,status:true,whatsappMessageId:true,error:true,queuedAt:true,sentAt:true,deliveredAt:true,readAt:true,failedAt:true,campaign:{select:{name:true,templateName:true}}},
     });
     rows=recipients.map(r=>({id:r.id,providerMessageId:r.whatsappMessageId??"",recipientPhone:r.phoneNumber,customerName:r.customerName,campaignName:r.campaign.name,templateName:r.campaign.templateName,type:"TEMPLATE",text:"",status:r.status,error:r.error??(r.status==="FAILED"?"Historical failure: provider reason was not recorded.":null),createdAt:r.queuedAt,sentAt:r.sentAt,deliveredAt:r.deliveredAt,readAt:r.readAt,failedAt:r.failedAt}));
-  }else{
+  }else if(source==="messages"){
     const messages=await prisma.whatsAppMessage.findMany({
       where:{shop:session.shop,direction:"OUTBOUND",conversation:{isDemo:false},...(statusFilter?{status:statusFilter}:{}),createdAt:dates,
         AND:[
@@ -80,46 +105,61 @@ export const loader = async ({request}:LoaderFunctionArgs) => {
   const hasMore=rows.length>50;
   rows=rows.slice(0,50);
   const last=rows[rows.length-1];
-  const params=new URLSearchParams({source,q:search,status:statusFilter,from:fromRaw,to:toRaw});
+  const params=new URLSearchParams({source,q:search,status:statusFilter,from:fromRaw,to:toRaw,...(campaignId?{campaignId}:{})});
   const latestUrl="/app/logs?"+params.toString();
   if(last){params.set("before",last.createdAt.toISOString());params.set("beforeId",last.id);}
-  return {filters:{source,q:search,status:statusFilter,from:fromRaw,to:toRaw},rows:rows.map(r=>({...r,createdAt:r.createdAt.toISOString(),sentAt:r.sentAt?.toISOString()??null,deliveredAt:r.deliveredAt?.toISOString()??null,readAt:r.readAt?.toISOString()??null,failedAt:r.failedAt?.toISOString()??null})),totalRows:rows.length,latestUrl,nextUrl:hasMore?"/app/logs?"+params.toString():null,olderPage:Boolean(cursor)};
+  const ids=rows.map(r=>r.providerMessageId).filter(Boolean);
+  const prices=ids.length?await prisma.whatsAppDeliveryPrice.findMany({
+    where:{shop:session.shop,whatsappMessageId:{in:ids}},select:{whatsappMessageId:true,category:true,units:true}
+  }):[];
+  const byId=new Map(prices.map(p=>[p.whatsappMessageId,p]));
+  const detail=source==="campaign"&&campaignId?(await campaignReports(session.shop,[campaignId])).get(campaignId):null;
+  return {detail,filters:{source,q:search,status:statusFilter,from:fromRaw,to:toRaw,campaignId},summaries,summaryNextUrl,rows:rows.map(r=>({...r,cost:messageCost(r.status,byId.get(r.providerMessageId)),createdAt:r.createdAt.toISOString(),sentAt:r.sentAt?.toISOString()??null,deliveredAt:r.deliveredAt?.toISOString()??null,readAt:r.readAt?.toISOString()??null,failedAt:r.failedAt?.toISOString()??null})),totalRows:rows.length,latestUrl,nextUrl:hasMore?"/app/logs?"+params.toString():null,olderPage:Boolean(cursor)};
 };
 
 const localDateTime = (value: string | null) =>
-  value ? new Date(value).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }) : "—";
+  indiaTime(value);
 
 export default function MessageLogsPage() {
   const data = useLoaderData<typeof loader>();
   const navigation = useNavigation();
-  const revalidator = useRevalidator();
-
-  useEffect(() => {
-    if (revalidator.state !== "idle" || data.olderPage) return;
-    const refreshWhenVisible = () => {
-      if (document.visibilityState === "visible" && revalidator.state === "idle") {
-        void revalidator.revalidate();
-      }
-    };
-    const interval = window.setInterval(refreshWhenVisible, 20_000);
-    document.addEventListener("visibilitychange", refreshWhenVisible);
-    return () => {
-      window.clearInterval(interval);
-      document.removeEventListener("visibilitychange", refreshWhenVisible);
-    };
-  }, [revalidator, data.olderPage]);
-
+  useVisibleRefresh(!data.olderPage);
+  if(data.filters.source==="summary") return (
+    <s-page inlineSize="large" heading="Message Logs">
+      <section className="bc-log-workspace">
+        <header><h1 style={{margin:"0 0 6px"}}>Message Logs</h1><p style={{color:"var(--bc-muted)"}}>Campaign performance and delivery history. Open a campaign to inspect every recipient.</p></header>
+        <nav style={{display:"flex",gap:12,flexWrap:"wrap"}} aria-label="Message log views"><strong>Campaigns</strong><Link to="/app/logs?source=messages">All outbound attempts</Link></nav>
+        <Form key={data.latestUrl} method="get" className="bc-log-controls"><label>Campaign or template<input name="q" type="search" defaultValue={data.filters.q} placeholder="Search campaigns"/></label><label>From<input name="from" type="date" defaultValue={data.filters.from}/></label><label>To<input name="to" type="date" defaultValue={data.filters.to}/></label><button className="bc-button bc-button-primary" type="submit">Apply filters</button><Link to="/app/logs" className="bc-button">Clear</Link></Form>
+        {data.summaries.map(c=><article className="bc-log-card" key={c.id}>
+          <div className="bc-log-card-title"><h2 style={{fontSize:16,margin:"0 0 6px"}}><Link to={"/app/logs?source=campaign&campaignId="+encodeURIComponent(c.id)}>{c.name}</Link></h2><small style={{color:"var(--bc-muted)"}}>{c.templateName} · {localDateTime(c.createdAt)} · {c.status}</small>{c.scheduledAt&&<div><small>Scheduled {localDateTime(c.scheduledAt)}</small></div>}</div>
+          <div className="bc-log-card-metrics">{[{label:"Audience",value:c.audience},{label:"Sent",value:c.sent},{label:"Est. spend",value:c.spend},{label:"Delivered",value:c.delivered,color:"var(--bc-success)"},{label:"Read",value:c.read},{label:"Failed",value:c.failed,color:"var(--bc-danger)"},{label:"Pending / sent",value:c.pending}].map(m=><div key={m.label} className="bc-log-metric"><strong style={{color:m.color}}>{typeof m.value==="number"?m.value.toLocaleString("en-IN"):m.value}</strong><small>{m.label}</small></div>)}</div>
+          <div style={{flexBasis:"100%",display:"flex",justifyContent:"space-between",gap:8,flexWrap:"wrap",fontSize:12,color:"var(--bc-muted)"}}><span>Delivered includes read. Other outcomes: {c.other}.</span><Link to={"/app/logs?source=campaign&campaignId="+encodeURIComponent(c.id)}>View recipients →</Link></div>
+        </article>)}
+        {!data.summaries.length&&<p>No campaigns match these filters.</p>}
+        <div style={{display:"flex",justifyContent:"flex-end",gap:10}}>{data.olderPage&&<Link to={"/app/logs?"+new URLSearchParams({q:data.filters.q,from:data.filters.from,to:data.filters.to}).toString()}>Newest campaigns</Link>}{data.summaryNextUrl&&<Link to={data.summaryNextUrl}>Older campaigns</Link>}</div>
+      </section>
+    </s-page>
+  );
   const cell = { padding: 10, borderTop: "1px solid var(--bc-border)", verticalAlign: "top" } as const;
   const muted = { color: "var(--bc-muted)", fontSize: 12 } as const;
   return (
-    <s-page heading="WhatsApp Message Logs">
-      <section style={{ display: "grid", gap: 16, maxWidth: 1400, margin: "0 auto" }}>
+    <s-page inlineSize="large" heading="WhatsApp Message Logs">
+      <section className="bc-log-workspace">
         <header>
           <h1 style={{ margin: "0 0 6px" }}>WhatsApp Message Logs</h1>
           <p style={muted}>Provider message IDs and delivery/read updates received through the connected Meta WhatsApp Cloud API.</p>
         </header>
-        <Form method="get" style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "end", padding: 14, border: "1px solid var(--bc-border)", borderRadius: 10, background: "var(--bc-surface)" }}>
-          <label style={{display:"grid",gap:5,fontSize:13}}>View<select name="source" defaultValue={data.filters.source}><option value="campaign">Campaign recipients</option><option value="messages">All outbound messages / attempts</option></select></label>
+        <nav><Link to="/app/logs">← Campaigns</Link></nav>
+        {data.detail&&<section className="bc-spend" aria-label="Full campaign totals">
+          <strong>Full campaign</strong><span>Sent {data.detail.sent}</span>
+          <span>Delivered {data.detail.delivered}</span><span>Read {data.detail.counts.READ??0}</span>
+          <span>Failed {data.detail.counts.FAILED??0}</span><span>Billable {data.detail.paid}</span>
+          <strong>Est. spend {data.detail.spend}</strong>
+        </section>}
+        <small>Estimated Meta costs use India base rates before taxes. Unpriced messages are excluded from spend.</small>
+        <Form key={data.latestUrl} method="get" className="bc-log-controls">
+          {data.filters.campaignId&&<input type="hidden" name="campaignId" value={data.filters.campaignId}/> }
+          <label style={{display:"grid",gap:5,fontSize:13}}>View<select name="source" defaultValue={data.filters.source}><option value="campaign">Campaign recipients</option>{!data.filters.campaignId&&<option value="messages">All outbound messages / attempts</option>}</select></label>
           <label style={{ display: "grid", gap: 5, fontSize: 13 }}>Search
             <input type="search" name="q" defaultValue={data.filters.q} placeholder="Phone, campaign, text or message ID" />
           </label>
@@ -132,25 +172,24 @@ export default function MessageLogsPage() {
           <label style={{ display: "grid", gap: 5, fontSize: 13 }}>From<input type="date" name="from" defaultValue={data.filters.from} /></label>
           <label style={{ display: "grid", gap: 5, fontSize: 13 }}>To<input type="date" name="to" defaultValue={data.filters.to} /></label>
           <button className="bc-button bc-button-primary" type="submit" disabled={navigation.state !== "idle"}>{navigation.state === "idle" ? "Apply filters" : "Applying…"}</button>
-          <Link to="/app/logs" className="bc-button" style={{ textDecoration: "none" }}>Clear</Link>
+          <Link to={"/app/logs?"+new URLSearchParams({source:data.filters.source,...(data.filters.campaignId?{campaignId:data.filters.campaignId}:{})}).toString()} className="bc-button" style={{ textDecoration: "none" }}>Clear</Link>
         </Form>
         <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
           <strong>{data.totalRows.toLocaleString("en-IN")} records on this page</strong>
           <span style={muted}>Filtered in the database. 50 records per page; the latest page refreshes automatically. Campaign recipients show queue status; outbound messages show individual attempts and message bodies.</span>
         </div>
         <div style={{ overflowX: "auto", border: "1px solid var(--bc-border)", borderRadius: 10, background: "var(--bc-surface)" }}>
-          <table style={{ width: "100%", minWidth: 1280, borderCollapse: "collapse" }}>
-            <thead><tr>{["Time / recipient","Message / campaign","Provider message ID","Status","Sent","Delivered","Read","Failure"].map(label => <th key={label} style={{ padding: 10, textAlign: "left", background: "var(--bc-surface-muted)" }}>{label}</th>)}</tr></thead>
+          <table style={{ width: "100%", minWidth: 840, borderCollapse: "collapse" }}>
+            <thead><tr>{["Time / recipient","Message / campaign","Status","Sent","Delivered","Read","Est. cost","Failure"].map(label => <th key={label} style={{ padding: 10, textAlign: "left", background: "var(--bc-surface-muted)" }}>{label}</th>)}</tr></thead>
             <tbody>
               {data.rows.map(row => (
                 <tr key={row.id}>
                   <td style={cell}><strong>{row.customerName || row.recipientPhone}</strong><div style={muted}>{row.recipientPhone}</div><div style={muted}>{localDateTime(row.createdAt)}</div></td>
                   <td style={{ ...cell, maxWidth: 340 }}><strong>{row.campaignName || "Inbox message"}</strong><div style={muted}>{row.templateName || row.type}</div><div style={{ fontSize: 12, overflowWrap: "anywhere", whiteSpace: "pre-wrap" }}>{row.text || "Campaign send attempt; message body is available in the conversation history."}</div></td>
-                  <td style={{ ...cell, maxWidth: 220, overflowWrap: "anywhere" }}>{row.providerMessageId || "No provider ID returned"}</td>
-                  <td style={cell}><strong>{row.status}</strong></td>
+                  <td style={cell}><strong>{row.status}</strong><details style={{...muted,maxWidth:220,overflowWrap:"anywhere"}}><summary>Provider details</summary>{row.providerMessageId||"No provider ID returned"}</details></td>
                   <td style={cell}>{localDateTime(row.sentAt)}</td>
                   <td style={cell}>{localDateTime(row.deliveredAt)}</td>
-                  <td style={cell}>{localDateTime(row.readAt)}</td>
+                  <td style={cell}>{localDateTime(row.readAt)}</td><td style={cell}>{row.cost}</td>
                   <td style={{ ...cell, maxWidth: 260, color: row.error ? "var(--bc-danger)" : "var(--bc-muted)" }}>{row.error || (row.failedAt ? localDateTime(row.failedAt) : "—")}</td>
                 </tr>
               ))}

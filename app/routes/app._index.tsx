@@ -1,3 +1,8 @@
+import { magneticMove, resetMotion, velocityTilt } from "../ui-motion";
+import {indiaTime} from "../india-time";
+import { getWhatsAppDeliverySettings } from "../whatsapp.server";
+import { dashboardSpend,campaignReports } from "../campaign-report.server";
+import {refreshOwnerFeed} from "../owner-feed.server";
 import type { HeadersFunction, LoaderFunctionArgs } from "react-router";
 import { Form, Link, useLoaderData, useRouteError } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
@@ -36,19 +41,13 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const to = parseLocalDate(toRaw, true) ?? now;
   const range = { gte: from, lte: to };
   const shop = session.shop;
+  await refreshOwnerFeed(shop).catch(()=>console.warn("connect.owner.sync.delayed"));
 
   const [
-    customerCount,
-    optedInCustomerCount,
+    customerGroups,
     orderCount,
-    campaignCount,
-    scheduledCampaignCount,
-    activeCampaignCount,
-    outboundMessageCount,
-    sentMessageCount,
-    deliveredMessageCount,
-    readMessageCount,
-    failedMessageCount,
+    campaignGroups,
+    messageGroups,
     conversationCount,
     unreadConversationCount,
     unreadTotal,
@@ -58,17 +57,11 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     recentCampaigns,
     recentMessages,
   ] = await Promise.all([
-    prisma.shopifyCustomerMirror.count({ where: { shop } }),
-    prisma.shopifyCustomerMirror.count({ where: { shop, whatsappOptIn: true } }),
+    // Group in PostgreSQL rather than creating a separate Prisma request per card.
+    prisma.shopifyCustomerMirror.groupBy({ by:["whatsappOptIn"], where:{shop}, _count:{_all:true} }),
     prisma.shopifyOrderMirror.count({ where: { shop } }),
-    prisma.whatsAppCampaign.count({ where: { shop, createdAt: range } }),
-    prisma.whatsAppCampaign.count({ where: { shop, createdAt: range, status: "SCHEDULED" } }),
-    prisma.whatsAppCampaign.count({ where: { shop, createdAt: range, status: { in: ["QUEUED", "SENDING", "PAUSED"] } } }),
-    prisma.whatsAppMessage.count({ where: { shop, direction: "OUTBOUND", createdAt: range } }),
-    prisma.whatsAppMessage.count({ where: { shop, direction: "OUTBOUND", createdAt: range, status: { in: ["SENT", "DELIVERED", "READ"] } } }),
-    prisma.whatsAppMessage.count({ where: { shop, direction: "OUTBOUND", createdAt: range, status: { in: ["DELIVERED", "READ"] } } }),
-    prisma.whatsAppMessage.count({ where: { shop, direction: "OUTBOUND", createdAt: range, status: "READ" } }),
-    prisma.whatsAppMessage.count({ where: { shop, direction: "OUTBOUND", createdAt: range, status: "FAILED" } }),
+    prisma.whatsAppCampaign.groupBy({ by:["status"], where:{shop,createdAt:range}, _count:{_all:true} }),
+    prisma.whatsAppMessage.groupBy({ by:["status"], where:{shop,direction:"OUTBOUND",createdAt:range}, _count:{_all:true} }),
     prisma.whatsAppConversation.count({ where: { shop, isDemo: false } }),
     prisma.whatsAppConversation.count({ where: { shop, isDemo: false, unreadCount: { gt: 0 } } }),
     prisma.whatsAppConversation.aggregate({ where: { shop, isDemo: false }, _sum: { unreadCount: true } }),
@@ -82,7 +75,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       where: { shop },
       orderBy: { updatedAt: "desc" },
       take: 6,
-      include: { recipients: { select: { status: true } } },
+      select: { id:true,name:true,status:true,audienceCount:true,scheduledAt:true },
     }),
     prisma.whatsAppMessage.findMany({
       where: { shop, direction: "OUTBOUND", createdAt: range, conversation: { isDemo: false } },
@@ -100,6 +93,19 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     }),
   ]);
 
+  const customerCount = customerGroups.reduce((n, group) => n + group._count._all, 0);
+  const optedInCustomerCount = customerGroups.find(group => group.whatsappOptIn)?._count._all ?? 0;
+  const countStatuses = (groups: {status:string;_count:{_all:number}}[], statuses?: string[]) =>
+    groups.reduce((n, group) => n + (!statuses || statuses.includes(group.status) ? group._count._all : 0), 0);
+  const campaignCount = countStatuses(campaignGroups);
+  const scheduledCampaignCount = countStatuses(campaignGroups, ["SCHEDULED"]);
+  const activeCampaignCount = countStatuses(campaignGroups, ["QUEUED", "SENDING", "PAUSED"]);
+  const outboundMessageCount = countStatuses(messageGroups);
+  const sentMessageCount = countStatuses(messageGroups, ["SENT", "DELIVERED", "READ"]);
+  const deliveredMessageCount = countStatuses(messageGroups, ["DELIVERED", "READ"]);
+  const readMessageCount = countStatuses(messageGroups, ["READ"]);
+  const failedMessageCount = countStatuses(messageGroups, ["FAILED"]);
+
   const configuredPhoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID?.trim() ?? "";
   const webhookVerified = Boolean(
     webhookVerification &&
@@ -107,7 +113,15 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     webhookVerification.phoneNumberId === configuredPhoneNumberId
   );
 
+  const today=formatDateInput(now);
+  const startMonth=today.slice(0,7)+"-01";
+  const [spend, reports, delivery]=await Promise.all([
+    dashboardSpend(shop,parseLocalDate(today)!,parseLocalDate(startMonth)!,now,from,to),
+    campaignReports(shop,recentCampaigns.map(c=>c.id)),
+    getWhatsAppDeliverySettings(prisma,shop),
+  ]);
   return {
+    spend,
     shop,
     from: formatDateInput(from),
     to: formatDateInput(to),
@@ -128,8 +142,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     approvedTemplateCount,
     webhookVerified,
     webhookVerifiedAt: webhookVerified ? webhookVerification?.verifiedAt.toISOString() ?? null : null,
-    campaignSendingEnabled: process.env.WHATSAPP_CAMPAIGN_SENDING_ENABLED === "true",
-    inboxSendingEnabled: process.env.WHATSAPP_INBOX_SENDING_ENABLED === "true",
+    campaignSendingEnabled: delivery.campaign,
+    inboxSendingEnabled: delivery.inbox,
     syncJob: syncJob ? {
       status: syncJob.status,
       customersProcessed: syncJob.customersProcessed,
@@ -143,10 +157,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       status: campaign.status,
       audienceCount: campaign.audienceCount,
       scheduledAt: campaign.scheduledAt?.toISOString() ?? null,
-      counts: campaign.recipients.reduce((result, recipient) => {
-        result[recipient.status] = (result[recipient.status] ?? 0) + 1;
-        return result;
-      }, {} as Record<string, number>),
+      ...reports.get(campaign.id)!,
     })),
     recentMessages: recentMessages.map((message) => ({
       id: message.id,
@@ -182,14 +193,14 @@ export default function Dashboard() {
   ];
   const syncReady = data.syncJob?.status === "COMPLETED" && Boolean(data.syncJob.completedAt);
   const healthItems = [
-    { label: "Shopify customer and order sync", detail: data.syncJob?.completedAt ? "Last complete " + new Date(data.syncJob.completedAt).toLocaleString("en-IN") : "Initial sync not completed", state: syncReady ? "ready" : data.syncJob?.status === "RUNNING" ? "working" : "attention" },
+    { label: "Shopify customer and order sync", detail: data.syncJob?.completedAt ? "Last complete " + indiaTime(data.syncJob.completedAt) : "Initial sync not completed", state: syncReady ? "ready" : data.syncJob?.status === "RUNNING" ? "working" : "attention" },
     { label: "Meta webhook", detail: data.webhookVerified ? "Verified for the configured WhatsApp number" : "Not verified or configured number does not match", state: data.webhookVerified ? "ready" : "attention" },
     { label: "Campaign sending", detail: data.campaignSendingEnabled ? "Enabled" : "Safely disabled", state: data.campaignSendingEnabled ? "ready" : "off" },
     { label: "Inbox sending", detail: data.inboxSendingEnabled ? "Enabled" : "Safely disabled", state: data.inboxSendingEnabled ? "ready" : "off" },
   ];
 
   return (
-    <s-page heading="Bowchika Connect Dashboard">
+    <s-page inlineSize="large" heading="Bowchika Connect Dashboard">
       <div className="bc-dashboard">
         <header className="bc-dashboard-hero">
           <div>
@@ -199,11 +210,16 @@ export default function Dashboard() {
           </div>
           <div className="bc-dashboard-hero-actions">
             <span className="bc-dashboard-live"><span /> Live database</span>
-            <Link className="bc-button bc-button-primary" to="/app/campaigns">Open campaign center</Link>
+            <Link className="bc-button bc-button-primary bc-magnetic" to="/app/campaigns" onPointerMove={magneticMove} onPointerLeave={resetMotion}><span>Open campaign center</span></Link>
           </div>
         </header>
 
-        <Form method="get" className="bc-dashboard-toolbar">
+        <section className="bc-spend" aria-label="Estimated Meta spend">
+          <div><strong>Estimated Meta spend</strong><small>India · base rates before taxes · IST</small></div>
+          {data.spend.map(item=><div key={item.period}><small>{item.period}</small><strong>{item.amount}</strong></div>)}
+          <Link to="/app/logs?source=messages">Message costs →</Link>
+        </section>
+        <Form key={data.from+data.to} method="get" className="bc-dashboard-toolbar">
           <div className="bc-dashboard-toolbar-label">
             <strong>Reporting period</strong>
             <span>Campaign and message activity · India Standard Time</span>
@@ -221,7 +237,9 @@ export default function Dashboard() {
           {metrics.map((metric, index) => (
             <article
               key={metric.label}
-              className="bc-dashboard-metric"
+              className="bc-dashboard-metric bc-velocity-tilt"
+              onPointerMove={velocityTilt}
+              onPointerLeave={resetMotion}
               data-tone={metric.tone}
               style={{ animationDelay: (index * 45) + "ms" }}
             >
@@ -314,9 +332,9 @@ export default function Dashboard() {
                 {data.recentCampaigns.map((campaign) => (
                   <div className="bc-dashboard-activity-item" key={campaign.id}>
                     <div className="bc-dashboard-activity-copy">
-                      <strong>{campaign.name}</strong>
-                      <span>{campaign.audienceCount.toLocaleString("en-IN")} recipients · {campaign.scheduledAt ? new Date(campaign.scheduledAt).toLocaleString("en-IN") : "Immediate"}</span>
-                      <small>{Object.entries(campaign.counts).map(([status, count]) => status + ": " + count).join(" · ") || "No recipient records"}</small>
+                      <Link to={"/app/logs?source=campaign&campaignId="+encodeURIComponent(campaign.id)}><strong>{campaign.name}</strong></Link>
+                      <span>{campaign.audienceCount.toLocaleString("en-IN")} recipients · {campaign.scheduledAt ? indiaTime(campaign.scheduledAt) : "Immediate"}</span>
+                      <small>Est. spend {campaign.spend} · {Object.entries(campaign.counts).map(([status, count]) => status + ": " + count).join(" · ") || "No recipient records"}</small>
                     </div>
                     <span className="bc-dashboard-status" data-status={campaign.status}>{campaign.status}</span>
                   </div>
@@ -338,7 +356,7 @@ export default function Dashboard() {
                   <div className="bc-dashboard-activity-item" key={message.id}>
                     <div className="bc-dashboard-activity-copy">
                       <strong>{message.customerName || message.phoneNumber}</strong>
-                      <span>{message.phoneNumber} · {message.type} · {new Date(message.createdAt).toLocaleString("en-IN")}</span>
+                      <span>{message.phoneNumber} · {message.type} · {indiaTime(message.createdAt)}</span>
                       <small>{message.text.slice(0, 140)}{message.text.length > 140 ? "…" : ""}</small>
                     </div>
                     <span className="bc-dashboard-status" data-status={message.status}>{message.status}</span>

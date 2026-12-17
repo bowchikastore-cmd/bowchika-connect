@@ -1,3 +1,9 @@
+import {indiaTime} from "../india-time";
+import {useVisibleRefresh} from "../use-visible-refresh";
+import { MessagePreview } from "../MessagePreview";
+import { inputMap } from "../composer";
+import {refreshOwnerFeed} from "../owner-feed.server";
+import {readSnapshot} from "../inbox-read.server";
 import { useEffect, useRef, useState } from "react";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import {
@@ -53,9 +59,12 @@ const formText = (formData: FormData, key: string) =>
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const { session } = await authenticate.admin(request);
+  const syncDelayed=await refreshOwnerFeed(session.shop).then(()=>false,()=>true);
   const url=new URL(request.url);
   const selectedId=url.searchParams.get("conversation");
   const conversationSearch=(url.searchParams.get("q")??"").trim().slice(0,120);
+  const conversationPage=Math.min(1000,Math.max(1,Math.floor(Number(url.searchParams.get("page"))||1)));
+  const pageSize=30;
   const beforeRaw=url.searchParams.get("before")??"";
   const beforeId=(url.searchParams.get("beforeId")??"").slice(0,128);
   const before=beforeRaw?new Date(beforeRaw):null;
@@ -64,8 +73,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const [conversations, approvedTemplates] = await Promise.all([
     prisma.whatsAppConversation.findMany({
       where: { shop: session.shop, isDemo: false, ...(conversationSearch?{OR:[{customerName:match},{phoneNumber:match}]}:{}) },
-      orderBy: { lastMessageAt: "desc" },
-      take: 100,
+      orderBy: [{ lastMessageAt: "desc" }, { id: "desc" }],
+      skip:(conversationPage-1)*pageSize,
+      take: pageSize+1,
       select: {
         id: true,
         phoneNumber: true,
@@ -73,6 +83,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         lastMessageAt: true,
         lastInboundAt: true,
         unreadCount: true,
+        updatedAt: true,
       },
     }),
     prisma.approvedWhatsAppTemplate.findMany({
@@ -87,10 +98,12 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       },
     }),
   ]);
+  const hasMoreConversations=conversations.length>pageSize;
+  if(hasMoreConversations)conversations.pop();
   const selectedConversation =
     conversations.find((conversation) => conversation.id === selectedId) ??
-    (selectedId ? await prisma.whatsAppConversation.findFirst({where:{id:selectedId,shop:session.shop,isDemo:false},select:{id:true,phoneNumber:true,customerName:true,lastMessageAt:true,lastInboundAt:true,unreadCount:true}}):null) ??
-    conversations[0] ?? null;
+    (selectedId ? await prisma.whatsAppConversation.findFirst({where:{id:selectedId,shop:session.shop,isDemo:false},select:{id:true,phoneNumber:true,customerName:true,lastMessageAt:true,lastInboundAt:true,unreadCount:true,updatedAt:true}}):null) ??
+    null;
   const messages = selectedConversation
     ? await prisma.whatsAppMessage.findMany({
         where: {
@@ -99,7 +112,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
           ...(cursor?{OR:[{createdAt:{lt:cursor}},{createdAt:cursor,id:{lt:beforeId}}]}:{}),
         },
         orderBy: [{createdAt:"desc"},{id:"desc"}],
-        take: 51,
+        take: 31,
         select: {
           id: true,
           direction: true,
@@ -110,11 +123,11 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         },
       })
     : [];
-  const hasOlder=messages.length>50;
+  const hasOlder=messages.length>30;
   if(hasOlder) messages.pop();
   messages.reverse();
   const oldest=messages[0];
-  const historyParams=new URLSearchParams({conversation:selectedConversation?.id??"",q:conversationSearch});
+  const historyParams=new URLSearchParams({conversation:selectedConversation?.id??"",q:conversationSearch,page:String(conversationPage)});
   const latestHistoryUrl="/app/inbox?"+historyParams.toString();
   if(oldest){historyParams.set("before",oldest.createdAt.toISOString());historyParams.set("beforeId",oldest.id);}
   const olderHistoryUrl=hasOlder?"/app/inbox?"+historyParams.toString():null;
@@ -165,10 +178,10 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     testRecipientConversation?.isDemo === false;
 
   return {
-    conversations,
+    conversations, syncDelayed,
     selectedConversation,
     messages,
-    conversationSearch, olderHistoryUrl, latestHistoryUrl, olderPage:Boolean(cursor),
+    conversationSearch, conversationPage, hasMoreConversations, olderHistoryUrl, latestHistoryUrl, olderPage:Boolean(cursor),
     approvedTemplates: approvedTemplates.map((template) => {
       try {
         return {
@@ -211,17 +224,11 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
   if (intent === "mark-read") {
     const conversationId = formText(formData, "conversationId");
-    if (!conversationId) return json({ error: "Choose a conversation first." }, 400);
-    const updated = await prisma.whatsAppConversation.updateMany({
-      where: { id: conversationId, shop: session.shop },
-      data: { unreadCount: 0 },
-    });
-    if (updated.count === 0) {
-      return json({ error: "That conversation was not found for this shop." }, 404);
-    }
-    return json({ success: "Conversation marked as read." });
+    const result=await readSnapshot(prisma,session.shop,conversationId,formText(formData,"version"),Number(formText(formData,"unread")));
+    if(result==="invalid")return json({error:"Open the latest messages to mark this chat as read."},400);
+    if(result==="stale")return json({stale:true});
+    return json({success:"Conversation marked as read.",receipt:result,conversationId});
   }
-
 
   if (
     intent !== "send-reply" &&
@@ -422,6 +429,12 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   try {
     const latestDelivery = await getWhatsAppDeliverySettings(prisma, session.shop);
     if (!latestDelivery.master || (inboxSending && !latestDelivery.inbox)) return json({ error: "WhatsApp sending was turned off in Settings." }, 403);
+    if(isTemplate){
+      const suppressed=await prisma.whatsAppContactSuppression.findUnique({
+        where:{shop_phoneNumber:{shop:session.shop,phoneNumber:recipientPhone}},select:{id:true}
+      });
+      if(suppressed)return json({error:"This number opted out. Templates are blocked until consent is renewed."},403);
+    }
     sendResult = await sendAndPersistWhatsAppMessage(
       prisma,
       config,
@@ -472,23 +485,25 @@ function TemplateInputFields({
   onChange,
   disabled,
   idPrefix,
+  showPreview = true,
 }: {
   template: TemplateOption | undefined;
   input: WhatsAppTemplateInput;
   onChange: (next: WhatsAppTemplateInput) => void;
   disabled: boolean;
   idPrefix: string;
+  showPreview?: boolean;
 }) {
   const requirements: WhatsAppTemplateRequirements | null =
     template?.requirements ?? null;
-  let preview = "";
+  const values=requirements?inputMap(requirements,input):{};
   let validationMessage = "";
   if (template && requirements) {
     try {
-      preview = parseWhatsAppTemplateInput(
+      parseWhatsAppTemplateInput(
         JSON.stringify(input),
         template.components,
-      ).preview;
+      );
     } catch (error) {
       validationMessage =
         error instanceof Error ? error.message : "Complete all required template fields.";
@@ -615,25 +630,26 @@ function TemplateInputFields({
           </label>
         )),
       )}
-      {requirements && template && !requirements.unsupported && (
+      {showPreview && requirements && template && !requirements.unsupported && (
         <div className="bc-template-preview" aria-live="polite">
-          <strong>Message preview</strong>
-          <p>{preview || requirements.bodyText || "Approved template with no body text."}</p>
+          <MessagePreview content={requirements} resolve={key=>values[key]}
+            image={input.header?.mediaType==="url"?input.header.value:undefined}/>
           {validationMessage && (
             <p className="bc-template-preview-hint">{validationMessage}</p>
           )}
         </div>
       )}
+      {!showPreview && validationMessage && <p className="bc-template-validation" role="status">{validationMessage}</p>}
     </>
   );
 }
 
 export default function InboxPage() {
   const {
-    conversations,
+    conversations, syncDelayed,
     selectedConversation,
     messages,
-    conversationSearch, olderHistoryUrl, latestHistoryUrl, olderPage,
+    conversationSearch, conversationPage, hasMoreConversations, olderHistoryUrl, latestHistoryUrl, olderPage,
     approvedTemplates,
     testRecipientPhone,
     testRecipientHasInbound,
@@ -642,6 +658,13 @@ export default function InboxPage() {
     inboxSendingReady,
   } = useLoaderData<typeof loader>();
   const actionFetcher = useFetcher<InboxActionData>();
+  const readFetcher=useFetcher<{receipt?:string;conversationId?:string;error?:string}>();
+  const historyRef=useRef<HTMLDivElement>(null);
+  const seenVersion=useRef("");
+  const nearBottom=useRef(true);
+  const unread=selectedConversation?.unreadCount ?? 0;
+  const version=selectedConversation?.updatedAt.toISOString() ?? "";
+  const activeId=selectedConversation?.id;
   const newChatFetcher = useFetcher<InboxActionData>();
   const revalidator = useRevalidator();
   const navigate = useNavigate();
@@ -660,6 +683,13 @@ export default function InboxPage() {
   const [clientRequestId, setClientRequestId] = useState("");
   const [replyText, setReplyText] = useState("");
   const [replyTemplateInput, setReplyTemplateInput] = useState<WhatsAppTemplateInput>({});
+  const composingConversation=useRef(activeId);
+  useEffect(()=>{
+    if(composingConversation.current===activeId)return;
+    composingConversation.current=activeId;
+    setReplyText("");setReplyTemplateInput({});setTemplateId("");setMode("reply");
+    setClientRequestId(globalThis.crypto.randomUUID());
+  },[activeId]);
   useEffect(() => {
     if (!clientRequestId) {
       setClientRequestId(globalThis.crypto.randomUUID());
@@ -679,9 +709,7 @@ export default function InboxPage() {
       setReplyText("");
       setReplyTemplateInput({});
       setTemplateId("");
-      void revalidator.revalidate();
-    } else if (actionFetcher.state === "idle" && actionFetcher.data?.success) {
-      void revalidator.revalidate();
+      // React Router already revalidates after the mutation.
     }
   }, [actionFetcher.state, actionFetcher.data?.messageId, actionFetcher.data?.success]);
   useEffect(() => {
@@ -695,7 +723,6 @@ export default function InboxPage() {
     }
     handledNewChatMessageRef.current = data.messageId;
     const conversationId = data.conversationId;
-    void revalidator.revalidate();
     void navigate(`/app/inbox?conversation=${encodeURIComponent(conversationId)}`);
     if (data.success) {
       setNewChatOpen(false);
@@ -715,24 +742,38 @@ export default function InboxPage() {
     if (newChatOpen && !dialog.open) dialog.showModal();
     if (!newChatOpen && dialog.open) dialog.close();
   }, [newChatOpen]);
-  useEffect(() => {
-    if (revalidator.state !== "idle" || olderPage) return;
+  useVisibleRefresh(!olderPage && conversationPage===1 && !newChatOpen && actionFetcher.state==="idle" && newChatFetcher.state==="idle" && readFetcher.state==="idle",45000);
 
-    const refreshWhenVisible = () => {
-      if (
-        document.visibilityState === "visible" &&
-        revalidator.state === "idle"
-      ) {
-        void revalidator.revalidate();
-      }
+  useEffect(()=>{
+    if(!activeId || olderPage) return;
+    const list=historyRef.current;
+    if(list) list.scrollTop=list.scrollHeight;
+    nearBottom.current=true;
+  },[activeId,olderPage]);
+  const latestMessageId=messages[messages.length-1]?.id;
+  useEffect(()=>{
+    const list=historyRef.current;
+    if(list && !olderPage && nearBottom.current)list.scrollTop=list.scrollHeight;
+  },[latestMessageId,olderPage]);
+  useEffect(()=>{
+    if(!activeId || !unread || olderPage || newChatOpen || readFetcher.state!=="idle")return;
+    const list=historyRef.current;
+    const last=list?.querySelector("article:last-of-type");
+    if(!last || !list)return;
+    const key=activeId+"-"+version+"-"+unread;
+    const submit=()=>{
+      if(document.visibilityState!=="visible" || seenVersion.current===key)return;
+      const rect=last.getBoundingClientRect();
+      const panel=list.getBoundingClientRect();
+      if(rect.bottom<=Math.max(0,panel.top) || rect.top>=Math.min(window.innerHeight,panel.bottom))return;
+      seenVersion.current=key;
+      void readFetcher.submit({intent:"mark-read",conversationId:activeId,version,unread:String(unread)},{method:"post"});
     };
-    const interval = window.setInterval(refreshWhenVisible, 30_000);
-    document.addEventListener("visibilitychange", refreshWhenVisible);
-    return () => {
-      window.clearInterval(interval);
-      document.removeEventListener("visibilitychange", refreshWhenVisible);
-    };
-  }, [revalidator, olderPage]);
+    const observer=new IntersectionObserver(entries=>{if(entries.some(e=>e.isIntersecting))submit();});
+    observer.observe(last);
+    document.addEventListener("visibilitychange",submit);
+    return ()=>{observer.disconnect();document.removeEventListener("visibilitychange",submit);};
+  },[activeId,version,unread,olderPage,newChatOpen,readFetcher,messages.length]);
 
   const selectedTemplate = approvedTemplates.find(
     (templateOption) => templateOption.id === templateId,
@@ -756,28 +797,41 @@ export default function InboxPage() {
         : null,
     );
 
+  const templateMode = testSendAvailable && mode === "template";
+  const previewRequirements = selectedTemplate?.requirements ?? undefined;
+  const previewValues = previewRequirements ? inputMap(previewRequirements,replyTemplateInput) : {};
+  const modeSwitch = <div className="bc-reply-mode" role="group" aria-label="Message type">
+    <button type="button" aria-pressed={mode==="reply"} disabled={actionFetcher.state!=="idle"} onClick={()=>setMode("reply")}>Text reply</button>
+    <button type="button" aria-pressed={mode==="template"} disabled={actionFetcher.state!=="idle"} onClick={()=>setMode("template")}>Approved template</button>
+  </div>;
+  useEffect(()=>{
+    if(!templateMode || olderPage)return;
+    const list=historyRef.current;
+    if(list)list.scrollTop=list.scrollHeight;
+  },[templateMode,templateId,olderPage]);
+
   return (
-    <s-page heading="WhatsApp Inbox">
+    <s-page inlineSize="large" heading="WhatsApp Inbox">
       <section className="bc-inbox" aria-labelledby="inbox-heading">
         <header className="bc-inbox-header">
           <div>
             <h1 id="inbox-heading">WhatsApp Inbox</h1>
-            <p>Review customer conversations and respond within WhatsApp rules.</p>
+            <p>{syncDelayed ? "Sync delayed. Showing saved messages." : "Reply and manage customer conversations"}</p>
           </div>
-
+          <button type="button" className="bc-button" disabled={revalidator.state!=="idle"} onClick={()=>void revalidator.revalidate()}>{revalidator.state==="idle"?"Refresh":"Refreshing…"}</button>
         </header>
 
         <div className="bc-inbox-shell">
           <aside className="bc-conversation-list" aria-label="Conversations">
             <div className="bc-conversation-list-heading">
               <h2>Conversations</h2>
-              <button
+              {inboxSendingReady && <button
                 className="bc-button bc-button-primary"
                 type="button"
                 onClick={() => setNewChatOpen(true)}
               >
-                Start New Chat
-              </button>
+                New chat
+              </button>}
             </div>
             {newChatOpen &&
               createPortal(
@@ -907,19 +961,21 @@ export default function InboxPage() {
                 </dialog>,
                 document.body,
               )}
-            <Form method="get" style={{display:"flex",gap:6,padding:8}}><input name="q" type="search" defaultValue={conversationSearch} placeholder="Search name or phone" aria-label="Search conversations" style={{minWidth:0,flex:1}}/><button className="bc-button" type="submit">Search</button></Form>
+            <Form key={conversationSearch} method="get" className="bc-inbox-search"><input name="q" type="search" defaultValue={conversationSearch} placeholder="Search name or phone" aria-label="Search conversations" style={{minWidth:0,flex:1}}/><button className="bc-button" type="submit">Search</button>{conversationSearch&&<Link className="bc-button" to="/app/inbox">Clear</Link>}</Form>
+            <div className="bc-conversation-scroll">
             {conversations.length === 0 ? (
               <p className="bc-empty-state">
-                No real WhatsApp conversations yet. Incoming messages will appear here after the Meta webhook is connected.
+                {conversationSearch?"No conversations match your search.":"No conversations yet. Incoming messages will appear here."}
               </p>
             ) : (
               conversations.map((conversation) => (
                 <Link
                   key={conversation.id}
-                  to={`/app/inbox?conversation=${encodeURIComponent(conversation.id)}&q=${encodeURIComponent(conversationSearch)}`}
+                  to={`/app/inbox?conversation=${encodeURIComponent(conversation.id)}&q=${encodeURIComponent(conversationSearch)}&page=${conversationPage}`}
                   className={`bc-conversation${selectedConversation?.id === conversation.id ? " is-selected" : ""}`}
                 >
-                  <span className="bc-conversation-top">
+                  <span className="bc-conversation-avatar" aria-hidden="true">{conversation.customerName?.trim().split(/\s+/).slice(0,2).map(part=>part[0]?.toUpperCase()).join("")||"•"}</span>
+                  <span className="bc-conversation-copy"><span className="bc-conversation-top">
                     <strong>{conversation.customerName || conversation.phoneNumber}</strong>
                     {conversation.unreadCount > 0 && (
                       <span className="bc-unread-count" aria-label={`${conversation.unreadCount} unread`}>
@@ -927,29 +983,31 @@ export default function InboxPage() {
                       </span>
                     )}
                   </span>
-                  <span className="bc-conversation-phone">{conversation.phoneNumber}</span>
+                  {conversation.customerName && <span className="bc-conversation-phone">{conversation.phoneNumber}</span>}
                   <span className="bc-conversation-bottom">
-                    <span>WhatsApp</span>
                     <time dateTime={conversation.lastMessageAt.toISOString()}>
-                      {conversation.lastMessageAt.toLocaleString()}
+                      {indiaTime(conversation.lastMessageAt)}
                     </time>
-                  </span>
+                  </span></span>
                 </Link>
               ))
-            )}
+            )}</div>
+            {(conversationPage>1||hasMoreConversations)&&<nav className="bc-inbox-pagination" aria-label="Conversation pages">{conversationPage>1&&<Link className="bc-button" to={`/app/inbox?q=${encodeURIComponent(conversationSearch)}&page=${conversationPage-1}`}>Previous</Link>}<span>Page {conversationPage}</span>{hasMoreConversations&&<Link className="bc-button" to={`/app/inbox?q=${encodeURIComponent(conversationSearch)}&page=${conversationPage+1}`}>Next</Link>}</nav>}
           </aside>
 
-          <section className="bc-message-panel" aria-label="Message history">
+          <section className={`bc-message-panel${testSendAvailable ? "" : " bc-read-only"}${templateMode ? " is-template-mode" : ""}`} aria-label="Message history">
             {selectedConversation ? (
               <>
                 <header className="bc-message-header">
                   <div>
-                    <h2>{selectedConversation.customerName || "Customer"}</h2>
-                    <p>{selectedConversation.phoneNumber}</p>
+                    <h2>{selectedConversation.customerName || selectedConversation.phoneNumber}</h2>
+                    {selectedConversation.customerName && <p>{selectedConversation.phoneNumber}</p>}
                   </div>
-                  {selectedConversation.unreadCount > 0 && (
+                  {!olderPage && selectedConversation.unreadCount > 0 && (
                     <actionFetcher.Form method="post">
                       <input type="hidden" name="intent" value="mark-read" />
+                      <input type="hidden" name="version" value={version} />
+                      <input type="hidden" name="unread" value={unread} />
                       <input
                         type="hidden"
                         name="conversationId"
@@ -964,24 +1022,23 @@ export default function InboxPage() {
                       </button>
                     </actionFetcher.Form>
                   )}
-                  <span className="bc-status bc-status-whatsapp">WhatsApp</span>
+                  {readFetcher.data?.conversationId===activeId && readFetcher.data?.receipt==="unconfirmed" && <span role="status">Read locally. WhatsApp receipt unconfirmed.</span>}
+                  <span className="bc-status bc-status-whatsapp">{testSendAvailable ? "WhatsApp" : "Read only"}</span>
                 </header>
 
-                <div className="bc-message-history" aria-live="polite">
+                <div ref={historyRef} onScroll={e=>{const el=e.currentTarget;nearBottom.current=el.scrollHeight-el.scrollTop-el.clientHeight<48;}} className="bc-message-history" aria-live="polite">
                   <div style={{display:"flex",gap:8,justifyContent:"center"}}>{olderPage && <Link className="bc-button" to={latestHistoryUrl}>Latest messages</Link>}{olderHistoryUrl && <Link className="bc-button" to={olderHistoryUrl}>Earlier messages</Link>}</div>
                   {messages.map((message) => (
                     <article
                       key={message.id}
                       className={`bc-message bc-message-${message.direction.toLowerCase()}`}
+                      aria-label={message.direction==="INBOUND"?"Customer message":"Your message"}
                     >
-                      <div className="bc-message-kind">
-                        {message.direction === "INBOUND" ? "Customer" : "You"}
-                        {message.type !== "TEXT" && ` · ${message.type.toLowerCase()}`}
-                      </div>
+                      {message.type !== "TEXT" && <div className="bc-message-kind">{message.type.toLowerCase()}</div>}
                       <p>{message.text}</p>
                       <footer>
                         <time dateTime={message.createdAt.toISOString()}>
-                          {message.createdAt.toLocaleString()}
+                          {indiaTime(message.createdAt)}
                         </time>
                         {message.direction === "OUTBOUND" && (
                           <span className="bc-delivery-status">{message.status}</span>
@@ -992,42 +1049,20 @@ export default function InboxPage() {
                   {messages.length === 0 && (
                     <p className="bc-empty-state">No messages in this conversation yet.</p>
                   )}
+                  {templateMode && <div className="bc-inbox-draft-preview" aria-label="Unsent template preview">
+                    <div className="bc-inbox-draft-label"><strong>Template preview</strong><span>Not sent</span></div>
+                    <MessagePreview variant="conversation" content={previewRequirements && !previewRequirements.unsupported ? previewRequirements : undefined} resolve={key=>previewValues[key]} image={replyTemplateInput.header?.mediaType==="url"?replyTemplateInput.header.value:undefined}/>
+                  </div>}
                 </div>
 
-                {!testSendAvailable && (
-                  <p className="bc-inbox-notice" role="status">
-                    {inboxSendingOptIn
-                      ? "General Inbox sending is blocked until the authenticated shop, Cloud API configuration, and Meta webhook verification all match."
-                      : "Test sends require the configured allow-listed phone, a signed inbound message, verified webhook, matching shop, and test-only switch. Normal Inbox sending has a separate explicit switch."}
-                  </p>
-                )}
+                {(actionFetcher.data?.error || actionFetcher.data?.success) && (!actionFetcher.data.conversationId || actionFetcher.data.conversationId===activeId) && <div className="bc-inbox-action-feedback">
+                  {actionFetcher.data.error && <p className="bc-inbox-error" role="alert">{actionFetcher.data.error}</p>}
+                  {actionFetcher.data.success && <p className="bc-inbox-success" role="status">{actionFetcher.data.success}</p>}
+                </div>}
 
-                {actionFetcher.data?.error && (
-                  <p className="bc-inbox-error" role="alert">{actionFetcher.data.error}</p>
-                )}
-                {actionFetcher.data?.success && (
-                  <p className="bc-inbox-success" role="status">{actionFetcher.data.success}</p>
-                )}
-
-                <actionFetcher.Form method="post" className="bc-reply-form">
+                {testSendAvailable && <actionFetcher.Form method="post" className={`bc-reply-form ${templateMode?"bc-template-editor":"bc-text-composer"}`}>
                   <input type="hidden" name="conversationId" value={selectedConversation.id} />
                   <input type="hidden" name="clientRequestId" value={clientRequestId} />
-                  <div className="bc-reply-mode" role="group" aria-label="Message type">
-                    <button
-                      type="button"
-                      aria-pressed={mode === "reply"}
-                      onClick={() => setMode("reply")}
-                    >
-                      Text reply
-                    </button>
-                    <button
-                      type="button"
-                      aria-pressed={mode === "template"}
-                      onClick={() => setMode("template")}
-                    >
-                      Approved template
-                    </button>
-                  </div>
                   {mode === "reply" ? (
                     <>
                       <input type="hidden" name="intent" value="send-reply" />
@@ -1057,11 +1092,12 @@ export default function InboxPage() {
                           The 24-hour customer-service window has closed. Use an approved template.
                         </p>
                       )}
-                      <label htmlFor="inbox-reply">Reply</label>
+                      <div className="bc-reply-line">
+                      <label htmlFor="inbox-reply" className="bc-visually-hidden">Reply</label>
                       <textarea
                         id="inbox-reply"
                         name="text"
-                        rows={3}
+                        rows={1}
                         maxLength={4096}
                         placeholder="Write a reply…"
                         value={replyText}
@@ -1080,16 +1116,21 @@ export default function InboxPage() {
                         disabled={
                           !testSendAvailable ||
                           !isReplyAllowed ||
+                          !replyText.trim() ||
                           !clientRequestId ||
                           actionFetcher.state !== "idle"
                         }
                       >
                         {actionFetcher.state !== "idle" ? "Sending…" : "Send reply"}
                       </button>
+                      {modeSwitch}
+                      </div>
                     </>
                   ) : (
                     <>
+                      {modeSwitch}
                       <input type="hidden" name="intent" value="send-template" />
+                      <div className="bc-template-editor-scroll">
                       {inboxSendingOptIn ? (
                         <input type="hidden" name="testRecipientPhone" value={selectedConversation.phoneNumber} />
                       ) : (
@@ -1134,6 +1175,7 @@ export default function InboxPage() {
                           onChange={setReplyTemplateInput}
                           disabled={actionFetcher.state !== "idle"}
                           idPrefix="reply-template"
+                          showPreview={false}
                         />
                       )}
                       {selectedTemplate && (
@@ -1141,6 +1183,8 @@ export default function InboxPage() {
                           {selectedTemplate.name} · {selectedTemplate.language} · {selectedTemplate.bodyParameterCount === null ? "Template placeholders need review" : `${selectedTemplate.bodyParameterCount} body parameter${selectedTemplate.bodyParameterCount === 1 ? "" : "s"} required`}
                         </p>
                       )}
+                      </div>
+                      <div className="bc-template-editor-footer">
                       <label className="bc-marketing-opt-in">
                             <input
                               type="checkbox"
@@ -1168,14 +1212,15 @@ export default function InboxPage() {
                       >
                         {actionFetcher.state !== "idle" ? "Sending…" : "Send template"}
                       </button>
+                      </div>
                     </>
                   )}
-                </actionFetcher.Form>
+                </actionFetcher.Form>}
               </>
             ) : (
               <div className="bc-inbox-empty">
                 <h2>Select a conversation</h2>
-                <p>Incoming WhatsApp conversations will appear here after the webhook is configured.</p>
+                <p>Choose a chat to view its messages and delivery status.</p>
               </div>
             )}
           </section>

@@ -2,8 +2,6 @@ name: App checks
 
 on:
   pull_request:
-    branches-ignore:
-      - migration/cloudflare-compatibility
   push:
     branches:
       - main
@@ -37,6 +35,26 @@ jobs:
         run: npx prisma generate --schema prisma/schema.prisma
       - name: Apply local test schema
         run: npx prisma migrate deploy --schema prisma/schema.prisma
+      - name: Shopify lifecycle receipt regression
+        run: npx vite-node app/run-db-regression.mjs shopify-lifecycle
+      - name: Scheduler safety tests
+        run: npx vite-node workers/scheduler.test.mjs
+      - name: Production scheduler wake regression
+        run: node workers/live-scheduler.test.mjs
+      - name: Dev store isolation tests
+        run: npx vite-node app/dev-shop-guard.test.mjs
+      - name: Workflow draft validation tests
+        run: npx vite-node app/automation-draft.test.mjs
+      - name: UI hold-confirm timing tests
+        run: npx vite-node app/ui-motion.test.mjs
+      - name: Light and dark palette contrast tests
+        run: node app/theme-palette.test.mjs
+      - name: Durable automation simulation regression
+        run: npx vite-node app/run-db-regression.mjs automation-test-engine
+      - name: Bulk approved templates regression
+        run: npx vite-node app/run-db-regression.mjs template-sync
+      - name: Build server entry for Worker type resolution
+        run: npm run build
       - name: Typecheck
         run: npm run typecheck
       - name: Lint
@@ -44,9 +62,11 @@ jobs:
       - name: Validate campaign worker script
         run: node --check scripts/run-campaign-worker.mjs
       - name: WhatsApp safety and webhook tests
-        run: npx vite-node app/whatsapp-safety.test.mjs
+        run: npx vite-node app/run-db-regression.mjs whatsapp-safety
+      - name: Campaign worker dispatch and recovery tests
+        run: npx vite-node app/run-db-regression.mjs campaign-worker
       - name: Shopify sync checkpoint tests
-        run: npx vite-node app/shopify-sync.test.mjs
+        run: npx vite-node app/run-db-regression.mjs shopify-sync
       - name: Incremental Shopify sync checkpoint tests
         run: npx vite-node app/shopify-sync.shared.test.mjs
       - name: Shopify order CSV parser tests
@@ -96,9 +116,35 @@ jobs:
         run: npx prisma migrate deploy --schema prisma/postgresql/schema.prisma
       - name: Verify PostgreSQL migration state
         run: npx prisma migrate status --schema prisma/postgresql/schema.prisma
+      - name: Shopify lifecycle receipt regression
+        run: npx vite-node app/run-db-regression.mjs shopify-lifecycle
+      - name: Scheduler safety tests
+        run: npx vite-node workers/scheduler.test.mjs
+      - name: Production scheduler wake regression
+        run: node workers/live-scheduler.test.mjs
+      - name: Dev store isolation tests
+        run: npx vite-node app/dev-shop-guard.test.mjs
+      - name: Workflow draft validation tests
+        run: npx vite-node app/automation-draft.test.mjs
+      - name: UI hold-confirm timing tests
+        run: npx vite-node app/ui-motion.test.mjs
+      - name: Light and dark palette contrast tests
+        run: node app/theme-palette.test.mjs
+      - name: Durable automation simulation regression
+        run: npx vite-node app/run-db-regression.mjs automation-test-engine
+      - name: Bulk approved templates regression
+        run: npx vite-node app/run-db-regression.mjs template-sync
+      - name: Build server entry for Worker type resolution
+        run: npm run build
       - name: Typecheck against PostgreSQL generated client
         run: npm run typecheck
+      - name: WhatsApp safety and webhook tests against PostgreSQL
+        run: npx vite-node app/run-db-regression.mjs whatsapp-safety
+      - name: Campaign worker dispatch and recovery tests against PostgreSQL
+        run: npx vite-node app/run-db-regression.mjs campaign-worker
       - name: Shopify sync checkpoint tests against PostgreSQL
-        run: npx vite-node app/shopify-sync.test.mjs
+        run: npx vite-node app/run-db-regression.mjs shopify-sync
       - name: Build against PostgreSQL generated client
         run: npm run build
+      - name: Verify actual Node server, SSR, migrated schema and private worker
+        run: node scripts/check-render.mjs

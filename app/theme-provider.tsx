@@ -15,7 +15,7 @@ type PreferencesContextValue = Preferences & {
 };
 
 const STORAGE_KEY = "bowchika-connect.preferences.v1";
-const defaultPreferences: Preferences = { theme: "light", density: "comfortable" };
+const defaultPreferences: Preferences = { theme: "dark", density: "comfortable" };
 const PreferencesContext = createContext<PreferencesContextValue | null>(null);
 
 const readPreferences = (): Preferences => {
@@ -24,7 +24,7 @@ const readPreferences = (): Preferences => {
     if (!stored) return defaultPreferences;
     const parsed = JSON.parse(stored) as Partial<Preferences>;
     return {
-      theme: parsed.theme === "dark" ? "dark" : "light",
+      theme: parsed.theme === "light" ? "light" : "dark",
       density: parsed.density === "compact" ? "compact" : "comfortable",
     };
   } catch {

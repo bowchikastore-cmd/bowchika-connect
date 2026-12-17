@@ -1,8 +1,12 @@
-// React 18 selects its browser server renderer under Worker's module conditions.
-import * as serverRenderer from "react-dom/server";
+import {runOwnerUtilityCheck} from "./whatsapp.server";
+import { simulateScheduledCampaign } from "./dev-campaign-probe.server";
+// Use the Web Streams renderer on both Node and Workers.
+import * as serverRenderer from "react-dom/server.browser";
 import { ServerRouter, type EntryContext } from "react-router";
 import { isbot } from "isbot";
 import { addDocumentResponseHeaders } from "./shopify.server";
+import { getRequestPrisma, withRequestPrisma } from "./db.server";
+import { processDueTestJobs } from "./automation-test-engine.server";
 
 export const streamTimeout = 5000;
 
@@ -41,4 +45,47 @@ export default async function handleRequest(
   }
 }
 
-export { withRequestPrisma } from "./db.server";
+export { withRequestPrisma };
+
+// Hosted Dev only. This verifies the actual request-scoped Prisma/Hyperdrive
+// path and records one monotonic, synthetic heartbeat in an isolated schema.
+export async function recordDevSchedulerProbe(connectionString: string, scheduledAt: number) {
+  let stage = "client";
+  try {
+    await withRequestPrisma(connectionString, async () => {
+      const client = getRequestPrisma();
+      stage = "transaction";
+      await client.$transaction(async (tx) => {
+        stage = "identity";
+      const rows = await tx.$queryRaw<Array<{ database_name: string; role_name: string }>>`SELECT current_database()::text AS database_name, current_user::text AS role_name`;
+      if (rows[0]?.database_name !== "bowchika_cloudflare_smoke" || rows[0]?.role_name !== "bowchika_cloudflare_dashboard") {
+        throw new Error("Unexpected Dev database identity");
+      }
+      stage = "write";
+      await tx.$executeRaw`
+        INSERT INTO connect_dev_probe.heartbeat (id, scheduled_at, received_at)
+        VALUES ('scheduler', ${new Date(scheduledAt)}, now())
+        ON CONFLICT (id) DO UPDATE SET scheduled_at = EXCLUDED.scheduled_at, received_at = EXCLUDED.received_at
+        WHERE connect_dev_probe.heartbeat.scheduled_at < EXCLUDED.scheduled_at
+      `;
+      stage = "campaign";
+      await simulateScheduledCampaign(tx, new Date());
+      });
+      stage = "owner-utility";
+      await runOwnerUtilityCheck(client);
+    });
+  } catch (error) {
+    const code = typeof error === "object" && error !== null && "code" in error
+      && typeof error.code === "string" && /^[A-Z0-9_]{1,24}$/.test(error.code) ? error.code : "unknown";
+    console.log(JSON.stringify({event:"connect.scheduler.probe.diagnostic",stage,code}));
+    throw error;
+  }
+}
+
+export {syncInBackground} from "./owner-feed.server";
+
+export { runScheduledShopifySync } from "./shopify-sync.server";
+
+import {processDueLiveAutomation} from "./automation-delivery.server";
+export async function runScheduledLiveAutomation(shop:string){return processDueLiveAutomation(getRequestPrisma(),shop);}
+export async function runScheduledDevAutomation(shop:string){const processed=await processDueTestJobs(getRequestPrisma(),shop,new Date(),10);return {processed,dueCount:0};}

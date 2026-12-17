@@ -269,8 +269,82 @@ model ShopifySyncJob {
 model WhatsAppDeliverySettings {
   shop String @id
   masterEnabled Boolean @default(true)
+  senderEngine String @default("render")
   campaignEnabled Boolean?
   inboxEnabled Boolean?
   lastWorkerAt DateTime?
   lastWorkerResult String?
+}
+
+// A shop-scoped, revisioned workflow draft. Sending is deliberately unavailable
+// until verified webhooks, durable jobs, and per-step eligibility are deployed.
+model AutomationWorkflowDraft {
+  testEnabledAt DateTime?
+  liveEnabledAt DateTime?
+  id String @id @default(cuid())
+  shop String
+  name String
+  trigger String
+  stepsJson String
+  revision Int @default(1)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([shop, updatedAt])
+}
+
+// Capture-only, no customer details or raw order payloads. Individual webhook
+// deliveries are deduplicated, and related deliveries correlate by eventId.
+model ShopifyLifecycleReceipt {
+  id String @id @default(cuid())
+  shop String
+  deliveryId String
+  eventId String?
+  topic String
+  orderId String?
+  fulfillmentId String?
+  trigger String?
+  reportedStatus String?
+  hasTracking Boolean @default(false)
+  triggeredAt DateTime?
+  receivedAt DateTime @default(now())
+  @@unique([shop, deliveryId])
+  @@index([shop, receivedAt])
+  @@index([shop, eventId])
+}
+
+model AutomationTestJob {
+  mode String @default("TEST")
+  fulfillmentId String?
+  startedAt DateTime?
+  messageId String?
+  id String @id @default(cuid())
+  shop String
+  workflowId String
+  workflowRevision Int
+  workflowName String
+  eventKey String
+  orderId String
+  trigger String
+  templateId String
+  templateName String
+  stepIndex Int
+  dueAt DateTime
+  status String @default("QUEUED")
+  reason String?
+  finishedAt DateTime?
+  createdAt DateTime @default(now())
+  @@unique([shop, workflowId, eventKey, stepIndex])
+  @@index([shop, status, dueAt])
+  @@index([shop, orderId, status])
+}
+
+model WhatsAppDeliveryPrice {
+  shop              String
+  whatsappMessageId String
+  category          String
+  units             Int
+  deliveredAt       DateTime
+
+  @@id([shop, whatsappMessageId])
+  @@index([shop, deliveredAt])
 }

@@ -1,44 +1,35 @@
+import { HoldConfirmButton } from "../ui-motion";
+import {indiaTime,parseSchedule,scheduleInput} from "../india-time";
+import {useVisibleRefresh} from "../use-visible-refresh";
+import {campaignReports} from "../campaign-report.server";
+import {MessagePreview} from "../MessagePreview";
+import {campaignKey,customerFields,customerValue,templateFields} from "../composer";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
-import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
+import type { ActionFunctionArgs, LoaderFunctionArgs, ShouldRevalidateFunction } from "react-router";
 import { Form, Link, isRouteErrorResponse, useFetcher, useLoaderData, useNavigation, useRouteError } from "react-router";
 import { useAppBridge } from "@shopify/app-bridge-react";
 import { authenticate } from "../shopify.server";
 import prisma from "../db.server";
+import {persistApprovedTemplates, type ApprovedTemplateInput} from "../template-sync.server";
 import { normalizeE164Phone, getWhatsAppTemplateRequirements } from "../whatsapp-shared";
 import { getConfiguredWhatsAppShop, getWhatsAppDeliverySettings, getWhatsAppConfig, getWhatsAppBusinessAccountId, WhatsAppApiError, whatsAppApiErrorMessage } from "../whatsapp.server";
 import { parseShopifyOrderCsv } from "../shopify-order-csv.server";
-import { buildUpdatedAtSearchQuery, getIncrementalSyncSince } from "../shopify-sync.shared";
+import {runShopifySyncBatch} from "../shopify-sync.server";
 
 const json = (body: object, status = 200) => Response.json(body, { status });
 const field = (data: FormData, key: string) => String(data.get(key) ?? "").trim();
+// Bound the interactive payload and sync work to a small page. Cursors remain resumable.
+const AUDIENCE_PAGE_SIZE = 20;
 
-const parseLocalSchedule = (raw: string, offsetMinutesRaw: string) => {
-  if (!raw) return null;
-  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(raw);
-  if (!match) return new Date(Number.NaN);
-  const parsedOffset = Number(offsetMinutesRaw);
-  const offsetMinutes = Number.isInteger(parsedOffset) && Math.abs(parsedOffset) <= 840
-    ? parsedOffset
-    : 0;
-  return new Date(
-    Date.UTC(
-      Number(match[1]),
-      Number(match[2]) - 1,
-      Number(match[3]),
-      Number(match[4]),
-      Number(match[5]),
-    ) + offsetMinutes * 60_000,
-  );
-};
-
-const toDateTimeLocal = (value: string | Date | null) => {
-  if (!value) return "";
-  const date = new Date(value);
-  if (!Number.isFinite(date.getTime())) return "";
-  return new Date(date.getTime() - date.getTimezoneOffset() * 60_000)
-    .toISOString()
-    .slice(0, 16);
+export const shouldRevalidate: ShouldRevalidateFunction = ({ formData, actionResult, currentUrl, nextUrl, defaultShouldRevalidate }) => {
+  const intent = formData?.get("intent");
+  const progress = actionResult as CampaignActionData | undefined;
+  // Each successful intermediate batch only changes sync progress; the action response
+  // already contains it. Refresh all audience data after the last batch or any error.
+  if (currentUrl.href === nextUrl.href && (intent === "sync" || intent === "sync-incremental" || intent === "sync-next") &&
+      progress?.hasMore === true && progress.continuation && !progress.error) return false;
+  return defaultShouldRevalidate;
 };
 
 type CampaignActionData = {
@@ -75,177 +66,6 @@ type CampaignActionData = {
     importedLineItems: number;
   };
 };
-type ShopifyWhatsAppConsent = {
-  state: string;
-  updatedAt: string | null;
-  collectedFrom: string | null;
-  optInLevel: string | null;
-};
-type ShopifyPhoneNumber = {
-  phoneNumber: string | null;
-  whatsAppMarketingConsent?: ShopifyWhatsAppConsent | null;
-};
-type ShopifyCustomerData = {
-  id: string;
-  firstName?: string | null;
-  lastName?: string | null;
-  createdAt?: string | null;
-  updatedAt?: string | null;
-  tags?: string[];
-  numberOfOrders?: number;
-  defaultEmailAddress?: { emailAddress: string | null } | null;
-  defaultPhoneNumber?: ShopifyPhoneNumber | null;
-  amountSpent?: { amount: string; currencyCode: string } | null;
-};
-type ShopifyCustomerNode = ShopifyCustomerData & {
-  firstName: string | null;
-  lastName: string | null;
-  createdAt: string | null;
-  updatedAt: string | null;
-  tags: string[];
-  numberOfOrders: number;
-};
-type ShopifyOrderNode = {
-  id: string;
-  name: string;
-  number: number | null;
-  createdAt: string | null;
-  processedAt: string | null;
-  updatedAt: string | null;
-  displayFinancialStatus: string | null;
-  displayFulfillmentStatus: string | null;
-  customer?: ShopifyCustomerData | null;
-  email: string | null;
-  phone: string | null;
-  billingAddress?: { phone: string | null; name: string | null } | null;
-  totalPriceSet?: { shopMoney?: { amount: string; currencyCode: string } | null } | null;
-  lineItems?: { nodes?: Array<{
-    name: string;
-    quantity: number;
-    sku: string | null;
-    variantTitle: string | null;
-    product?: {
-      id: string;
-      title: string;
-      productType: string;
-      collections?: { nodes?: Array<{ id: string; title: string }> | null } | null;
-    } | null;
-    variant?: { id: string; title: string } | null;
-  }> | null } | null;
-};
-const customerQuery = `#graphql
-query BowchikaCustomerMirror($after: String) {
-  customers(first: 100, after: $after, sortKey: CREATED_AT) {
-    pageInfo { hasNextPage endCursor }
-    nodes { id firstName lastName createdAt updatedAt tags numberOfOrders defaultEmailAddress { emailAddress } defaultPhoneNumber { phoneNumber whatsAppMarketingConsent { state updatedAt collectedFrom optInLevel } } amountSpent { amount currencyCode } }
-  }
-}`;
-const orderQuery = `#graphql
-query BowchikaOrderMirror($after: String) {
-  orders(first: 100, after: $after, sortKey: CREATED_AT, reverse: true) {
-    pageInfo { hasNextPage endCursor }
-    nodes { id name number createdAt processedAt updatedAt displayFinancialStatus displayFulfillmentStatus customer { id firstName lastName updatedAt tags numberOfOrders amountSpent { amount currencyCode } defaultEmailAddress { emailAddress } defaultPhoneNumber { phoneNumber whatsAppMarketingConsent { state updatedAt collectedFrom optInLevel } } } email phone billingAddress { phone name } totalPriceSet { shopMoney { amount currencyCode } } lineItems(first: 100) { nodes { name quantity sku variantTitle product { id title productType collections(first: 20) { nodes { id title } } } variant { id title } } } }
-  }
-}`;
-
-const incrementalCustomerQuery = `#graphql
-query BowchikaIncrementalCustomers($after: String, $query: String) {
-  customers(first: 100, after: $after, query: $query, sortKey: UPDATED_AT) {
-    pageInfo { hasNextPage endCursor }
-    nodes { id firstName lastName createdAt updatedAt tags numberOfOrders defaultEmailAddress { emailAddress } defaultPhoneNumber { phoneNumber whatsAppMarketingConsent { state updatedAt collectedFrom optInLevel } } amountSpent { amount currencyCode } }
-  }
-}`;
-
-const incrementalOrderQuery = `#graphql
-query BowchikaIncrementalOrders($after: String, $query: String) {
-  orders(first: 100, after: $after, query: $query, sortKey: UPDATED_AT) {
-    pageInfo { hasNextPage endCursor }
-    nodes { id name number createdAt processedAt updatedAt displayFinancialStatus displayFulfillmentStatus customer { id firstName lastName updatedAt tags numberOfOrders amountSpent { amount currencyCode } defaultEmailAddress { emailAddress } defaultPhoneNumber { phoneNumber whatsAppMarketingConsent { state updatedAt collectedFrom optInLevel } } } email phone billingAddress { phone name } totalPriceSet { shopMoney { amount currencyCode } } lineItems(first: 100) { nodes { name quantity sku variantTitle product { id title productType collections(first: 20) { nodes { id title } } } variant { id title } } } }
-  }
-}`;
-
-const syncShopifyCustomerMirrors = async (
-  shop: string,
-  customers: ShopifyCustomerData[],
-) => {
-  if (!customers.length) return;
-  const ids = customers.map((customer) => customer.id);
-  const phones = [...new Set(customers
-    .map((customer) => normalizeE164Phone(customer.defaultPhoneNumber?.phoneNumber ?? ""))
-    .filter((phone): phone is string => Boolean(phone)))];
-  const [existing, suppressions] = await Promise.all([
-    prisma.shopifyCustomerMirror.findMany({
-      where: { shop, id: { in: ids } },
-      select: { id: true, phone: true, whatsappOptOutAt: true },
-    }),
-    phones.length
-      ? prisma.whatsAppContactSuppression.findMany({
-          where: { shop, phoneNumber: { in: phones } },
-          select: { phoneNumber: true, lastOptOutAt: true },
-        })
-      : Promise.resolve([]),
-  ]);
-  const existingById = new Map(existing.map((customer) => [customer.id, customer]));
-  const suppressionByPhone = new Map(suppressions.map((item) => [item.phoneNumber, item.lastOptOutAt]));
-  const reconsentedPhones = new Set<string>();
-  const now = new Date();
-  const writes = customers.map((customer) => {
-    const rawPhone = customer.defaultPhoneNumber?.phoneNumber ?? null;
-    const normalizedPhone = normalizeE164Phone(rawPhone ?? "");
-    const existingCustomer = existingById.get(customer.id);
-    const samePhone = Boolean(
-      existingCustomer &&
-      normalizeE164Phone(existingCustomer.phone ?? "") === normalizedPhone,
-    );
-    const suppressionAt = normalizedPhone ? suppressionByPhone.get(normalizedPhone) ?? null : null;
-    const customerOptOutAt = samePhone ? existingCustomer?.whatsappOptOutAt ?? null : null;
-    const localOptOutAt = customerOptOutAt && suppressionAt
-      ? (customerOptOutAt > suppressionAt ? customerOptOutAt : suppressionAt)
-      : customerOptOutAt ?? suppressionAt;
-    const nativeConsent = customer.defaultPhoneNumber?.whatsAppMarketingConsent;
-    const consentState = nativeConsent?.state ?? "NEVER_SUBSCRIBED";
-    const consentUpdatedAt = nativeConsent?.updatedAt ? new Date(nativeConsent.updatedAt) : null;
-    const reconsented = Boolean(
-      consentState === "SUBSCRIBED" &&
-      consentUpdatedAt &&
-      localOptOutAt &&
-      consentUpdatedAt.getTime() > localOptOutAt.getTime(),
-    );
-    if (reconsented && normalizedPhone) reconsentedPhones.add(normalizedPhone);
-    const fields = {
-      firstName: customer.firstName ?? null,
-      lastName: customer.lastName ?? null,
-      email: customer.defaultEmailAddress?.emailAddress ?? null,
-      phone: rawPhone,
-      numberOfOrders: Number(customer.numberOfOrders ?? 0),
-      amountSpent: Number(customer.amountSpent?.amount ?? 0),
-      currencyCode: customer.amountSpent?.currencyCode ?? "INR",
-      tagsJson: JSON.stringify(customer.tags ?? []),
-      createdAtShopify: customer.createdAt ? new Date(customer.createdAt) : undefined,
-      updatedAtShopify: customer.updatedAt ? new Date(customer.updatedAt) : null,
-      whatsappConsentState: consentState,
-      whatsappConsentUpdatedAt: consentUpdatedAt,
-      whatsappConsentCollectedFrom: nativeConsent?.collectedFrom ?? null,
-      whatsappConsentOptInLevel: nativeConsent?.optInLevel ?? null,
-      whatsappOptOutAt: reconsented ? null : localOptOutAt,
-      whatsappOptIn: consentState === "SUBSCRIBED" && (!localOptOutAt || reconsented),
-      syncedAt: now,
-    };
-    return prisma.shopifyCustomerMirror.upsert({
-      where: { id: customer.id },
-      create: { id: customer.id, shop, ...fields },
-      update: fields,
-    });
-  });
-  const operations = [...writes];
-  if (reconsentedPhones.size) {
-    operations.push(prisma.whatsAppContactSuppression.deleteMany({
-      where: { shop, phoneNumber: { in: [...reconsentedPhones] } },
-    }) as never);
-  }
-  await prisma.$transaction(operations as never);
-};
-
 const buildAudienceWhere = (shop: string, filters: {
   search: string;
   orderedOnly: boolean;
@@ -257,17 +77,6 @@ const buildAudienceWhere = (shop: string, filters: {
   collectionQuery: string;
 }) => {
   const and: Record<string, unknown>[] = [];
-  if (filters.search) {
-    and.push({
-      OR: [
-        { firstName: { contains: filters.search } },
-        { lastName: { contains: filters.search } },
-        { email: { contains: filters.search } },
-        { phone: { contains: filters.search } },
-        { orders: { some: { orderName: { contains: filters.search } } } },
-      ],
-    });
-  }
   if (filters.productQuery || filters.collectionQuery || filters.lastOrderDays !== null) {
     const orderAnd: Record<string, unknown>[] = [];
     if (filters.productQuery) orderAnd.push({ lineItemsSearch: { contains: filters.productQuery.toLowerCase() } });
@@ -326,23 +135,23 @@ type AudienceAutocompleteResponse = {
 
 const findCustomerSearchMatches = (shop: string, rawSearch: string) => {
   const term = rawSearch.trim().toLowerCase();
-  const pattern = `%${term}%`;
+  const pattern = `%${term.replace(/[!%_]/g,"!$&")}%`;
   return prisma.$queryRaw<Array<{ id: string }>>`
     SELECT c."id" AS "id"
     FROM "ShopifyCustomerMirror" AS c
     WHERE c."shop" = ${shop}
       AND (
-        LOWER(COALESCE(c."firstName", '')) LIKE ${pattern}
-        OR LOWER(COALESCE(c."lastName", '')) LIKE ${pattern}
-        OR LOWER(COALESCE(c."firstName", '') || ' ' || COALESCE(c."lastName", '')) LIKE ${pattern}
-        OR LOWER(COALESCE(c."email", '')) LIKE ${pattern}
-        OR LOWER(COALESCE(c."phone", '')) LIKE ${pattern}
+        LOWER(COALESCE(c."firstName", '')) LIKE ${pattern} ESCAPE '!'
+        OR LOWER(COALESCE(c."lastName", '')) LIKE ${pattern} ESCAPE '!'
+        OR LOWER(COALESCE(c."firstName", '') || ' ' || COALESCE(c."lastName", '')) LIKE ${pattern} ESCAPE '!'
+        OR LOWER(COALESCE(c."email", '')) LIKE ${pattern} ESCAPE '!'
+        OR LOWER(COALESCE(c."phone", '')) LIKE ${pattern} ESCAPE '!'
         OR EXISTS (
           SELECT 1
           FROM "ShopifyOrderMirror" AS o
           WHERE o."shop" = c."shop"
             AND o."customerId" = c."id"
-            AND LOWER(COALESCE(o."orderName", '')) LIKE ${pattern}
+            AND LOWER(COALESCE(o."orderName", '')) LIKE ${pattern} ESCAPE '!'
         )
       )
   `;
@@ -447,6 +256,16 @@ const loadAudienceAutocomplete = async (
   return { term, suggestions: [...unique.values()].slice(0, 8) };
 };
 
+async function audienceWhereFor(shop:string,filters:ReturnType<typeof parseAudienceFilters>){
+  const searchMatches = filters.search
+    ? await findCustomerSearchMatches(shop, filters.search)
+    : null;
+  return {
+    ...buildAudienceWhere(shop, { ...filters, search: "" }),
+    ...(searchMatches !== null ? { id: { in: searchMatches.map((match) => match.id) } } : {}),
+  };
+}
+
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const { session } = await authenticate.admin(request);
   const url = new URL(request.url);
@@ -457,21 +276,17 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   }
   const filters = parseAudienceFilters((key) => url.searchParams.get(key) ?? "");
   const cursor = url.searchParams.get("cursor") ?? undefined;
-  const searchMatches = filters.search
-    ? await findCustomerSearchMatches(session.shop, filters.search)
-    : null;
-  const customerWhere = {
-    ...buildAudienceWhere(session.shop, { ...filters, search: "" }),
-    ...(searchMatches !== null ? { id: { in: searchMatches.map((match) => match.id) } } : {}),
-  };
+  const customerWhere = await audienceWhereFor(session.shop,filters);
   const [templates, customers, customerCount, eligibleCount, orderCount, campaigns, syncJob] = await Promise.all([
     prisma.approvedWhatsAppTemplate.findMany({ where: { shop: session.shop }, orderBy: [{name:"asc"},{language:"asc"}] }),
     prisma.shopifyCustomerMirror.findMany({
       where: customerWhere,
       orderBy: [{ updatedAtShopify: "desc" }, { lastName: "asc" }, { id: "asc" }],
-      take: 50,
+      take: AUDIENCE_PAGE_SIZE,
       ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
-      include: { orders: { orderBy: [{processedAt:"desc"},{createdAtShopify:"desc"}], take: 1 } },
+      select: { id:true, firstName:true, lastName:true, email:true, phone:true, numberOfOrders:true, amountSpent:true, currencyCode:true, whatsappOptIn:true, whatsappConsentState:true, whatsappConsentUpdatedAt:true, whatsappOptOutAt:true,
+        orders: { orderBy: [{processedAt:"desc"},{createdAtShopify:"desc"}], take: 1,
+          select: { orderName:true, processedAt:true, createdAtShopify:true, totalPrice:true, currencyCode:true, lineItemsJson:true } } },
     }),
     prisma.shopifyCustomerMirror.count({ where: customerWhere }),
     prisma.shopifyCustomerMirror.count({ where: { ...customerWhere, whatsappOptIn: true } }),
@@ -479,31 +294,26 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     prisma.whatsAppCampaign.findMany({ where: { shop: session.shop }, orderBy: { createdAt: "desc" }, take: 50 }),
     prisma.shopifySyncJob.findUnique({ where: { id: session.shop } }),
   ]);
-  const statusCounts = campaigns.length ? await prisma.whatsAppCampaignRecipient.groupBy({by:["campaignId","status"],where:{shop:session.shop,campaignId:{in:campaigns.map(c=>c.id)}},_count:{_all:true}}) : [];
-  const countsByCampaign = new Map<string,Record<string,number>>();
-  for (const item of statusCounts) {
-    const counts = countsByCampaign.get(item.campaignId) ?? {};
-    counts[item.status] = item._count._all;
-    countsByCampaign.set(item.campaignId, counts);
-  }
+  const reports=await campaignReports(session.shop,campaigns.map(c=>c.id));
   return {
     filters,
     search: filters.search,
     orderedOnly: filters.orderedOnly,
-    nextCursor: customers.length === 50 ? customers[customers.length - 1]?.id ?? null : null,
+    nextCursor: customers.length === AUDIENCE_PAGE_SIZE ? customers[customers.length - 1]?.id ?? null : null,
     customerCount,
     eligibleCount,
     templates: templates.map(t => ({id:t.id,name:t.name,language:t.language,category:t.category,components:t.components})),
-    customers: customers.map(c => ({...c,tags:JSON.parse(c.tagsJson || "[]") as string[],latestOrder:c.orders[0]??null})),
+    customers: customers.map(({orders, ...customer}) => ({...customer,latestOrder:orders[0]??null})),
     orderCount,
     campaigns: campaigns.map(c => ({
       id:c.id,name:c.name,status:c.status,audienceCount:c.audienceCount,scheduledAt:c.scheduledAt,
       templateId:c.templateId,templateName:c.templateName,templateLanguage:c.templateLanguage,
       templateComponents:c.templateComponents,variableMappingJson:c.variableMappingJson,
       audienceCriteriaJson:c.audienceCriteriaJson,mediaUrl:c.mediaUrl,
-      counts:countsByCampaign.get(c.id) ?? {}
+      ...reports.get(c.id)!
     })),
     syncJob,
+    devLocked:Boolean(process.env.BOWCHIKA_DEV_SHOP),
     campaignSendingEnabled: (await getWhatsAppDeliverySettings(prisma, session.shop)).campaign,
   };
 };
@@ -516,16 +326,19 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (getConfiguredWhatsAppShop() !== session.shop) {
       return json({ error: "WhatsApp is not configured for this shop." }, 403);
     }
+    let stage = "configuration";
     try {
       const config = getWhatsAppConfig();
       const waba = getWhatsAppBusinessAccountId();
       if (!waba || !/^\d{5,30}$/.test(waba)) {
         return json({ error: "Configure the WhatsApp Business Account ID on the server." }, 400);
       }
-      const approved = new Map<string, { metaTemplateId: string; name: string; language: string; category: string; components: string }>();
+      const approved = new Map<string, ApprovedTemplateInput>();
+      stage = "fetch";
       let after: string | undefined;
       const seen = new Set<string>();
       do {
+        stage = "fetch";
         const url = new URL("https://graph.facebook.com/" + config.apiVersion + "/" + waba + "/message_templates");
         url.searchParams.set("fields", "id,name,language,category,status,components");
         url.searchParams.set("limit", "100");
@@ -541,6 +354,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           paging?: { next?: string; cursors?: { after?: string } };
         };
         if (!response.ok || page.error) throw new WhatsAppApiError(response.status, page.error?.code);
+        stage = "validate";
         if (!Array.isArray(page.data)) throw new Error("Invalid template response");
         for (const item of page.data) {
           if (item.status !== "APPROVED") continue;
@@ -552,18 +366,21 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         after = page.paging?.next ? page.paging.cursors?.after : undefined;
         if (page.paging?.next && (!after || seen.has(after))) throw new Error("Invalid template pagination");
         if (after) seen.add(after);
+        if (seen.size > 25) throw new Error("Template pagination exceeded safe limit");
       } while (after);
-      const syncedAt = new Date();
-      await prisma.$transaction([...approved.values()].map(template =>
-        prisma.approvedWhatsAppTemplate.upsert({
-          where: { shop_metaTemplateId: { shop: session.shop, metaTemplateId: template.metaTemplateId } },
-          create: { ...template, shop: session.shop, syncedAt },
-          update: { ...template, syncedAt },
-        })
-      ));
+      stage = "persist";
+      await persistApprovedTemplates(prisma, session.shop, [...approved.values()]);
       return json({ message: "Template sync complete: " + approved.size + " approved WhatsApp templates imported or refreshed." });
     } catch (error) {
-      return json({ error: whatsAppApiErrorMessage(error) }, 502);
+      // Only safe phase and error codes; never log provider responses or credentials.
+      const code = error && typeof error === "object" && "code" in error
+        ? String(error.code).match(/^(?:P[0-9]{4}|[0-9]{1,8})$/)?.[0] : undefined;
+      console.warn("connect.templates.sync_failed", stage, code ?? "unknown",
+        error instanceof WhatsAppApiError ? error.status : "");
+      const detail = stage === "persist" ? "Template database refresh failed. Existing templates were retained."
+        : stage === "validate" ? "Meta returned incomplete template data. Existing templates were retained."
+        : whatsAppApiErrorMessage(error);
+      return json({ error: detail }, 502);
     }
   }
   if (intent === "resolve-image-file") {
@@ -731,310 +548,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   }
 
   if (intent === "sync" || intent === "sync-incremental" || intent === "sync-next") {
-    const shop = session.shop;
-    let job = await prisma.shopifySyncJob.findUnique({ where: { id: shop } });
-
-    if (intent === "sync-incremental") {
-      if (!job || job.status !== "COMPLETED" || !job.completedAt) {
-        return json({ error: "Complete the initial full Shopify sync before starting incremental sync." }, 409);
-      }
-      const incrementalSince = getIncrementalSyncSince(job.completedAt);
-      job = await prisma.shopifySyncJob.update({
-        where: { id: shop },
-        data: {
-          mode: "INCREMENTAL",
-          incrementalSince,
-          status: "RUNNING",
-          phase: "CUSTOMERS_INCREMENTAL",
-          customerCursor: null,
-          orderCursor: null,
-          customersProcessed: 0,
-          ordersProcessed: 0,
-          ordersSkipped: 0,
-          ordersUnlinked: 0,
-          customerPages: 0,
-          orderPages: 0,
-          lastError: null,
-          leaseToken: null,
-          leaseExpiresAt: null,
-          startedAt: new Date(),
-          completedAt: null,
-        },
-      });
-    } else if (intent === "sync") {
-      if (!job || job.status === "COMPLETED") {
-        job = await prisma.shopifySyncJob.upsert({
-          where: { id: shop },
-          create: {
-            id: shop,
-            shop,
-            mode: "FULL",
-            status: "RUNNING",
-            phase: "CUSTOMERS",
-          },
-          update: {
-            mode: "FULL",
-            incrementalSince: null,
-            status: "RUNNING",
-            phase: "CUSTOMERS",
-            customerCursor: null,
-            orderCursor: null,
-            customersProcessed: 0,
-            ordersProcessed: 0,
-            ordersSkipped: 0,
-            ordersUnlinked: 0,
-            customerPages: 0,
-            orderPages: 0,
-            lastError: null,
-            leaseToken: null,
-            leaseExpiresAt: null,
-            startedAt: new Date(),
-            completedAt: null,
-          },
-        });
-      }
-    } else if (!job || job.status !== "RUNNING" || field(data, "jobId") !== shop) {
-      return json({ error: "No resumable Shopify sync job was found. Start a new sync." }, 409);
-    }
-
-    if (!job || job.status !== "RUNNING") {
-      return json({ error: "Shopify sync could not be started." }, 500);
-    }
-
-    const leaseToken = globalThis.crypto.randomUUID();
-    const leaseStartedAt = new Date();
-    const lease = await prisma.shopifySyncJob.updateMany({
-      where: {
-        id: shop,
-        shop,
-        status: "RUNNING",
-        OR: [
-          { leaseExpiresAt: null },
-          { leaseExpiresAt: { lt: leaseStartedAt } },
-        ],
-      },
-      data: {
-        leaseToken,
-        leaseExpiresAt: new Date(leaseStartedAt.getTime() + 120_000),
-        lastError: null,
-      },
-    });
-    if (lease.count !== 1) {
-      return json({ error: "A sync batch is already running. Wait briefly, then resume the sync." }, 409);
-    }
-
-    job = await prisma.shopifySyncJob.findUnique({ where: { id: shop } });
-    if (!job || job.leaseToken !== leaseToken) {
-      return json({ error: "The sync lease could not be confirmed. Resume the sync." }, 409);
-    }
-
-    try {
-      if (job.phase === "CUSTOMERS" || job.phase === "CUSTOMERS_INCREMENTAL") {
-        const incremental = job.phase === "CUSTOMERS_INCREMENTAL";
-        if (incremental && !job.incrementalSince) {
-          throw new Error("The incremental customer checkpoint is missing. Run a full sync and retry.");
-        }
-        const response = await admin.graphql(
-          incremental ? incrementalCustomerQuery : customerQuery,
-          {
-            variables: incremental
-              ? { after: job.customerCursor ?? null, query: buildUpdatedAtSearchQuery(job.incrementalSince!) }
-              : { after: job.customerCursor ?? null },
-            signal: AbortSignal.timeout(20_000),
-          },
-        );
-        const result = await response.json() as {
-          errors?: unknown[];
-          data?: {
-            customers?: {
-              nodes?: ShopifyCustomerNode[];
-              pageInfo?: { hasNextPage: boolean; endCursor: string | null };
-            };
-          };
-        };
-        const connection = result.data?.customers;
-        const pageInfo = connection?.pageInfo;
-        if (result.errors?.length || !connection || !pageInfo) {
-          throw new Error("Shopify customer page could not be read. Check customer access and retry.");
-        }
-
-        const customers = connection.nodes ?? [];
-        await syncShopifyCustomerMirrors(shop, customers);
-
-        const hasNextPage = pageInfo.hasNextPage;
-        const nextCursor = hasNextPage ? pageInfo.endCursor : null;
-        if (hasNextPage && (!nextCursor || nextCursor === job.customerCursor)) {
-          throw new Error("Shopify customer pagination returned a missing or repeated cursor. Resume after checking the Shopify response.");
-        }
-        const nextPhase = hasNextPage
-          ? job.phase
-          : incremental
-            ? "ORDERS_INCREMENTAL"
-            : "ORDERS";
-        const saved = await prisma.shopifySyncJob.updateMany({
-          where: { id: shop, shop, leaseToken },
-          data: {
-            phase: nextPhase,
-            customerCursor: nextCursor,
-            customersProcessed: { increment: customers.length },
-            customerPages: { increment: 1 },
-            lastError: null,
-            leaseToken: null,
-            leaseExpiresAt: null,
-          },
-        });
-        if (saved.count !== 1) throw new Error("The sync checkpoint could not be saved. Resume is safe; this page uses idempotent upserts.");
-        const latest = await prisma.shopifySyncJob.findUniqueOrThrow({ where: { id: shop } });
-        return json({
-          message: "Customer sync progress: " + latest.customersProcessed.toLocaleString("en-IN") + " records across " + latest.customerPages + " pages. " + (hasNextPage ? "Continuing…" : "Customers complete; starting orders…"),
-          syncJobId: shop,
-          syncPhase: latest.phase,
-          customersProcessed: latest.customersProcessed,
-          ordersProcessed: latest.ordersProcessed,
-          ordersSkipped: latest.ordersSkipped,
-          hasMore: true,
-          continuation: latest.phase + "|" + (latest.customerCursor ?? "") + "|" + (latest.orderCursor ?? "") + "|" + latest.customerPages + "|" + latest.orderPages,
-        });
-      }
-
-      if (job.phase === "ORDERS" || job.phase === "ORDERS_INCREMENTAL") {
-        const incremental = job.phase === "ORDERS_INCREMENTAL";
-        if (incremental && !job.incrementalSince) {
-          throw new Error("The incremental order checkpoint is missing. Run a full sync and retry.");
-        }
-        const response = await admin.graphql(
-          incremental ? incrementalOrderQuery : orderQuery,
-          {
-            variables: incremental
-              ? { after: job.orderCursor ?? null, query: buildUpdatedAtSearchQuery(job.incrementalSince!) }
-              : { after: job.orderCursor ?? null },
-            signal: AbortSignal.timeout(20_000),
-          },
-        );
-        const result = await response.json() as {
-          errors?: unknown[];
-          data?: {
-            orders?: {
-              nodes?: ShopifyOrderNode[];
-              pageInfo?: { hasNextPage: boolean; endCursor: string | null };
-            };
-          };
-        };
-        const connection = result.data?.orders;
-        const pageInfo = connection?.pageInfo;
-        if (result.errors?.length || !connection || !pageInfo) {
-          throw new Error("Shopify order page could not be read. Check order access and retry.");
-        }
-
-        const orders = connection.nodes ?? [];
-        const customerNodes = new Map(
-          orders.flatMap((order) => order.customer ? [[order.customer.id, order.customer] as const] : []),
-        );
-        await syncShopifyCustomerMirrors(shop, [...customerNodes.values()]);
-        const knownCustomerIds = new Set(customerNodes.keys());
-        let unlinked = 0;
-        const now = new Date();
-        const writes = orders.map((order) => {
-          const requestedCustomerId = order.customer?.id ?? null;
-          const customerId = requestedCustomerId && knownCustomerIds.has(requestedCustomerId)
-            ? requestedCustomerId
-            : null;
-          if (!customerId) unlinked++;
-          const customerName = [order.customer?.firstName, order.customer?.lastName]
-            .filter(Boolean)
-            .join(" ") || order.billingAddress?.name || null;
-          const fields = {
-            shop,
-            customerId,
-            customerEmail: order.customer?.defaultEmailAddress?.emailAddress ?? order.email ?? null,
-            customerPhone: order.customer?.defaultPhoneNumber?.phoneNumber ?? order.phone ?? order.billingAddress?.phone ?? null,
-            customerName,
-            orderName: order.name,
-            orderNumber: order.number ?? null,
-            createdAtShopify: order.createdAt ? new Date(order.createdAt) : null,
-            processedAt: order.processedAt ? new Date(order.processedAt) : null,
-            updatedAtShopify: order.updatedAt ? new Date(order.updatedAt) : null,
-            financialStatus: order.displayFinancialStatus ?? null,
-            fulfillmentStatus: order.displayFulfillmentStatus ?? null,
-            totalPrice: Number(order.totalPriceSet?.shopMoney?.amount ?? 0),
-            currencyCode: order.totalPriceSet?.shopMoney?.currencyCode ?? "INR",
-            lineItemsJson: JSON.stringify(order.lineItems?.nodes ?? []),
-            lineItemsSearch: JSON.stringify(order.lineItems?.nodes ?? []).toLowerCase(),
-            syncedAt: now,
-          };
-          return prisma.shopifyOrderMirror.upsert({
-            where: { id: order.id },
-            create: { id: order.id, ...fields },
-            update: fields,
-          });
-        });
-        if (writes.length) await prisma.$transaction(writes);
-
-        const hasNextPage = pageInfo.hasNextPage;
-        const nextCursor = hasNextPage ? pageInfo.endCursor : null;
-        if (hasNextPage && (!nextCursor || nextCursor === job.orderCursor)) {
-          throw new Error("Shopify order pagination returned a missing or repeated cursor. Resume after checking the Shopify response.");
-        }
-        const saved = await prisma.shopifySyncJob.updateMany({
-          where: { id: shop, shop, leaseToken },
-          data: {
-            phase: hasNextPage ? job.phase : "ORDERS",
-            orderCursor: nextCursor,
-            ordersProcessed: { increment: writes.length },
-            ordersSkipped: { increment: 0 },
-            ordersUnlinked: { increment: unlinked },
-            orderPages: { increment: 1 },
-            lastError: null,
-            status: hasNextPage ? "RUNNING" : "COMPLETED",
-            completedAt: hasNextPage ? null : new Date(),
-            leaseToken: null,
-            leaseExpiresAt: null,
-          },
-        });
-        if (saved.count !== 1) throw new Error("The sync checkpoint could not be saved. Resume is safe; this page uses idempotent upserts.");
-        const latest = await prisma.shopifySyncJob.findUniqueOrThrow({ where: { id: shop } });
-        return json({
-          message: hasNextPage
-            ? "Order sync progress: " + latest.ordersProcessed.toLocaleString("en-IN") + " imported; " + latest.ordersSkipped.toLocaleString("en-IN") + " skipped. Continuing…"
-            : (incremental
-              ? "Incremental sync complete: "
-              : "Full sync complete: ")
-              + latest.customersProcessed.toLocaleString("en-IN") + " customers checked, "
-              + latest.ordersProcessed.toLocaleString("en-IN") + " orders upserted, "
-              + latest.ordersUnlinked.toLocaleString("en-IN") + " orders stored without a linked local customer. A 24-hour overlap protects updates made during the previous sync; Shopify order access still follows the store's approved API scopes.",
-          syncJobId: shop,
-          syncPhase: latest.phase,
-          customersProcessed: latest.customersProcessed,
-          ordersProcessed: latest.ordersProcessed,
-          ordersSkipped: latest.ordersSkipped,
-          ordersUnlinked: latest.ordersUnlinked,
-          hasMore: hasNextPage,
-          continuation: hasNextPage ? latest.phase + "|" + (latest.customerCursor ?? "") + "|" + (latest.orderCursor ?? "") + "|" + latest.customerPages + "|" + latest.orderPages : undefined,
-        });
-      }
-
-      throw new Error("Unknown Shopify sync phase. Start a new sync.");
-    } catch (error) {
-      console.error("Shopify customer/order sync batch failed", error);
-      const message = error instanceof Error ? error.message : "Unexpected Shopify sync error.";
-      await prisma.shopifySyncJob.updateMany({
-        where: { id: shop, shop, leaseToken },
-        data: {
-          lastError: message.slice(0, 1000),
-          leaseToken: null,
-          leaseExpiresAt: null,
-        },
-      });
-      return json({
-        error: message,
-        syncJobId: shop,
-        syncPhase: job.phase,
-        customersProcessed: job.customersProcessed,
-        ordersProcessed: job.ordersProcessed,
-        ordersSkipped: job.ordersSkipped,
-        ordersUnlinked: job.ordersUnlinked,
-      }, 500);
-    }
+    return runShopifySyncBatch(session.shop,admin,intent,field(data,"jobId"));
   }
   if (
     intent === "send-now" ||
@@ -1073,23 +587,10 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       if (workerSecret.length < 32) {
         return json({ error: "The live campaign worker is not configured. No messages were started." }, 503);
       }
-      const configuredUrl = process.env.SHOPIFY_APP_URL?.trim();
-      if (!configuredUrl || !configuredUrl.startsWith("https://")) return json({error:"Configure the trusted HTTPS application URL before sending."},503);
-      const workerUrl = new URL("/api/campaign-worker", configuredUrl).toString();
-      try {
-        const healthResponse = await fetch(workerUrl, {
-          method: "GET",
-          headers: { Authorization: `Bearer ${workerSecret}`, Accept: "application/json" },
-          signal: AbortSignal.timeout(10_000),
-        });
-        const healthBody = await healthResponse.json().catch(() => ({})) as { ok?: boolean; service?: string };
-        if (!healthResponse.ok || healthBody.ok !== true || healthBody.service !== "campaign-worker") {
-          return json({ error: "The live campaign worker did not pass its health check. No messages were started; try again after checking the worker." }, 503);
-        }
-      } catch {
-        return json({ error: "The live campaign worker could not be reached. No messages were started; try again after checking the worker." }, 503);
+      // Persist the request before returning. Cron and Queue own dispatch.
+      if(process.env.BOWCHIKA_SENDER_ENGINE==="cloudflare" && process.env.BOWCHIKA_SCHEDULER_MODE!=="dispatch"){
+        return json({error:"Cloudflare dispatch is disabled. No messages started."},503);
       }
-
       const queued = await prisma.whatsAppCampaign.updateMany({
         where: { id: campaignId, shop: session.shop, status: campaign.status },
         data: { status: "SENDING", scheduledAt: null },
@@ -1098,39 +599,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         return json({ error: "This campaign changed while you were starting it. Refresh and try again." }, 409);
       }
 
-      // Start only the selected campaign now. The five-minute worker schedule will
-      // continue picking up any recipients left in QUEUED after this first batch.
-      void fetch(workerUrl, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${workerSecret}`,
-          Accept: "application/json",
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ campaignId }),
-        signal: AbortSignal.timeout(15 * 60 * 1000),
-      }).then(async (response) => {
-        const bodyText = await response.text();
-        if (!response.ok) {
-          console.error("Manual campaign worker trigger failed", response.status, bodyText.slice(0, 500));
-          return;
-        }
-        try {
-          const result = JSON.parse(bodyText) as { ok?: boolean; processed?: number; campaigns?: number; error?: string };
-          if (result.ok !== true) {
-            console.error("Manual campaign worker returned an error", result.error ?? "Unexpected worker response");
-            return;
-          }
-          console.info("Manual campaign worker finished", { campaignId, processed: result.processed ?? 0, campaigns: result.campaigns ?? 0 });
-        } catch {
-          console.error("Manual campaign worker returned non-JSON output", bodyText.slice(0, 500));
-        }
-      }).catch((error) => {
-        console.error("Manual campaign worker trigger could not complete", error);
-      });
-
       return json({
-        success: `Campaign saved for background delivery (${queuedCount} queued). The worker was requested; monitor progress in Campaign management. Closing this page does not delete the queue.`,
+        success: `Campaign saved for background delivery (${queuedCount} queued). The next worker cycle will pick it up. You can close this page.`,
         campaignId,
       });
     }
@@ -1178,10 +648,11 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     }
 
     if (intent === "delete-campaign") {
-      await prisma.whatsAppCampaign.updateMany({
+      const locked=await prisma.whatsAppCampaign.updateMany({
         where: { id: campaignId, shop: session.shop, status: campaign.status },
         data: { status: "DELETING" },
       });
+      if(!locked.count)return json({error:"Campaign changed. Refresh before deleting."},409);
       const processingCount = await prisma.whatsAppCampaignRecipient.count({
         where: { campaignId, shop: session.shop, status: "PROCESSING" },
       });
@@ -1205,7 +676,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       return json({ error: "Pause the campaign before editing it. Completed or cancelled campaigns cannot be edited." }, 409);
     }
     const scheduledAtRaw = field(data, "scheduledAt");
-    const scheduledAt = parseLocalSchedule(scheduledAtRaw, field(data, "scheduleOffsetMinutes"));
+    const scheduledAt = parseSchedule(scheduledAtRaw);
     if (scheduledAt && (!Number.isFinite(scheduledAt.getTime()) || scheduledAt.getTime() < Date.now() + 60_000)) {
       return json({ error: "Choose a valid schedule at least one minute in the future, or leave it blank for immediate queueing." }, 400);
     }
@@ -1231,14 +702,14 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const selectedIds = [...new Set(data.getAll("customerId").map(String).filter(Boolean))].slice(0,10000);
     const selectAllMatching = field(data, "selectAllMatching") === "true";
     const filters = parseAudienceFilters((key) => {
-      const formKey: Record<string,string> = { search: "audienceSearch", orderedOnly: "orderedOnly" };
+      const formKey: Record<string,string> = { q: "audienceSearch", orderedOnly: "orderedOnly" };
       return field(data, formKey[key] ?? key);
     });
-    const where = buildAudienceWhere(session.shop, filters);
+    const where = await audienceWhereFor(session.shop,filters);
     if (!selectAllMatching && !selectedIds.length) return json({error:"Select at least one customer."},400);
     const template = await prisma.approvedWhatsAppTemplate.findFirst({where:{id:templateId,shop:session.shop}});
     if (!template) return json({error:"Choose a synced approved WhatsApp template."},400);
-    const scheduledAt = parseLocalSchedule(scheduledAtRaw, field(data, "scheduleOffsetMinutes"));
+    const scheduledAt = parseSchedule(scheduledAtRaw);
     if (scheduledAt && (!Number.isFinite(scheduledAt.getTime()) || scheduledAt.getTime() < Date.now() + 60_000)) {
       return json({ error: "Choose a valid schedule at least one minute in the future." }, 400);
     }
@@ -1261,14 +732,12 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (templateRequirements.header?.format === "IMAGE" && !mediaUrl) {
       return json({error:"Choose a header image for this WhatsApp template."},400);
     }
-    const requiredMappings = [
-      ...(templateRequirements.header?.format === "TEXT" ? templateRequirements.header.variables.map(v=>({section:"header",key:v.key})) : []),
-      ...templateRequirements.bodyVariables.map(v=>({section:"body",key:v.key})),
-      ...templateRequirements.buttons.flatMap(button=>button.variables.map(v=>({section:"button"+button.index,key:v.key}))),
-    ];
-    for (const item of requiredMappings) {
-      const path = mapping[item.section+"."+item.key] ?? "name";
-      const customValue = mapping["custom."+item.section+"."+item.key] ?? "";
+    for(const item of templateFields(templateRequirements)){
+      if(item.key==="image")continue;
+      const key=campaignKey(item.key);
+      const path=mapping[key];
+      if(!customerFields.some(([field])=>field===path))return json({error:"Choose a valid field for "+item.label+"."},400);
+      const customValue = mapping["custom."+key] ?? "";
       if (path === "custom" && !customValue.trim()) {
         return json({error:"Complete every custom template variable before saving this campaign."},400);
       }
@@ -1347,7 +816,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         hasMoreRecipients = customers.length === 500 && Boolean(afterId);
       }
     } catch {
-      await prisma.whatsAppCampaign.update({where:{id:campaign.id},data:{status:"FAILED"}});
+      await prisma.whatsAppCampaign.updateMany({where:{id:campaign.id,status:"PREPARING"},data:{status:"FAILED"}});
       return json({error:"Campaign audience preparation failed. The campaign was not queued for sending; review the local customer data and retry."},500);
     }
     if (!recipientCount) {
@@ -1355,8 +824,14 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       return json({error:"No matching customer has both a valid phone number and verified WhatsApp opt-in recorded in Bowchika Connect. No campaign was queued."},400);
     }
     const finalStatus = scheduledAt ? "SCHEDULED" : "QUEUED";
-    await prisma.whatsAppCampaign.update({where:{id:campaign.id},data:{status:finalStatus}});
-    return json({success:`Campaign saved for ${recipientCount} opted-in customers. ${scheduledAt ? "Scheduled for "+scheduledAt.toLocaleString("en-IN") : "Queued for sending"}. Sending worker must be active before any message is sent.`,campaignId:campaign.id});
+    const ready=await prisma.whatsAppCampaign.updateMany({
+      where:{id:campaign.id,shop:session.shop,status:"PREPARING"},data:{status:finalStatus}
+    });
+    if(!ready.count){
+      await prisma.whatsAppCampaignRecipient.updateMany({where:{campaignId:campaign.id,shop:session.shop,status:"QUEUED"},data:{status:"CANCELLED"}});
+      return json({error:"Campaign stopped during preparation. No messages queued."},409);
+    }
+    return json({success:`Campaign saved for ${recipientCount} opted-in customers. ${scheduledAt ? "Scheduled for "+indiaTime(scheduledAt) : "Queued for sending"}. Sending worker must be active before any message is sent.`,campaignId:campaign.id});
   }
   return json({error:"Unknown action."},400);
 };
@@ -1449,17 +924,19 @@ function AudienceAutocompleteField({
         {open && term.length >= 2 && (
           <div
             id={listId}
+            className="bc-origin-menu"
             role="listbox"
             style={{
               position: "absolute",
               zIndex: 30,
+              pointerEvents: suggestions.length?"auto":"none",
               top: "calc(100% + 4px)",
               left: 0,
               right: 0,
               maxHeight: 260,
               overflowY: "auto",
-              background: "white",
-              border: "1px solid #d0d5dd",
+              background: "var(--bc-surface)",
+              border: "1px solid var(--bc-border)",
               borderRadius: 8,
               boxShadow: "0 8px 24px #10182820",
               padding: 4,
@@ -1482,16 +959,16 @@ function AudienceAutocompleteField({
                   padding: "9px 10px",
                   border: 0,
                   borderRadius: 6,
-                  background: index === activeIndex ? "#f2f4f7" : "white",
-                  color: "#222",
+                  background: index === activeIndex ? "var(--bc-surface-muted)" : "var(--bc-surface)",
+                  color: "var(--bc-text)",
                   cursor: "pointer",
                 }}
               >
                 <span>{suggestion.label}</span>
-                {suggestion.detail && <small style={{ color: "#667085" }}>{suggestion.detail}</small>}
+                {suggestion.detail && <small style={{ color: "var(--bc-muted)" }}>{suggestion.detail}</small>}
               </button>
             )) : (
-              <div style={{ padding: "10px", fontSize: 13, color: "#667085" }}>
+              <div style={{ padding: "10px", fontSize: 13, color: "var(--bc-muted)" }}>
                 {fetcher.state !== "idle" ? "Searching synced records…" : "No matching suggestions in synced records."}
               </div>
             )}
@@ -1533,6 +1010,7 @@ export default function CampaignCenter() {
   const [collectionQuery,setCollectionQuery] = useState(data.filters.collectionQuery);
   const [variableMapping,setVariableMapping] = useState<Record<string,string>>({});
   const [customMapping,setCustomMapping] = useState<Record<string,string>>({});
+  const [showValues,setShowValues]=useState(false);
   const [previewCustomerId, setPreviewCustomerId] = useState(data.customers[0]?.id ?? "");
   const [pendingCampaignAction, setPendingCampaignAction] = useState<{
     intent: "send-now" | "cancel-campaign" | "delete-campaign";
@@ -1544,55 +1022,18 @@ export default function CampaignCenter() {
   const template = data.templates.find(t=>t.id===chosenTemplate);
   const requirements = useMemo(()=>{try{return template?getWhatsAppTemplateRequirements(template.components):null}catch{return null}},[template]);
   const previewCustomer = data.customers.find(customer => customer.id === previewCustomerId) ?? data.customers[0] ?? null;
-  const previewValue = (section: string, key: string) => {
-    const path = variableMapping[section + "." + key] || "firstName";
-    if (path === "custom") return customMapping[section + "." + key] || "Add custom text";
-    if (path === "name") {
-      const name = [previewCustomer?.firstName, previewCustomer?.lastName].filter(Boolean).join(" ");
-      return name || "Not available";
-    }
-    let value: unknown;
-    if (path === "latestOrder.orderDate") {
-      value = previewCustomer?.latestOrder?.processedAt ?? previewCustomer?.latestOrder?.createdAtShopify ?? null;
-    } else if (path === "latestOrder.productName") {
-      try {
-        const lineItems = JSON.parse(String(previewCustomer?.latestOrder?.lineItemsJson ?? "[]")) as Array<Record<string, unknown>>;
-        value = lineItems.map(item => item.name ?? item.title).find(Boolean) ?? null;
-      } catch {
-        value = null;
-      }
-    } else {
-      value = path.split(".").reduce<unknown>((current, part) => {
-        if (!current || typeof current !== "object" || Array.isArray(current)) return undefined;
-        return (current as Record<string, unknown>)[part];
-      }, previewCustomer);
-    }
-    if (value === null || value === undefined || value === "") return "Not available";
-    if (path === "latestOrder.orderDate") {
-      const date = new Date(String(value));
-      return Number.isFinite(date.getTime())
-        ? new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short", year: "numeric", timeZone: "Asia/Kolkata" }).format(date)
-        : "Not available";
-    }
-    if (path === "amountSpent" || path === "latestOrder.totalPrice") {
-      const amount = Number(value);
-      const currency = path === "amountSpent"
-        ? previewCustomer?.currencyCode || "INR"
-        : previewCustomer?.latestOrder?.currencyCode || "INR";
-      return Number.isFinite(amount)
-        ? new Intl.NumberFormat("en-IN", { style: "currency", currency, maximumFractionDigits: 0 }).format(amount)
-        : "Not available";
-    }
-    return String(value);
+  const previewValue=(key:string)=>{
+    if(key==="image")return undefined;
+    const k=campaignKey(key);
+    const path=variableMapping[k]||"firstName";
+    if(!showValues&&path!=="custom")return customerFields.find(([id])=>id===path)?.[2];
+    return customerValue(path,previewCustomer,customMapping[k])||undefined;
   };
-  const previewText = (text: string, section: string) => text.replace(
-    /\\{\\{\\s*([A-Za-z0-9_]+)\\s*\\}\\}/g,
-    (_match, key: string) => previewValue(section, key),
-  );
-  const previewHeader = requirements?.header?.format === "TEXT"
-    ? previewText(requirements.header.text, "header")
-    : "";
-  const previewBody = requirements ? previewText(requirements.bodyText, "body") : "";
+  useVisibleRefresh(data.campaigns.some(c=>["SENDING","QUEUED","SCHEDULED","PREPARING"].includes(c.status)));
+  const dirtyFilters=query!==data.filters.search||orderedOnly!==data.filters.orderedOnly||
+    minOrders!==String(data.filters.minOrders??"")||maxOrders!==String(data.filters.maxOrders??"")||
+    minSpend!==String(data.filters.minSpend??"")||lastOrderDays!==String(data.filters.lastOrderDays??"")||
+    productQuery!==data.filters.productQuery||collectionQuery!==data.filters.collectionQuery;
 
   useEffect(() => {
     setQuery(data.filters.search);
@@ -1693,8 +1134,7 @@ export default function CampaignCenter() {
     );
   }, [syncState, syncData, submitSync]);
 
-  const fields = [{label:"Customer first name",value:"firstName"},{label:"Customer last name",value:"lastName"},{label:"Customer full name",value:"name"},{label:"Customer email",value:"email"},{label:"Customer phone",value:"phone"},{label:"Recent order date",value:"latestOrder.orderDate"},{label:"Latest order number",value:"latestOrder.orderName"},{label:"Latest order total",value:"latestOrder.totalPrice"},{label:"Product name (latest order)",value:"latestOrder.productName"},{label:"Order count",value:"numberOfOrders"},{label:"Total spend",value:"amountSpent"},{label:"Custom text",value:"custom"}];
-  const style = {padding:10,border:"1px solid #d0d5dd",borderRadius:8,background:"white",color:"#222"} as const;
+  const style = {padding:10,border:"1px solid var(--bc-border)",borderRadius:8,background:"var(--bc-surface)",color:"var(--bc-text)"} as const;
   const inputStyle = { ...style, width: "100%", boxSizing: "border-box" as const };
   const nextPageParams = new URLSearchParams({
     q: data.filters.search,
@@ -1708,47 +1148,47 @@ export default function CampaignCenter() {
   });
   if (data.nextCursor) nextPageParams.set("cursor", data.nextCursor);
 
-  return <s-page heading="Customer & Campaign Center"><div style={{maxWidth:1400,margin:"0 auto",padding:20,color:"var(--bc-text, #222)"}}>
+  return <s-page inlineSize="large" heading="Customer & Campaign Center"><div style={{width:"100%",minWidth:0,boxSizing:"border-box",padding:12,color:"var(--bc-text)"}}>
     <h1>Shopify customers → WhatsApp campaigns</h1>
     <p>Synced customer and order records, full-store search, bulk selection, approved template mapping and scheduled campaign drafts.</p>
     <syncFetcher.Form method="post" onSubmit={() => { autoSyncContinuation.current = null; }} style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap",marginBottom:16}}>
-      <button name="intent" value="sync" style={style} disabled={syncFetcher.state!=="idle"}>
-        {data.syncJob?.status === "RUNNING" ? "Resume current sync" : "Run full sync (all accessible records)"}
+      <button name="intent" value="sync" className="bc-progress-button" aria-busy={syncFetcher.state!=="idle" && syncFetcher.formData?.get("intent")==="sync"} style={style} disabled={syncFetcher.state!=="idle"}>
+        {syncFetcher.state!=="idle" && syncFetcher.formData?.get("intent")==="sync" ? "Syncing records…" : data.syncJob?.status === "RUNNING" ? "Resume current sync" : "Run full sync (all accessible records)"}
       </button>
-      <button type="button" style={{...style,background:"#e8f5ee",borderColor:"#a6d7b8"}} disabled={templateSyncFetcher.state!=="idle"} onClick={() => templateSyncFetcher.submit({intent:"sync-templates"},{method:"post"})}>
+      <button type="button" className="bc-progress-button" aria-busy={templateSyncFetcher.state!=="idle"} style={{...style,background:"var(--bc-success-bg)",borderColor:"var(--bc-success-border)",color:"var(--bc-success)"}} disabled={templateSyncFetcher.state!=="idle"} onClick={() => templateSyncFetcher.submit({intent:"sync-templates"},{method:"post"})}>
         {templateSyncFetcher.state === "idle" ? "Sync Templates" : "Syncing templates…"}
       </button>
-      <button name="intent" value="sync-incremental" style={{...style,background:"#e8f5ee",borderColor:"#a6d7b8"}} disabled={syncFetcher.state!=="idle" || data.syncJob?.status === "RUNNING" || !data.syncJob?.completedAt}>
-        Sync new & updated only
+      <button name="intent" value="sync-incremental" className="bc-progress-button" aria-busy={syncFetcher.state!=="idle" && syncFetcher.formData?.get("intent")==="sync-incremental"} style={{...style,background:"var(--bc-success-bg)",borderColor:"var(--bc-success-border)",color:"var(--bc-success)"}} disabled={syncFetcher.state!=="idle" || data.syncJob?.status === "RUNNING" || !data.syncJob?.completedAt}>
+        {syncFetcher.state!=="idle" && syncFetcher.formData?.get("intent")==="sync-incremental" ? "Syncing changes…" : "Sync new & updated only"}
       </button>
       <span>{data.customerCount.toLocaleString("en-IN")} local customers · {data.orderCount.toLocaleString("en-IN")} local orders</span>
     </syncFetcher.Form>
     {templateSyncFetcher.data?.message && <p role="status">{templateSyncFetcher.data.message}</p>}
-    {templateSyncFetcher.data?.error && <p role="alert" style={{color:"#b42318"}}>{templateSyncFetcher.data.error}</p>}
-    <p style={{fontSize:13,color:"#667085",marginTop:0}}>Use incremental sync for normal daily updates. It checks Shopify customers and orders changed since the previous completed sync, with a 24-hour overlap to catch late updates safely; records are upserted by Shopify ID. A full sync is only for initial setup or deliberate reconciliation. Shopify exposes only the default recent 60-day order window unless the app receives read_all_orders approval.</p>
-    <div style={{padding:14,border:"1px solid #d0d5dd",borderRadius:8,margin:"16px 0",background:"white"}}>
+    {templateSyncFetcher.data?.error && <p role="alert" style={{color:"var(--bc-danger)"}}>{templateSyncFetcher.data.error}</p>}
+    <p style={{fontSize:13,color:"var(--bc-muted)",marginTop:0}}>Use incremental sync for normal daily updates. It checks Shopify customers and orders changed since the previous completed sync, with a 24-hour overlap to catch late updates safely; records are upserted by Shopify ID. A full sync is only for initial setup or deliberate reconciliation. Shopify exposes only the default recent 60-day order window unless the app receives read_all_orders approval.</p>
+    <div style={{padding:14,border:"1px solid var(--bc-border)",borderRadius:8,margin:"16px 0",background:"var(--bc-surface)"}}>
       <h2 style={{marginTop:0}}>Import historical Shopify orders</h2>
-      <p style={{fontSize:13,color:"#667085"}}>Upload the Shopify Orders CSV export. Bowchika Connect groups line items by Shopify order ID, matches customers by unique email/phone, and keeps existing API orders instead of duplicating or overwriting them. Unmatched orders are still stored, but remain unlinked until they can be matched.</p>
+      <p style={{fontSize:13,color:"var(--bc-muted)"}}>Upload the Shopify Orders CSV export. Bowchika Connect groups line items by Shopify order ID, matches customers by unique email/phone, and keeps existing API orders instead of duplicating or overwriting them. Unmatched orders are still stored, but remain unlinked until they can be matched.</p>
       <importFetcher.Form method="post" encType="multipart/form-data" style={{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap"}}>
         <input type="file" name="csvFile" accept=".csv,text/csv" required onChange={event=>{const selectedFile=event.currentTarget.files?.[0];setCsvFileKey(selectedFile?selectedFile.name+":"+selectedFile.size:"");}}/>
         <button type="submit" name="intent" value="preview-csv" style={style} disabled={importFetcher.state!=="idle"}>Preview CSV</button>
-        {importFetcher.data?.importPreview && (importFetcher.data.importPreview.fileName+":"+importFetcher.data.importPreview.fileSize)===csvFileKey && <button type="submit" name="intent" value="import-csv" style={{...style,background:"#155eef",color:"white"}} disabled={importFetcher.state!=="idle" || importFetcher.data.importPreview.newOrders===0}>Confirm import {importFetcher.data.importPreview.newOrders.toLocaleString("en-IN")} new orders</button>}
+        {importFetcher.data?.importPreview && (importFetcher.data.importPreview.fileName+":"+importFetcher.data.importPreview.fileSize)===csvFileKey && <button type="submit" name="intent" value="import-csv" style={{...style,background:"var(--bc-primary)",borderColor:"var(--bc-primary)",color:"var(--bc-primary-contrast)"}} disabled={importFetcher.state!=="idle" || importFetcher.data.importPreview.newOrders===0}>Confirm import {importFetcher.data.importPreview.newOrders.toLocaleString("en-IN")} new orders</button>}
       </importFetcher.Form>
-      {importFetcher.data?.importPreview && (importFetcher.data.importPreview.fileName+":"+importFetcher.data.importPreview.fileSize)===csvFileKey && <div role="status" style={{marginTop:12,padding:12,background:"#f2f4f7",borderRadius:8}}>
+      {importFetcher.data?.importPreview && (importFetcher.data.importPreview.fileName+":"+importFetcher.data.importPreview.fileSize)===csvFileKey && <div role="status" style={{marginTop:12,padding:12,background:"var(--bc-surface-muted)",borderRadius:8}}>
         <strong>Import preview</strong>
         <p style={{margin:"6px 0"}}>{importFetcher.data.importPreview.orders.toLocaleString("en-IN")} unique orders · {importFetcher.data.importPreview.lineItems.toLocaleString("en-IN")} line items · {importFetcher.data.importPreview.sourceRows.toLocaleString("en-IN")} CSV rows</p>
         <p style={{margin:"6px 0"}}>{importFetcher.data.importPreview.duplicates.toLocaleString("en-IN")} already in Bowchika Connect · {importFetcher.data.importPreview.newOrders.toLocaleString("en-IN")} new orders</p>
         <p style={{margin:"6px 0"}}>{importFetcher.data.importPreview.matchedNewOrders.toLocaleString("en-IN")} new orders matched to a Shopify customer · {importFetcher.data.importPreview.unmatchedNewOrders.toLocaleString("en-IN")} will be stored without a customer link for later reconciliation</p>
       </div>}
-      {importFetcher.data?.error && <p role="alert" style={{color:"#b42318"}}>{importFetcher.data.error}</p>}
+      {importFetcher.data?.error && <p role="alert" style={{color:"var(--bc-danger)"}}>{importFetcher.data.error}</p>}
       {importFetcher.data?.success && <p role="status">{importFetcher.data.success}</p>}
-      {importFetcher.data?.importStats && <p style={{fontSize:13,color:"#667085"}}>Imported line items: {importFetcher.data.importStats.importedLineItems.toLocaleString("en-IN")} · Existing orders linked: {importFetcher.data.importStats.linkedExistingOrders.toLocaleString("en-IN")} · Unmatched new orders: {importFetcher.data.importStats.unmatchedOrders.toLocaleString("en-IN")}</p>}
+      {importFetcher.data?.importStats && <p style={{fontSize:13,color:"var(--bc-muted)"}}>Imported line items: {importFetcher.data.importStats.importedLineItems.toLocaleString("en-IN")} · Existing orders linked: {importFetcher.data.importStats.linkedExistingOrders.toLocaleString("en-IN")} · Unmatched new orders: {importFetcher.data.importStats.unmatchedOrders.toLocaleString("en-IN")}</p>}
     </div>
 
     {(syncFetcher.data?.message || data.syncJob) && <p role="status">{syncFetcher.data?.message || ("Last sync: " + data.syncJob?.status + " · " + (data.syncJob?.customersProcessed ?? 0).toLocaleString("en-IN") + " customers · " + (data.syncJob?.ordersProcessed ?? 0).toLocaleString("en-IN") + " orders")}</p>}
-    {syncFetcher.data?.error && <p role="alert" style={{color:"#b42318"}}>{syncFetcher.data.error}</p>}
-    {data.syncJob?.lastError && !syncFetcher.data?.error && <p role="alert" style={{color:"#b42318"}}>{data.syncJob.lastError}</p>}{typeof fetcher.data?.success === "string" && <p role="status">{fetcher.data.success}</p>}{fetcher.data?.error && <p role="alert" style={{color:"#b42318"}}>{fetcher.data.error}</p>}
-    <Form method="get" style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(180px,1fr))",gap:10,marginBottom:16,padding:14,border:"1px solid #d0d5dd",borderRadius:8,background:"white"}}>
+    {syncFetcher.data?.error && <p role="alert" style={{color:"var(--bc-danger)"}}>{syncFetcher.data.error}</p>}
+    {data.syncJob?.lastError && !syncFetcher.data?.error && <p role="alert" style={{color:"var(--bc-danger)"}}>{data.syncJob.lastError}</p>}{typeof fetcher.data?.success === "string" && <p role="status">{fetcher.data.success}</p>}{fetcher.data?.error && <p role="alert" style={{color:"var(--bc-danger)"}}>{fetcher.data.error}</p>}
+    <Form method="get" onSubmit={()=>{setSelected([]);setSelectAllMatching(false)}} style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(180px,1fr))",gap:10,marginBottom:16,padding:14,border:"1px solid var(--bc-border)",borderRadius:8,background:"var(--bc-surface)"}}>
       <div style={{gridColumn:"1 / -1"}}><AudienceAutocompleteField kind="customer" label="Search customers" name="q" value={query} onChange={setQuery} placeholder="Name, email, phone or order number" inputStyle={inputStyle}/></div>
       <label>Minimum orders<input name="minOrders" type="number" min="0" value={minOrders} onChange={e=>setMinOrders(e.target.value)} placeholder="e.g. 2" style={{...inputStyle,marginTop:6}}/></label>
       <label>Maximum orders<input name="maxOrders" type="number" min="0" value={maxOrders} onChange={e=>setMaxOrders(e.target.value)} placeholder="Any" style={{...inputStyle,marginTop:6}}/></label>
@@ -1760,92 +1200,98 @@ export default function CampaignCenter() {
       <AudienceAutocompleteField kind="collection" label="Purchased collection" name="collectionQuery" value={collectionQuery} onChange={setCollectionQuery} placeholder="Start typing a collection title" inputStyle={inputStyle}/>
       <label style={{display:"flex",gap:8,alignItems:"center"}}><input type="checkbox" checked={orderedOnly} onChange={e=>setOrderedOnly(e.target.checked)}/> Customers who have ordered</label>
       <input type="hidden" name="ordered" value={String(orderedOnly)}/>
-      <div style={{display:"flex",gap:8,alignItems:"end"}}><button type="submit" style={{...style,background:"#155eef",color:"white"}} disabled={navigation.state !== "idle"}>{navigation.state === "idle" ? "Apply filters" : "Applying…"}</button><Link to="/app/campaigns" onClick={()=>{setQuery("");setOrderedOnly(true);setMinOrders("");setMaxOrders("");setMinSpend("");setLastOrderDays("");setProductQuery("");setCollectionQuery("");setSelected([]);setSelectAllMatching(false);}} style={{...style,textDecoration:"none"}}>Clear filters</Link></div>
-      <div style={{gridColumn:"1 / -1",fontSize:12,color:"#667085"}}>Product and collection filters use synced Shopify line-item IDs, titles and collections. Partial matches ignore uppercase/lowercase. Orders available through Shopify&apos;s standard access or the historic CSV data are included where their line-item details support the selected filter.</div>
+      <div style={{display:"flex",gap:8,alignItems:"end"}}><button type="submit" className="bc-progress-button" aria-busy={navigation.state !== "idle"} style={{...style,background:"var(--bc-primary)",borderColor:"var(--bc-primary)",color:"var(--bc-primary-contrast)"}} disabled={navigation.state !== "idle"}>{navigation.state === "idle" ? "Apply filters" : "Applying…"}</button><Link to="/app/campaigns" onClick={()=>{setQuery("");setOrderedOnly(true);setMinOrders("");setMaxOrders("");setMinSpend("");setLastOrderDays("");setProductQuery("");setCollectionQuery("");setSelected([]);setSelectAllMatching(false);}} style={{...style,textDecoration:"none"}}>Clear filters</Link></div>
+      <div style={{gridColumn:"1 / -1",fontSize:12,color:"var(--bc-muted)"}}>Product and collection filters use synced Shopify line-item IDs, titles and collections. Partial matches ignore uppercase/lowercase. Orders available through Shopify&apos;s standard access or the historic CSV data are included where their line-item details support the selected filter.</div>
     </Form>
-    <fetcher.Form method="post" onSubmit={e=>{if(!window.confirm("Save a campaign for the selected audience? Only recipients with verified WhatsApp opt-in are eligible.")){e.preventDefault();return;}}}>
-      <input type="hidden" name="intent" value="create-campaign"/><input type="hidden" name="scheduleOffsetMinutes" value={String(new Date().getTimezoneOffset())}/><input type="hidden" name="selectAllMatching" value={String(selectAllMatching)}/><input type="hidden" name="audienceSearch" value={query}/><input type="hidden" name="orderedOnly" value={String(orderedOnly)}/>
+    <fetcher.Form method="post" onSubmit={e=>{if((selectAllMatching&&dirtyFilters)||!window.confirm("Save a campaign for the selected audience? Only recipients with verified WhatsApp opt-in are eligible.")){e.preventDefault();return;}}}>
+      <input type="hidden" name="intent" value="create-campaign"/><input type="hidden" name="selectAllMatching" value={String(selectAllMatching)}/><input type="hidden" name="audienceSearch" value={query}/><input type="hidden" name="orderedOnly" value={String(orderedOnly)}/>
       <input type="hidden" name="minOrders" value={minOrders}/><input type="hidden" name="maxOrders" value={maxOrders}/><input type="hidden" name="minSpend" value={minSpend}/><input type="hidden" name="lastOrderDays" value={lastOrderDays}/><input type="hidden" name="productQuery" value={productQuery}/><input type="hidden" name="collectionQuery" value={collectionQuery}/>
       {selected.map(id=><input key={id} type="hidden" name="customerId" value={id}/>)}
-      <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center",marginBottom:10}}><button type="button" style={style} onClick={()=>{setSelected(data.customers.map(c=>c.id));setSelectAllMatching(true)}}>Select all matching ({data.customerCount} customers)</button><span style={{fontSize:13,color:"#667085"}}>{data.eligibleCount} Shopify WhatsApp subscribers</span><button type="button" style={style} onClick={()=>{setSelected([]);setSelectAllMatching(false)}}>Clear selection</button><strong>{selected.length} selected</strong></div>
-      {data.nextCursor && <div style={{display:"flex",justifyContent:"flex-end",marginBottom:10}}><a href={`?${nextPageParams.toString()}`} style={{...style,textDecoration:"none"}}>Next 50 customers →</a></div>}
-      <div style={{overflowX:"auto",border:"1px solid #d0d5dd",borderRadius:8,marginBottom:20}}><table style={{borderCollapse:"collapse",width:"100%",minWidth:900}}><thead><tr>{["Select","Customer","Email","Phone","Orders","Latest order","WhatsApp consent"].map(x=><th key={x} style={{padding:10,textAlign:"left",background:"#f2f4f7"}}>{x}</th>)}</tr></thead><tbody>{data.customers.map(c=><tr key={c.id} style={{borderTop:"1px solid #eaecf0"}}><td style={{padding:10}}><input type="checkbox" checked={selected.includes(c.id)} onChange={e=>{setSelectAllMatching(false);setSelected(old=>e.target.checked?[...new Set([...old,c.id])]:old.filter(id=>id!==c.id))}}/></td><td style={{padding:10}}>{[c.firstName,c.lastName].filter(Boolean).join(" ")||"Unnamed"}</td><td style={{padding:10}}>{c.email||"—"}</td><td style={{padding:10}}>{c.phone||"—"}</td><td style={{padding:10}}>{c.numberOfOrders}</td><td style={{padding:10}}>{c.latestOrder?.orderName||"—"}</td><td style={{padding:10}}><strong>{c.whatsappOptOutAt ? "Suppressed" : c.whatsappConsentState}</strong><div style={{fontSize:12,color:"#667085"}}>{c.whatsappConsentUpdatedAt ? new Date(c.whatsappConsentUpdatedAt).toLocaleDateString("en-IN") : "No Shopify consent record"}</div></td></tr>)}</tbody></table></div>
+      <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center",marginBottom:10}}><button type="button" style={style} onClick={()=>{setSelected(data.customers.map(c=>c.id));setSelectAllMatching(true)}}>Select all matching ({data.customerCount} customers)</button><span style={{fontSize:13,color:"var(--bc-muted)"}}>{data.eligibleCount} Shopify WhatsApp subscribers</span><button type="button" style={style} onClick={()=>{setSelected([]);setSelectAllMatching(false)}}>Clear selection</button><strong>{selectAllMatching?data.customerCount:selected.length} selected</strong></div>
+      {data.nextCursor && <div style={{display:"flex",justifyContent:"flex-end",marginBottom:10}}><Link to={`?${nextPageParams.toString()}`} style={{...style,textDecoration:"none"}}>Next {AUDIENCE_PAGE_SIZE} customers →</Link></div>}
+      <div style={{overflowX:"auto",border:"1px solid var(--bc-border)",borderRadius:8,marginBottom:20}}><table style={{borderCollapse:"collapse",width:"100%",minWidth:900}}><thead><tr>{["Select","Customer","Email","Phone","Orders","Latest order","WhatsApp consent"].map(x=><th key={x} style={{padding:10,textAlign:"left",background:"var(--bc-surface-muted)"}}>{x}</th>)}</tr></thead><tbody>{data.customers.map(c=><tr key={c.id} style={{borderTop:"1px solid var(--bc-border)"}}><td style={{padding:10}}><input type="checkbox" checked={selectAllMatching||selected.includes(c.id)} disabled={selectAllMatching} onChange={e=>{setSelectAllMatching(false);setSelected(old=>e.target.checked?[...new Set([...old,c.id])]:old.filter(id=>id!==c.id))}}/></td><td style={{padding:10}}>{[c.firstName,c.lastName].filter(Boolean).join(" ")||"Unnamed"}</td><td style={{padding:10}}>{c.email||"—"}</td><td style={{padding:10}}>{c.phone||"—"}</td><td style={{padding:10}}>{c.numberOfOrders}</td><td style={{padding:10}}>{c.latestOrder?.orderName||"—"}</td><td style={{padding:10}}><strong>{c.whatsappOptOutAt ? "Suppressed" : c.whatsappConsentState}</strong><div style={{fontSize:12,color:"var(--bc-muted)"}}>{c.whatsappConsentUpdatedAt ? indiaTime(c.whatsappConsentUpdatedAt,true) : "No Shopify consent record"}</div></td></tr>)}</tbody></table></div>
       <h2>Create campaign</h2><div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(260px,1fr))",gap:12}}>
       <label>Campaign name<input name="name" value={name} onChange={e=>setName(e.target.value)} style={{...style,width:"100%",marginTop:6}}/></label>
       <label>Approved template<select name="templateId" value={chosenTemplate} onChange={e=>{setChosenTemplate(e.target.value);setVariableMapping({});setCustomMapping({});}} style={{...style,width:"100%",marginTop:6}}>{data.templates.map(t=><option key={t.id} value={t.id}>{t.name} · {t.language}</option>)}</select></label>
-      <label>Schedule (blank = queue now)<input type="datetime-local" name="scheduledAt" value={scheduledAt} onChange={e=>setScheduledAt(e.target.value)} style={{...style,width:"100%",marginTop:6}}/></label>
+      <label>Schedule in IST (blank = queue now)<input type="datetime-local" name="scheduledAt" value={scheduledAt} onChange={e=>setScheduledAt(e.target.value)} style={{...style,width:"100%",marginTop:6}}/></label>
       {requirements?.header?.format==="IMAGE"&&<div style={{display:"grid",gap:8}}>
         <label>Image header<input name="mediaUrl" value={mediaUrl} onChange={e=>setMediaUrl(e.target.value)} placeholder="Paste a public HTTPS image URL" style={{...inputStyle,marginTop:6}}/></label>
-        <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}><button type="button" style={style} onClick={pickShopifyImage} disabled={imagePickerBusy || imageFetcher.state!=="idle"}>{imagePickerBusy || imageFetcher.state!=="idle" ? "Opening Shopify Files…" : "Choose from Shopify Files"}</button><small style={{color:"#667085"}}>Uses your store&apos;s native Files picker</small></div>
-        {imagePickerError && <p role="alert" style={{color:"#b42318",margin:0}}>{imagePickerError}</p>}
+        <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}><button type="button" style={style} onClick={pickShopifyImage} disabled={imagePickerBusy || imageFetcher.state!=="idle"}>{imagePickerBusy || imageFetcher.state!=="idle" ? "Opening Shopify Files…" : "Choose from Shopify Files"}</button><small style={{color:"var(--bc-muted)"}}>Uses your store&apos;s native Files picker</small></div>
+        {imagePickerError && <p role="alert" style={{color:"var(--bc-danger)",margin:0}}>{imagePickerError}</p>}
       </div>}
       </div>
-      {requirements?.unsupported&&<p style={{color:"#b42318"}}>Current sender does not support this template: {requirements.unsupported}</p>}
-      {requirements&&<div style={{marginTop:16,padding:14,border:"1px solid #d0d5dd",borderRadius:8}}>
+      {requirements?.unsupported&&<p style={{color:"var(--bc-danger)"}}>Current sender does not support this template: {requirements.unsupported}</p>}
+      {requirements&&<div style={{marginTop:16,padding:14,border:"1px solid var(--bc-border)",borderRadius:8}}>
         <h3>Choose what each variable means</h3>
         <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(300px,1fr))",gap:12}}>
-          <div>{[...(requirements.header?.format==="TEXT"?requirements.header.variables:[]).map(v=>({section:"header",key:v.key,label:"Header "+v.label})),...requirements.bodyVariables.map(v=>({section:"body",key:v.key,label:"Body "+v.label})),...requirements.buttons.flatMap(b=>b.variables.map(v=>({section:"button"+b.index,key:v.key,label:b.label+" "+v.label})))].map(v=><div key={v.section+v.key} style={{display:"grid",gridTemplateColumns:"110px 1fr",gap:8,alignItems:"center",margin:"8px 0"}}>
-            <span>{v.label}</span><div style={{display:"grid",gap:5}}>
-              <select name={"map_"+v.section+"."+v.key} value={variableMapping[v.section+"."+v.key] || "firstName"} onChange={e=>setVariableMapping(old=>({...old,[v.section+"."+v.key]:e.target.value}))} style={inputStyle}>
-                <option value="name">Customer full name</option>{fields.map(f=><option key={f.value} value={f.value}>{f.label}</option>)}
-              </select>
-              <input name={"custom_"+v.section+"."+v.key} value={customMapping[v.section+"."+v.key] || ""} onChange={e=>setCustomMapping(old=>({...old,[v.section+"."+v.key]:e.target.value}))} placeholder="Custom text if selected" style={inputStyle}/>
-            </div></div>)}</div>
-          <aside style={{border:"1px solid #d0d5dd",borderRadius:12,background:"#f2f4f7",padding:12,alignSelf:"start",position:"sticky",top:16}}>
-            <strong>WhatsApp message preview</strong>
+          <div>{templateFields(requirements).filter(f=>f.key!=="image").map(f=>{
+            const k=campaignKey(f.key);
+            const source=variableMapping[k]||"firstName";
+            return <div key={k} style={{display:"grid",gap:6,marginBottom:12}}>
+              <label>{f.label}
+                <select name={"map_"+k} value={source} style={inputStyle}
+                  onChange={e=>setVariableMapping({...variableMapping,[k]:e.target.value})}>
+                  {customerFields.map(([id,labelKey,label])=><option key={labelKey} value={id}>{label}</option>)}
+                </select>
+              </label>
+              {source==="custom"&&<input name={"custom_"+k} required maxLength={1024} style={inputStyle}
+                value={customMapping[k]??""} placeholder="Custom text"
+                onChange={e=>setCustomMapping({...customMapping,[k]:e.target.value})}/>}
+            </div>;
+          })}</div>
+          <aside style={{border:"1px solid var(--bc-border)",borderRadius:12,background:"var(--bc-surface-muted)",padding:12,alignSelf:"start",position:"sticky",top:16}}>
+            <label><input type="checkbox" disabled={!data.customers.length} checked={showValues}
+              onChange={event=>setShowValues(event.target.checked)}/> Show customer values</label>
             <label style={{display:"grid",gap:6,marginTop:10}}>Preview with Shopify customer
-              <select value={previewCustomer?.id ?? ""} onChange={event=>setPreviewCustomerId(event.target.value)} style={inputStyle} disabled={data.customers.length===0}>
+              <select value={previewCustomer?.id ?? ""} onChange={event=>{setShowValues(true);setPreviewCustomerId(event.target.value)}} style={inputStyle} disabled={data.customers.length===0}>
                 {data.customers.length===0 && <option value="">No synced customers available</option>}
                 {data.customers.map(customer=><option key={customer.id} value={customer.id}>{[customer.firstName,customer.lastName].filter(Boolean).join(" ") || customer.email || customer.phone || "Unnamed customer"}</option>)}
               </select>
             </label>
-            <div style={{marginTop:12,background:"white",borderRadius:12,padding:12,boxShadow:"0 1px 3px #00000012",minHeight:150}}>
-              {requirements.header?.format==="IMAGE" && (mediaUrl ? <img src={mediaUrl} alt={imageAlt || "WhatsApp template header"} style={{width:"100%",borderRadius:8,marginBottom:8,maxHeight:180,objectFit:"cover"}}/> : <div style={{background:"#e5e7eb",padding:28,borderRadius:8,textAlign:"center",color:"#667085",marginBottom:8}}>Image header preview</div>)}
-              {previewHeader && <strong style={{display:"block",marginBottom:8}}>{previewHeader}</strong>}
-              <p style={{whiteSpace:"pre-wrap",margin:"0 0 8px"}}>{previewBody || "Your approved template body will appear here."}</p>
-              {requirements.footerText && <small style={{color:"#667085"}}>{requirements.footerText}</small>}
-              {requirements.previewButtons.length>0 && <div style={{borderTop:"1px solid #eaecf0",marginTop:10,paddingTop:8,display:"grid",gap:6}}>{requirements.previewButtons.map((button,i)=><div key={i} style={{color:"#1677c8",textAlign:"center",fontWeight:600,fontSize:13}}>{button.label}</div>)}</div>}
-            </div>
-            <p style={{fontSize:12,color:"#667085",marginBottom:0}}>{previewCustomer ? "Preview uses this real Shopify customer. Each campaign recipient receives their own mapped Shopify fields." : "No synced Shopify customer is available for preview. Sync customers to see a real example."}</p>
+            <MessagePreview content={requirements} resolve={previewValue} image={mediaUrl} alt={imageAlt}/>
+            <small>{showValues?"Unresolved fields stay highlighted. Recipients with missing values are skipped.":"Variable labels show what will be personalised."}</small>
           </aside>
         </div>
       </div>}
-      <button style={{...style,marginTop:16,background:"#155eef",color:"white"}} disabled={(!selectAllMatching&&!selected.length)||!template||Boolean(requirements?.unsupported)||fetcher.state!=="idle"}>Save / schedule campaign</button>
+      {selectAllMatching&&dirtyFilters&&<p role="alert">Apply the changed filters and select the audience again before saving.</p>}
+      <button className="bc-progress-button" aria-busy={fetcher.state!=="idle"} style={{...style,marginTop:16,background:"var(--bc-primary)",borderColor:"var(--bc-primary)",color:"var(--bc-primary-contrast)"}} disabled={navigation.state!=="idle"||(selectAllMatching&&dirtyFilters)||(!selectAllMatching&&!selected.length)||!template||Boolean(requirements?.unsupported)||fetcher.state!=="idle"}>{fetcher.state!=="idle" ? "Saving campaign…" : "Save / schedule campaign"}</button>
     </fetcher.Form>
-    {controlFetcher.data?.success && <p role="status" style={{color:"#067647"}}>{controlFetcher.data.success}</p>}
-    {controlFetcher.data?.error && <p role="alert" style={{color:"#b42318"}}>{controlFetcher.data.error}</p>}
+    {controlFetcher.data?.success && <p role="status" style={{color:"var(--bc-success)"}}>{controlFetcher.data.success}</p>}
+    {controlFetcher.data?.error && <p role="alert" style={{color:"var(--bc-danger)"}}>{controlFetcher.data.error}</p>}
     <h2 style={{marginTop:32}}>Campaign management</h2>
-    <p style={{fontSize:12,color:"#667085"}}>Pause stops the worker from claiming more recipients. Delete removes the campaign and its recipient/queue records; actual WhatsApp messages remain in Message Logs and Inbox for an auditable communication history.</p>
-    <div style={{overflowX:"auto"}}><table style={{width:"100%",borderCollapse:"collapse",minWidth:980}}><thead><tr>{["Campaign","Status","Audience","Schedule","Recipient states","Controls"].map(x=><th key={x} style={{padding:10,textAlign:"left",background:"#f2f4f7"}}>{x}</th>)}</tr></thead><tbody>{data.campaigns.map(c=><tr key={c.id} style={{borderTop:"1px solid #eaecf0",verticalAlign:"top"}}>
-      <td style={{padding:10}}>{c.name}<div style={{fontSize:12,color:"#667085"}}>{c.templateName} · {c.templateLanguage}</div></td>
+    <p style={{fontSize:12,color:"var(--bc-muted)"}}>Pause stops the worker from claiming more recipients. Delete removes the campaign and its recipient/queue records; actual WhatsApp messages remain in Message Logs and Inbox for an auditable communication history.</p>
+    <div style={{overflowX:"auto"}}><table style={{width:"100%",borderCollapse:"collapse",minWidth:980}}><thead><tr>{["Campaign","Status","Audience","Schedule","Recipient states","Controls"].map(x=><th key={x} style={{padding:10,textAlign:"left",background:"var(--bc-surface-muted)"}}>{x}</th>)}</tr></thead><tbody>{data.campaigns.map(c=><tr key={c.id} style={{borderTop:"1px solid var(--bc-border)",verticalAlign:"top"}}>
+      <td style={{padding:10}}><Link to={"/app/logs?source=campaign&campaignId="+encodeURIComponent(c.id)}>{c.name}</Link><div style={{fontSize:12,color:"var(--bc-muted)"}}>{c.templateName} · {c.templateLanguage}</div></td>
       <td style={{padding:10}}>{c.status}</td>
       <td style={{padding:10}}>{c.audienceCount}</td>
-      <td style={{padding:10}}>{c.scheduledAt?new Date(c.scheduledAt).toLocaleString("en-IN"):"Immediate"}</td>
-      <td style={{padding:10}}>{Object.entries(c.counts).map(([k,v])=>k+": "+v).join(" · ") || "No recipients"}</td>
+      <td style={{padding:10}}>{c.scheduledAt?indiaTime(c.scheduledAt):"Immediate"}</td>
+      <td style={{padding:10}}><strong>Est. spend {c.spend}</strong>
+        <div>Sent {c.sent} · Delivered {c.delivered} · Read {c.counts.READ??0}</div>
+        <div>Failed {c.counts.FAILED??0} · Queued {c.counts.QUEUED??0} · Review {c.counts.NEEDS_REVIEW??0}</div></td>
       <td style={{padding:10,minWidth:240}}>
         <div style={{display:"flex",gap:6,flexWrap:"wrap",marginBottom:8}}>
           <button type="button" style={style} onClick={()=>reuseCampaign(c)}>Duplicate</button>
-          {data.campaignSendingEnabled && ["DRAFT","QUEUED","SCHEDULED","PAUSED","SENDING"].includes(c.status) && Number(c.counts.QUEUED ?? 0) > 0 && <button type="button" style={{...style,background:"#067647",color:"white",borderColor:"#067647"}} disabled={controlFetcher.state!=="idle"} onClick={()=>setPendingCampaignAction({intent:"send-now",campaignId:c.id,campaignName:c.name,queuedCount:Number(c.counts.QUEUED ?? 0),scheduledAt:c.scheduledAt})}>{c.status==="SENDING"?"Resume queued":"Send now"}</button>}
+          {data.campaignSendingEnabled && ["DRAFT","QUEUED","SCHEDULED","PAUSED","SENDING"].includes(c.status) && Number(c.counts.QUEUED ?? 0) > 0 && <button type="button" style={{...style,background:"var(--bc-primary)",color:"var(--bc-primary-contrast)",borderColor:"var(--bc-primary)"}} disabled={controlFetcher.state!=="idle"} onClick={()=>setPendingCampaignAction({intent:"send-now",campaignId:c.id,campaignName:c.name,queuedCount:Number(c.counts.QUEUED ?? 0),scheduledAt:c.scheduledAt})}>{c.status==="SENDING"?"Resume queued":"Send now"}</button>}
           {["QUEUED","SCHEDULED","SENDING"].includes(c.status) && <controlFetcher.Form method="post"><input type="hidden" name="intent" value="pause-campaign"/><input type="hidden" name="campaignId" value={c.id}/><button type="submit" style={style} disabled={controlFetcher.state!=="idle"}>Pause</button></controlFetcher.Form>}
           {c.status==="PAUSED" && <controlFetcher.Form method="post"><input type="hidden" name="intent" value="resume-campaign"/><input type="hidden" name="campaignId" value={c.id}/><button type="submit" style={style} disabled={controlFetcher.state!=="idle"}>Resume</button></controlFetcher.Form>}
           {["QUEUED","SCHEDULED","SENDING","PAUSED","PREPARING"].includes(c.status) && <button type="button" style={style} disabled={controlFetcher.state!=="idle"} onClick={()=>setPendingCampaignAction({intent:"cancel-campaign",campaignId:c.id,campaignName:c.name})}>Cancel</button>}
-          <button type="button" style={{...style,color:"#b42318",borderColor:"#f0b4b4"}} disabled={controlFetcher.state!=="idle"} onClick={()=>setPendingCampaignAction({intent:"delete-campaign",campaignId:c.id,campaignName:c.name})}>Delete</button>
+          <button type="button" style={{...style,color:"var(--bc-danger)",borderColor:"var(--bc-danger-border)"}} disabled={controlFetcher.state!=="idle"} onClick={()=>setPendingCampaignAction({intent:"delete-campaign",campaignId:c.id,campaignName:c.name})}>Delete</button>
         </div>
         {["QUEUED","SCHEDULED","PAUSED"].includes(c.status) && <details>
-          <summary style={{cursor:"pointer",fontSize:12,color:"#155eef"}}>Edit name / schedule</summary>
+          <summary style={{cursor:"pointer",fontSize:12,color:"var(--bc-link)"}}>Edit name / schedule</summary>
           <controlFetcher.Form method="post" style={{display:"grid",gap:6,marginTop:8}}>
-            <input type="hidden" name="intent" value="update-campaign"/><input type="hidden" name="campaignId" value={c.id}/><input type="hidden" name="scheduleOffsetMinutes" value={String(new Date().getTimezoneOffset())}/>
+            <input type="hidden" name="intent" value="update-campaign"/><input type="hidden" name="campaignId" value={c.id}/>
             <label style={{display:"grid",gap:4,fontSize:12}}>Campaign name<input name="name" defaultValue={c.name} maxLength={120} required style={inputStyle}/></label>
-            <label style={{display:"grid",gap:4,fontSize:12}}>Schedule (blank = queue immediately after resuming)<input name="scheduledAt" type="datetime-local" defaultValue={toDateTimeLocal(c.scheduledAt)} style={inputStyle}/></label>
+            <label style={{display:"grid",gap:4,fontSize:12}}>Schedule in IST (blank = queue immediately after resuming)<input name="scheduledAt" type="datetime-local" defaultValue={scheduleInput(c.scheduledAt)} style={inputStyle}/></label>
             <button type="submit" style={style} disabled={controlFetcher.state!=="idle"}>Save changes</button>
           </controlFetcher.Form>
         </details>}
       </td>
     </tr>)}</tbody></table></div>
-    <p role="status" style={{fontSize:12,marginTop:20,color:data.campaignSendingEnabled?"#067647":"#b42318"}}>
+    <p role="status" style={{fontSize:12,marginTop:20,color:data.campaignSendingEnabled?"var(--bc-success)":"var(--bc-danger)"}}>
       {data.campaignSendingEnabled
-        ? "WhatsApp campaign sending is ON. Send now starts the selected campaign immediately; scheduled campaigns otherwise wait for their scheduled time."
-        : "WhatsApp campaign sending is OFF. Campaigns can be saved. Enable campaign sending in Settings to allow background delivery."}
+        ? "WhatsApp campaign sending is ON. Send now queues the selected campaign for the next worker cycle. Scheduled campaigns wait for their scheduled time."
+        : data.devLocked ? "Dev is isolated. You can save campaigns, but live sending stays off." : "WhatsApp campaign sending is OFF. Campaigns can be saved. Enable campaign sending in Settings to allow background delivery."}
     </p>
     {pendingCampaignAction && (
       <div
@@ -1874,7 +1320,7 @@ export default function CampaignCenter() {
           <p id="bc-campaign-confirm-description">
             <strong>{pendingCampaignAction.campaignName}</strong>
             {pendingCampaignAction.intent === "send-now"
-              ? ` will start sending now to up to ${pendingCampaignAction.queuedCount ?? 0} queued recipients. This overrides any scheduled time. The worker rechecks each recipient's live WhatsApp subscription, phone number, and suppression status before sending.`
+              ? ` will queue delivery on the next worker cycle for up to ${pendingCampaignAction.queuedCount ?? 0} queued recipients. This overrides any scheduled time. The worker rechecks each recipient's live WhatsApp subscription, phone number, and suppression status before sending.`
               : pendingCampaignAction.intent === "delete-campaign"
                 ? " and its recipient/queue records will be permanently deleted. Sent WhatsApp messages and delivery history will remain in Message Logs and Inbox."
                 : " will stop sending remaining queued recipients. A message already in flight may still finish."}
@@ -1894,21 +1340,20 @@ export default function CampaignCenter() {
             >
               <input type="hidden" name="intent" value={pendingCampaignAction.intent} />
               <input type="hidden" name="campaignId" value={pendingCampaignAction.campaignId} />
-              <button
-                type="submit"
-                className={pendingCampaignAction.intent === "delete-campaign" ? "bc-button bc-button-danger" : "bc-button bc-button-primary"}
-                disabled={controlFetcher.state !== "idle"}
-              >
-                {controlFetcher.state !== "idle"
-                  ? pendingCampaignAction.intent === "send-now" ? "Starting…" : "Working…"
-                  : pendingCampaignAction.intent === "send-now"
-                    ? "Start sending now"
-                    : pendingCampaignAction.intent === "delete-campaign"
-                      ? "Delete permanently"
-                      : "Cancel campaign"}
-              </button>
+              {pendingCampaignAction.intent === "cancel-campaign" ? (
+                <button type="submit" className="bc-button bc-button-primary" disabled={controlFetcher.state !== "idle"}>Cancel campaign</button>
+              ) : (
+                <HoldConfirmButton
+                    key={pendingCampaignAction.intent + pendingCampaignAction.campaignId}
+                    className={pendingCampaignAction.intent === "delete-campaign" ? "bc-button bc-button-danger" : "bc-button bc-button-primary"}
+                    disabled={controlFetcher.state !== "idle"}
+                  >
+                    {pendingCampaignAction.intent === "send-now" ? "Hold to start sending" : "Hold to delete"}
+                </HoldConfirmButton>
+              )}
             </controlFetcher.Form>
           </div>
+          {pendingCampaignAction.intent !== "cancel-campaign" && <small className="bc-hold-help" id="bc-hold-help">Hold for 1 second, then release. Keyboard: Enter or Space.</small>}
         </section>
       </div>
     )}
@@ -1919,38 +1364,16 @@ export default function CampaignCenter() {
 export function ErrorBoundary() {
   const error = useRouteError();
   const status = isRouteErrorResponse(error) ? error.status : 500;
-  const detail = isRouteErrorResponse(error)
-    ? [
-        error.statusText,
-        typeof error.data === "string"
-          ? error.data
-          : error.data && typeof error.data === "object" && "message" in error.data
-            ? String(error.data.message)
-            : JSON.stringify(error.data ?? {}),
-      ].filter(Boolean).join(": ")
-    : error instanceof Error
-      ? `${error.name}: ${error.message}`
-      : String(error);
-  const safeDetail = detail
-    .replace(/(token|secret|password)[=: ]+\S+/gi, "$1=[redacted]")
-    .slice(0, 1200);
-  console.error("Customer & Campaign Center route error", { status, detail: safeDetail });
-
+  // Do not render an upstream HTML document, tokens, or raw provider error data.
+  const temporarilyUnavailable = status === 503 || status === 502 || status === 504;
+  console.error("Customer & Campaign Center route error", { status });
   return (
-    <s-page heading="Customer &amp; Campaign Center">
-      <div style={{ maxWidth: 900, margin: "0 auto", padding: 24 }}>
+    <s-page inlineSize="large" heading="Customer &amp; Campaign Center">
+      <div role="alert" style={{ maxWidth: 760, margin: "0 auto", padding: 24, color:"var(--bc-text)" }}>
         <h2>Customer &amp; Campaign Center could not load</h2>
-        <p>Request status: {status}</p>
-        <pre style={{
-          whiteSpace: "pre-wrap",
-          overflowWrap: "anywhere",
-          background: "#fff4f4",
-          border: "1px solid #f0b4b4",
-          borderRadius: 8,
-          padding: 14,
-          color: "#7a271a",
-        }}>{safeDetail || "No additional error details were provided."}</pre>
-        <p>Your synced customer and order records have not been deleted by this page error.</p>
+        <p style={{color:"var(--bc-muted)"}}>{temporarilyUnavailable ? "The app server is temporarily unavailable. Please try again shortly." : "The page ran into a problem. Please reload it to try again."} (Error {status})</p>
+        <button type="button" onClick={() => window.location.reload()} style={{padding:10,borderRadius:8,border:"1px solid var(--bc-border)",background:"var(--bc-primary)",color:"var(--bc-primary-contrast)"}}>Reload page</button>
+        <p style={{color:"var(--bc-muted)"}}>This page error does not delete your saved customer or order records.</p>
       </div>
     </s-page>
   );

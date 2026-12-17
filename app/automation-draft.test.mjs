@@ -1,0 +1,82 @@
+import assert from "node:assert/strict";
+import { validateWorkflow, buildDraftPreview, planDraftTimes } from "./automation-draft.ts";
+const template={id:"t",name:"order",language:"en",category:"UTILITY",components:JSON.stringify([{type:"BODY",text:"Order {{1}} for {{2}}"}])};
+const step={templateId:"t",delaySeconds:30*3600,mapping:{"body.1":"order.number","body.2":"customer.firstName"}};
+const workflow=validateWorkflow("Order follow-up","ORDER_CREATED",[step,{...step,delaySeconds:60}],[template]);
+assert.equal(workflow.steps.length,2);
+assert.match(buildDraftPreview(workflow.steps[0],template),/Order 1001 for Alex/);
+assert.equal(planDraftTimes(workflow.steps,new Date("2026-12-14T00:00:00Z"))[1].toISOString(),"2026-12-15T06:01:00.000Z");
+assert.throws(()=>validateWorkflow("Bad","ORDER_CREATED",[{...step,templateId:"another-shop"}],[template]),/approved template/);
+assert.throws(()=>validateWorkflow("Bad","ORDER_CREATED",[{...step,delaySeconds:-1}],[template]),/Invalid message step/);
+assert.throws(()=>validateWorkflow("Bad","ORDER_CREATED",[{...step,mapping:{}}],[template]),/Map/);
+assert.throws(()=>validateWorkflow("Bad","ORDER_CREATED",[{...step,mapping:{"body.1":"shipment.trackingNumber","body.2":"customer.firstName"}}],[template]),/Map/);
+console.log("Passed workflow draft validation, preview, mapping and cumulative delay checks.");
+
+const {customerFields,composeCampaign,customerValue}=await import("./composer.ts");
+const {deliveryPrice,spendText,messageCost}=await import("./meta-cost.ts");
+for(const [id,source] of customerFields){
+  const custom={"body.2":"Bowchika"};
+  const mapped={...step,custom,mapping:{...step.mapping,"body.2":source}};
+  assert.doesNotThrow(()=>validateWorkflow("Field "+id,"ORDER_CREATED",[mapped],[template]));
+}
+const campaign={templateComponents:JSON.stringify([
+  {type:"HEADER",format:"TEXT",text:"Hi {{1}}"},
+  {type:"BODY",text:"{{1}} · {{2}} · {{3}}"},
+  {type:"BUTTONS",buttons:[{type:"URL",text:"Shop",url:"https://example.com/{{1}}"}]}
+]),variableMappingJson:JSON.stringify({"body.1":"latestOrder.orderDate","body.2":"latestOrder.productName","body.3":"custom","custom.body.3":"Offer","button0.1":"custom","custom.button0.1":"sale"}),mediaUrl:null};
+const customer={firstName:"Alex",lastName:"Shah",latestOrder:{processedAt:"2026-12-01T20:00:00Z",lineItemsJson:'[{"title":"Jersey"}]'}};
+const output=composeCampaign(campaign,JSON.stringify(customer));
+assert.match(output.preview,/Hi Alex/);
+assert.match(output.preview,/2 Dec 2026 · Jersey · Offer/);
+assert.match(output.preview,/example.com\/sale/);
+assert.equal(customerValue("name",customer),"Alex Shah");
+assert.throws(()=>composeCampaign(campaign,"{}"));
+const date=new Date("2026-12-16T00:00:00Z");
+const quote=(status,category,type="regular",phone="919000000000")=>deliveryPrice(status,phone,{category,type},date);
+const paid=quote("DELIVERED","marketing");
+assert.equal(paid.units,8631);
+assert.equal(quote("DELIVERED","utility").units,1150);
+assert.equal(quote("DELIVERED","utility","free_customer_service").units,0);
+assert.equal(quote("DELIVERED","marketing","free_entry_point").units,0);
+assert.equal(quote("DELIVERED","marketing","regular","12025550123"),null);
+for(const state of ["SENT","FAILED","READ"])assert.equal(quote(state,"marketing"),null);
+assert.match(spendText(50*paid.units,50,50),/43.16/);
+assert.match(messageCost("READ",paid),/0.8631/);
+assert.match(spendText(0,0,1),/unpriced/);
+console.log("Passed campaign mapping, draft field parity and delivery pricing checks.");
+
+const {indiaTime,scheduleInput,parseSchedule}=await import("./india-time.ts");
+assert.equal(parseSchedule("2026-12-17T00:05").toISOString(),"2026-12-16T18:35:00.000Z");
+assert.equal(scheduleInput("2026-12-16T18:35:00Z"),"2026-12-17T00:05");
+assert.equal(indiaTime("2026-12-16T18:35:00Z"),"17/12/2026 · 00:05 IST");
+assert.equal(parseSchedule(""),null);
+assert.ok(Number.isNaN(parseSchedule("2026-02-30T00:00").getTime()));
+assert.match(messageCost("SIMULATED"),/0.00/);
+
+assert.doesNotThrow(()=>validateWorkflow("Payment confirmed","ORDER_PAID",[step],[template]));
+assert.throws(()=>validateWorkflow("Payment confirmed","ORDER_PAID",[{...step,mapping:{"body.1":"shipment.trackingNumber","body.2":"customer.firstName"}}],[template]),/Map/);
+
+const {verifiedOrderContext}=await import("./automation-context.ts");
+const order={id:"gid://shopify/Order/1",name:"#1001",cancelledAt:null,displayFinancialStatus:"PARTIALLY_PAID",phone:"+919000000000",currentTotalPriceSet:{shopMoney:{amount:"1199",currencyCode:"INR"}},shippingAddress:{address1:"Example",city:"Delhi",country:"India",phone:"+919000000000"},customer:{id:"gid://shopify/Customer/1",firstName:"Alex",lastName:"Shah",numberOfOrders:1,amountSpent:{amount:"1199",currencyCode:"INR"},defaultEmailAddress:null,defaultPhoneNumber:{phoneNumber:"+919000000000",whatsAppMarketingConsent:{state:"SUBSCRIBED",updatedAt:null}}},lineItems:{pageInfo:{hasNextPage:false},nodes:[{name:"Gaming Tee",quantity:1}]}};
+assert.equal(verifiedOrderContext(order,"ORDER_PAID"),null);
+assert.equal(verifiedOrderContext({...order,displayFinancialStatus:"PAID"},"ORDER_PAID").values["order.total"],"1199.00");
+assert.equal(verifiedOrderContext({...order,cancelledAt:"2026-12-17T00:00:00Z"},"ORDER_CREATED"),null);
+assert.equal(verifiedOrderContext({...order,phone:"+919000000001"},"ORDER_CREATED"),null);
+assert.equal(verifiedOrderContext({...order,customer:{...order.customer,defaultPhoneNumber:{...order.customer.defaultPhoneNumber,whatsAppMarketingConsent:{state:"UNSUBSCRIBED"}}}},"ORDER_CREATED"),null);
+assert.equal(verifiedOrderContext({...order,lineItems:{...order.lineItems,pageInfo:{hasNextPage:true}}},"ORDER_CREATED").values["order.products"],"");
+console.log("Verified send-time order, payment, cancellation, recipient and consent safeguards.");
+
+// A conversation draft reuses the shared template renderer without the large preview header.
+const {createElement}=await import("react");
+const {renderToStaticMarkup}=await import("react-dom/server");
+const {MessagePreview}=await import("./MessagePreview.tsx");
+const {getWhatsAppTemplateRequirements}=await import("./whatsapp-shared.ts");
+const previewContent=getWhatsAppTemplateRequirements(JSON.stringify([{type:"BODY",text:"Hello *{{1}}* and {{2}}"}]));
+const inlinePreview=renderToStaticMarkup(createElement(MessagePreview,{variant:"conversation",content:previewContent,resolve:key=>key==="body.1"?"Alex":undefined}));
+assert.match(inlinePreview,/wa-preview-conversation/);
+assert.match(inlinePreview,/<strong>.*Alex.*<\/strong>/);
+assert.match(inlinePreview,/body 2/);
+assert.doesNotMatch(inlinePreview,/wa-title|\*Alex\*/);
+const cardPreview=renderToStaticMarkup(createElement(MessagePreview,{content:previewContent,resolve:()=>undefined}));
+assert.match(cardPreview,/wa-title/);
+console.log("Verified inline conversation preview, live variable rendering and shared card preview.");

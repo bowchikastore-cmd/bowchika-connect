@@ -1,3 +1,5 @@
+import { deliveryPrice } from "../meta-cost";
+import { isOwnerChat } from "../inbox-read.server";
 import { Prisma } from "@prisma/client";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
@@ -85,7 +87,7 @@ const processIncomingMessage = async (
   }
   const whatsappMessageId = message.id;
   const phoneNumber = getCustomerPhone(message.from);
-  if (!phoneNumber) return;
+  if (!phoneNumber || (process.env.BOWCHIKA_DEV_SHOP && !isOwnerChat(shop,phoneNumber))) return;
   const rawType = typeof message.type === "string" ? message.type : "unknown";
   const type = /^[a-z_]{1,32}$/i.test(rawType)
     ? rawType.toUpperCase()
@@ -288,12 +290,21 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         ) {
           continue;
         }
+        if (process.env.BOWCHIKA_DEV_SHOP && !isOwnerChat(shop, getCustomerPhone(statusEvent.recipient_id) ?? "")) continue;
         const whatsappMessageId = statusEvent.id;
         const transition = getWhatsAppStatusTransition(statusEvent.status);
         if (!transition) continue;
         const eventAt = parseEventDate(statusEvent.timestamp);
         const providerError = transition.status === "FAILED" ? (asRecords(statusEvent.errors).map(formatWhatsAppProviderError).filter(Boolean).join(" ; ").slice(0, 2000) || null) : null;
         const applyStatusTransition = async (transaction: Prisma.TransactionClient) => {
+          const price=deliveryPrice(transition.status,statusEvent.recipient_id,statusEvent.pricing,eventAt);
+          if(price){
+            await transaction.whatsAppDeliveryPrice.upsert({
+              where:{shop_whatsappMessageId:{shop,whatsappMessageId}},
+              create:{shop,whatsappMessageId,...price,deliveredAt:eventAt},
+              update:{},
+            });
+          }
           await transaction.whatsAppMessage.updateMany({
             where: {
               shop,
@@ -302,6 +313,12 @@ export const action = async ({ request }: ActionFunctionArgs) => {
             },
             data: { status: transition.status, ...(providerError ? { providerError } : {}) },
           });
+          if(transition.status==="DELIVERED"){
+            // A late delivery receipt must fill the timestamp without downgrading READ.
+            await transaction.whatsAppCampaignRecipient.updateMany({
+              where:{shop,whatsappMessageId,status:"READ",deliveredAt:null},data:{deliveredAt:eventAt}
+            });
+          }
           const campaignStatusData: { status: string; deliveredAt?: Date; readAt?: Date; failedAt?: Date; error?: string } = {
             status: transition.status,
             ...(transition.status === "DELIVERED" ? { deliveredAt: eventAt } : {}),

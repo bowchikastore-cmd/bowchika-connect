@@ -1,5 +1,5 @@
 import type { HeadersFunction, LinksFunction, LoaderFunctionArgs } from "react-router";
-import { Link, Outlet, useLoaderData, useRouteError } from "react-router";
+import { Link, Outlet, useLoaderData, useNavigation, useRouteError } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 import { AppProvider } from "@shopify/shopify-app-react-router/react";
 
@@ -20,6 +20,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 
 export default function App() {
   const { apiKey } = useLoaderData<typeof loader>();
+  const navigation = useNavigation();
+  const loadingPage = navigation.state !== "idle" && (!navigation.formMethod || navigation.formMethod.toUpperCase() === "GET");
 
   return (
     <AppProvider apiKey={apiKey}>
@@ -37,12 +39,16 @@ export default function App() {
           <s-app-nav>
             <s-link {...workspaceLinkProps}>Dashboard</s-link>
             <s-link href="/app/campaigns">Campaigns</s-link>
+            <s-link href="/app/automations">Automations</s-link>
             <s-link href="/app/inbox">Inbox</s-link>
             <s-link href="/app/logs">Message Logs</s-link>
             <s-link href="/app/settings">Settings</s-link>
           </s-app-nav>
-          <main className="bc-main"><Outlet /></main>
-          <footer className="bc-footer">Made by Rudraksh, with GPT &amp; a questionable amount of coffee ☕❤️</footer>
+          <main className="bc-main" aria-busy={loadingPage}>
+            {loadingPage && <div className="bc-route-handoff" aria-hidden="true"><span /><span /><span /></div>}
+            <Outlet />
+          </main>
+          <footer className="bc-footer">Made by Rudraksh, with GPT &amp; a questionable amount of coffee ☕<span className="bc-liquid-heart">❤️</span></footer>
         </div>
       </ThemeProvider>
     </AppProvider>
