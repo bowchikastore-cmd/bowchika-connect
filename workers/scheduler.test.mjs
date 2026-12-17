@@ -24,3 +24,16 @@ await consumeScheduled(live,[message({...tick,scheduledAt:now-31*60_000})],run,(
 await consumeScheduled(live,[message(tick)],async()=>{throw Error("test")},()=>{},now);assert.equal(retries,1);
 await consumeScheduled({...live,WHATSAPP_EMERGENCY_STOP:"true"},[message(tick)],run,()=>{},now);assert.equal(runs,1);
 console.log("Passed scheduler probe, hard stop, bounded continuation, expiry and failure retry tests.");
+
+const syncTime=Math.floor(now/(5*60000))*5*60000;
+const syncEnv={...live,BOWCHIKA_SYNC_ENABLED:"true",WHATSAPP_EMERGENCY_STOP:"true"};
+await enqueueScheduled(syncEnv,syncTime);
+const syncJob=sent.at(-1);assert.equal(syncJob.kind,"sync");
+let syncRuns=0;
+await consumeScheduled(syncEnv,[message(syncJob)],run,()=>{},syncTime,undefined,async()=>{syncRuns++;return{processed:1,dueCount:1}});
+assert.equal(syncRuns,1);assert.equal(runs,1);assert.equal(sent.at(-1).kind,"sync");assert.equal(sent.at(-1).hop,1);
+await consumeScheduled({...syncEnv,BOWCHIKA_SYNC_ENABLED:"false"},[message(syncJob)],run,()=>{},syncTime,undefined,async()=>{syncRuns++;return{processed:1,dueCount:1}});
+assert.equal(syncRuns,1);
+console.log("Scheduler incremental sync is separately gated and never invokes the sending callback.");
+
+const before=sent.length;await enqueueScheduled({...env,BOWCHIKA_SYNC_ENABLED:"true"},syncTime,false);assert.equal(sent.length,before+1);assert.equal(sent.at(-1).kind,"sync");
