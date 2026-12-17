@@ -35,3 +35,5 @@ assert.equal(syncRuns,1);assert.equal(runs,1);assert.equal(sent.at(-1).kind,"syn
 await consumeScheduled({...syncEnv,BOWCHIKA_SYNC_ENABLED:"false"},[message(syncJob)],run,()=>{},syncTime,undefined,async()=>{syncRuns++;return{processed:1,dueCount:1}});
 assert.equal(syncRuns,1);
 console.log("Scheduler incremental sync is separately gated and never invokes the sending callback.");
+
+const before=sent.length;await enqueueScheduled({...env,BOWCHIKA_SYNC_ENABLED:"true"},syncTime,false);assert.equal(sent.length,before+1);assert.equal(sent.at(-1).kind,"sync");
