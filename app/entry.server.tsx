@@ -98,3 +98,5 @@ export async function verifyProductionDatabase(connectionString:string){
     await client.whatsAppDeliverySettings.findUnique({where:{shop:"2dcdue-dq.myshopify.com"},select:{senderEngine:true}});
   });
 }
+
+export { runScheduledShopifySync } from "./shopify-sync.server";
