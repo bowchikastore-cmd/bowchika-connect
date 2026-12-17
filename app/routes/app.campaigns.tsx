@@ -11,7 +11,6 @@ import { Form, Link, isRouteErrorResponse, useFetcher, useLoaderData, useNavigat
 import { useAppBridge } from "@shopify/app-bridge-react";
 import { authenticate } from "../shopify.server";
 import prisma from "../db.server";
-import {upsertMirrorRows} from "../mirror-sync.server";
 import {persistApprovedTemplates, type ApprovedTemplateInput} from "../template-sync.server";
 import { normalizeE164Phone, getWhatsAppTemplateRequirements } from "../whatsapp-shared";
 import { getConfiguredWhatsAppShop, getWhatsAppDeliverySettings, getWhatsAppConfig, getWhatsAppBusinessAccountId, WhatsAppApiError, whatsAppApiErrorMessage } from "../whatsapp.server";
