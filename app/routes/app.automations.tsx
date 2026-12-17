@@ -5,7 +5,7 @@ import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { Link, redirect, useFetcher, useLoaderData, useSearchParams, useRevalidator } from "react-router";
 import prisma from "../db.server";
 import { authenticate } from "../shopify.server";
-import { devAutomationTestAllowed, setWorkflowTestMode, reviseWorkflow } from "../automation-test-engine.server";
+import { devAutomationTestAllowed, setWorkflowTestMode, reviseWorkflow, liveAutomationAllowed, setWorkflowLiveMode } from "../automation-test-engine.server";
 import { allowedSources, triggerOptions, validateWorkflow, variablesFor, type DraftStep, type TemplateDefinition, type VariableSource } from "../automation-draft";
 import { getWhatsAppTemplateRequirements } from "../whatsapp-shared";
 const select={id:true,name:true,language:true,category:true,components:true} as const;
@@ -13,20 +13,27 @@ export const loader=async({request}:LoaderFunctionArgs)=>{
   const {session}=await authenticate.admin(request);
   const id=new URL(request.url).searchParams.get("id");
   const testAllowed=devAutomationTestAllowed(session.shop);
+  const liveAllowed=liveAutomationAllowed(session.shop);
   const [templates,drafts,selected,receipts,jobs]=await Promise.all([
     prisma.approvedWhatsAppTemplate.findMany({where:{shop:session.shop},orderBy:{name:"asc"},select}),
-    prisma.automationWorkflowDraft.findMany({where:{shop:session.shop},orderBy:{updatedAt:"desc"},take:100,select:{id:true,name:true,trigger:true,revision:true,updatedAt:true,testEnabledAt:true}}),
+    prisma.automationWorkflowDraft.findMany({where:{shop:session.shop},orderBy:{updatedAt:"desc"},take:100,select:{id:true,name:true,trigger:true,revision:true,updatedAt:true,testEnabledAt:true,liveEnabledAt:true}}),
     id?prisma.automationWorkflowDraft.findFirst({where:{id,shop:session.shop}}):null,
     prisma.shopifyLifecycleReceipt.findMany({where:{shop:session.shop},orderBy:{receivedAt:"desc"},take:20,select:{id:true,topic:true,trigger:true,reportedStatus:true,hasTracking:true,receivedAt:true}}),
-    testAllowed?prisma.automationTestJob.findMany({where:{shop:session.shop},orderBy:{createdAt:"desc"},take:50,select:{id:true,workflowName:true,templateName:true,stepIndex:true,dueAt:true,status:true,reason:true,finishedAt:true}}):[],
+    (testAllowed||liveAllowed)?prisma.automationTestJob.findMany({where:{shop:session.shop,mode:liveAllowed?"LIVE":"TEST"},orderBy:{createdAt:"desc"},take:50,select:{id:true,workflowName:true,templateName:true,stepIndex:true,dueAt:true,status:true,reason:true,finishedAt:true}}):[],
   ]);
   const testWindowOpen=Number(process.env.BOWCHIKA_DEV_PROBE_UNTIL??"0")>Date.now();
-  return {templates,drafts,receipts,jobs,testAllowed,testWindowOpen,selected:selected?{...selected,steps:JSON.parse(selected.stepsJson) as DraftStep[]}:null};
+  return {templates,drafts,receipts,jobs,testAllowed,liveAllowed,testWindowOpen,selected:selected?{...selected,steps:JSON.parse(selected.stepsJson) as DraftStep[]}:null};
 };
 export const action=async({request}:ActionFunctionArgs)=>{
   const {session}=await authenticate.admin(request);
   const form=await request.formData();
   const intent=String(form.get("intent")??"save");
+  if(intent==="enable-live"||intent==="disable-live"){
+    if(!liveAutomationAllowed(session.shop))return Response.json({error:"Live automation is unavailable until verified."},{status:403});
+    const id=String(form.get("id")??"");const revision=Number(form.get("revision"));
+    if(!id||!Number.isSafeInteger(revision)||revision<1)return Response.json({error:"Reload the saved workflow."},{status:409});
+    try{const changed=await setWorkflowLiveMode(prisma,session.shop,id,revision,intent==="enable-live");if(!changed)return Response.json({error:"Reload the changed workflow."},{status:409});return redirect("/app/automations?id="+encodeURIComponent(id));}catch(error){return Response.json({error:error instanceof Error?error.message:"Unable to change workflow."},{status:400});}
+  }
   if(intent==="enable-test"||intent==="disable-test"){
     if(!devAutomationTestAllowed(session.shop))return Response.json({error:"Test mode is restricted to the isolated Dev store."},{status:403});
     const id=String(form.get("id")??"");
@@ -50,7 +57,7 @@ export const action=async({request}:ActionFunctionArgs)=>{
       if(!Number.isSafeInteger(revision)||revision<1)return Response.json({error:"Reload this draft before saving."},{status:409});
       const changed=await reviseWorkflow(prisma,session.shop,id,revision,data);
       if(!changed)return Response.json({error:"This draft changed or is no longer available. Reload before saving."},{status:409});
-      return Response.json({success:"Draft saved; any active test mode is paused. No messages will send.",id,revision:revision+1});
+      return Response.json({success:"Draft saved; any active workflow is paused.",id,revision:revision+1});
     }
     const created=await prisma.automationWorkflowDraft.create({data:{shop:session.shop,...data}});
     return redirect("/app/automations?id="+encodeURIComponent(created.id));
@@ -352,6 +359,16 @@ function TestControls({
     </section>
   );
 }
+function LiveControls({id,revision,enabled}:{id:string;revision:number;enabled:boolean}){
+  const toggle=useFetcher<{error?:string}>();
+  return <section className="bc-log-card"><h2>Live order automation</h2>
+    <p>{enabled?"Enabled for new events only":"Disabled"}</p>
+    <small>Approved utility templates only. Requires current WhatsApp opt-in, fresh order data and the master sending switch.</small>
+    <toggle.Form method="post"><input type="hidden" name="id" value={id}/><input type="hidden" name="revision" value={revision}/>
+      <button type="submit" name="intent" className="bc-button" disabled={toggle.state!=="idle"} value={enabled?"disable-live":"enable-live"}>{enabled?"Pause automation":"Enable automation"}</button></toggle.Form>
+    {toggle.data?.error&&<p role="alert">{toggle.data.error}</p>}
+  </section>;
+}
 export default function Automations() {
   const data = useLoaderData<typeof loader>();
   const [params] = useSearchParams();
@@ -365,7 +382,7 @@ export default function Automations() {
           <>
             <div className="wa-bar">
               <Link to="/app/automations">← All automations</Link>
-              <span className="wa-pill">Customer sending off</span>
+              <span className="wa-pill">{data.selected?.liveEnabledAt?"Live enabled":"Customer sending off"}</span>
             </div>
             <h1>{data.selected ? "Edit automation" : "New automation"}</h1>
             <WorkflowEditor
@@ -377,6 +394,7 @@ export default function Automations() {
               selected={data.selected}
               templates={data.templates}
             />
+            {data.liveAllowed && data.selected && <LiveControls id={data.selected.id} revision={data.selected.revision} enabled={Boolean(data.selected.liveEnabledAt)}/>}
             {data.testAllowed && data.selected && (
               <TestControls
                 id={data.selected.id}
@@ -391,13 +409,12 @@ export default function Automations() {
             <header>
               <h1>Automations</h1>
               <p>
-                Manage Shopify triggers and WhatsApp messages. Customer sending
-                is off.
+                Manage Shopify triggers and WhatsApp messages. {data.liveAllowed?"Enable individual verified order workflows.":"Customer automation sending is off."}
               </p>
             </header>
             <div className="wa-bar">
               <div className="wa-tabs">
-                {["Automations", "Test activity"].map((title, i) => (
+                {["Automations", data.liveAllowed?"Activity":"Test activity"].map((title, i) => (
                   <button
                     key={title}
                     type="button"
@@ -429,18 +446,16 @@ export default function Automations() {
             {activity ? (
               <>
                 {" "}
-                {data.testAllowed && (
+                {(data.testAllowed||data.liveAllowed) && (
                   <section className="bc-log-card" style={{ display: "grid" }}>
                     <h2 style={{ fontSize: 17, margin: 0 }}>
-                      Test execution history
+                      {data.liveAllowed?"Execution history":"Test execution history"}
                     </h2>
                     <small>
-                      Simulated jobs only. No provider messages are sent. The
-                      Dev acceptance scheduler processes due jobs during its
-                      bounded test window.
+                      {data.liveAllowed?"Accepted messages and later delivery status appear in Message Logs.":"Simulated jobs only. No provider messages are sent."}
                     </small>
                     {!data.jobs.length && (
-                      <p>No workflow test jobs recorded.</p>
+                      <p>No workflow jobs recorded.</p>
                     )}
                     {data.jobs.map((job) => (
                       <div
@@ -467,12 +482,10 @@ export default function Automations() {
                 )}
                 <section className="bc-log-card" style={{ display: "grid" }}>
                   <h2 style={{ fontSize: 17, margin: 0 }}>
-                    Recent Shopify test events
+                    Recent Shopify events
                   </h2>
                   <small>
-                    Authenticated Dev event history. Enabled test workflows can
-                    schedule simulated jobs; a reported event is not send-time
-                    verification.
+                    Authenticated event history. A reported event is not send-time verification.
                   </small>
                   {data.receipts.map((r) => (
                     <div
@@ -489,7 +502,7 @@ export default function Automations() {
                       })}
                     </div>
                   ))}
-                  {!data.receipts.length && <p>No test events received.</p>}
+                  {!data.receipts.length && <p>No events received.</p>}
                 </section>
               </>
             ) : (
@@ -526,7 +539,7 @@ export default function Automations() {
                           </td>
                           <td>
                             <span className="wa-pill">
-                              {d.testEnabledAt ? "Test mode" : "Draft"}
+                              {d.liveEnabledAt?"Live":d.testEnabledAt ? "Test mode" : "Draft"}
                             </span>
                           </td>
                           <td>

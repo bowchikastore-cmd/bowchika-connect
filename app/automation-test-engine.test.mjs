@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import {randomUUID} from "node:crypto";
 import prisma from "./db.server.ts";
 import {normalizeLifecycleReceipt} from "./shopify-lifecycle.server.ts";
-import {captureAndPlanTestEvent,processDueTestJobs,setWorkflowTestMode,reviseWorkflow} from "./automation-test-engine.server.ts";
+import {captureAndPlanTestEvent,processDueTestJobs,setWorkflowTestMode,reviseWorkflow,validateLiveWorkflow,liveAutomationAllowed} from "./automation-test-engine.server.ts";
 
 const shop="automation-ci-"+randomUUID()+".myshopify.com";
 const other=shop.replace("automation-ci","other-ci");
@@ -12,6 +12,9 @@ const event=(topic,id,seconds,deliveryId=randomUUID())=>normalizeLifecycleReceip
 try {
   const template=await prisma.approvedWhatsAppTemplate.create({data:{shop,metaTemplateId:randomUUID(),name:"ci_order",language:"en",category:"UTILITY",components:JSON.stringify([{type:"BODY",text:"Order {{1}}"}])}});
   const step={templateId:template.id,delaySeconds:0,mapping:{"body.1":"order.number"}};
+  assert.equal(liveAutomationAllowed(shop),false);
+  assert.doesNotThrow(()=>validateLiveWorkflow("Payment","ORDER_PAID",[step],[template]));
+  assert.throws(()=>validateLiveWorkflow("Marketing","ORDER_PAID",[step],[{...template,category:"MARKETING"}]),/utility/);
   const data={name:"Test order workflow",trigger:"ORDER_CREATED",stepsJson:JSON.stringify([step,{...step,delaySeconds:60}])};
   const draft=await prisma.automationWorkflowDraft.create({data:{shop,...data}});
   assert.equal(await setWorkflowTestMode(prisma,other,draft.id,1,true,time),false);

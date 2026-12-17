@@ -87,3 +87,5 @@ export async function recordDevSchedulerProbe(connectionString: string, schedule
 export {syncInBackground} from "./owner-feed.server";
 
 export { runScheduledShopifySync } from "./shopify-sync.server";
+
+export { processDueLiveAutomation } from "./automation-delivery.server";
