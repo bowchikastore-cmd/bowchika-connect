@@ -31,6 +31,8 @@ const isIsolatedDev = (env: Bindings) =>
 function launchPage(request:Request,env:Bindings):Response|null {
   const url=new URL(request.url);
   if(url.pathname!=="/" || !["GET","HEAD"].includes(request.method))return null;
+  // Keep the local preview\u0027s SSR smoke path; hosted Workers use the cheap launch page.
+  if(env.BOWCHIKA_DEV_RELEASE==="local")return null;
   const expected=env.BOWCHIKA_DEV_SHOP??"2dcdue-dq.myshopify.com";
   if(url.searchParams.get("shop")===expected)return Response.redirect(new URL("/app"+url.search,url),302);
   // The root is not a public app or login form. The actual app is authenticated in Shopify.
