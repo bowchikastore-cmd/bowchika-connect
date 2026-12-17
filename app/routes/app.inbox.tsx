@@ -485,12 +485,14 @@ function TemplateInputFields({
   onChange,
   disabled,
   idPrefix,
+  showPreview = true,
 }: {
   template: TemplateOption | undefined;
   input: WhatsAppTemplateInput;
   onChange: (next: WhatsAppTemplateInput) => void;
   disabled: boolean;
   idPrefix: string;
+  showPreview?: boolean;
 }) {
   const requirements: WhatsAppTemplateRequirements | null =
     template?.requirements ?? null;
@@ -628,7 +630,7 @@ function TemplateInputFields({
           </label>
         )),
       )}
-      {requirements && template && !requirements.unsupported && (
+      {showPreview && requirements && template && !requirements.unsupported && (
         <div className="bc-template-preview" aria-live="polite">
           <MessagePreview content={requirements} resolve={key=>values[key]}
             image={input.header?.mediaType==="url"?input.header.value:undefined}/>
@@ -637,6 +639,7 @@ function TemplateInputFields({
           )}
         </div>
       )}
+      {!showPreview && validationMessage && <p className="bc-template-validation" role="status">{validationMessage}</p>}
     </>
   );
 }
@@ -680,6 +683,13 @@ export default function InboxPage() {
   const [clientRequestId, setClientRequestId] = useState("");
   const [replyText, setReplyText] = useState("");
   const [replyTemplateInput, setReplyTemplateInput] = useState<WhatsAppTemplateInput>({});
+  const composingConversation=useRef(activeId);
+  useEffect(()=>{
+    if(composingConversation.current===activeId)return;
+    composingConversation.current=activeId;
+    setReplyText("");setReplyTemplateInput({});setTemplateId("");setMode("reply");
+    setClientRequestId(globalThis.crypto.randomUUID());
+  },[activeId]);
   useEffect(() => {
     if (!clientRequestId) {
       setClientRequestId(globalThis.crypto.randomUUID());
@@ -786,6 +796,19 @@ export default function InboxPage() {
         ? new Date(selectedConversation.lastInboundAt)
         : null,
     );
+
+  const templateMode = testSendAvailable && mode === "template";
+  const previewRequirements = selectedTemplate?.requirements ?? undefined;
+  const previewValues = previewRequirements ? inputMap(previewRequirements,replyTemplateInput) : {};
+  const modeSwitch = <div className="bc-reply-mode" role="group" aria-label="Message type">
+    <button type="button" aria-pressed={mode==="reply"} disabled={actionFetcher.state!=="idle"} onClick={()=>setMode("reply")}>Text reply</button>
+    <button type="button" aria-pressed={mode==="template"} disabled={actionFetcher.state!=="idle"} onClick={()=>setMode("template")}>Approved template</button>
+  </div>;
+  useEffect(()=>{
+    if(!templateMode || olderPage)return;
+    const list=historyRef.current;
+    if(list)list.scrollTop=list.scrollHeight;
+  },[templateMode,templateId,olderPage]);
 
   return (
     <s-page inlineSize="large" heading="WhatsApp Inbox">
@@ -972,7 +995,7 @@ export default function InboxPage() {
             {(conversationPage>1||hasMoreConversations)&&<nav className="bc-inbox-pagination" aria-label="Conversation pages">{conversationPage>1&&<Link className="bc-button" to={`/app/inbox?q=${encodeURIComponent(conversationSearch)}&page=${conversationPage-1}`}>Previous</Link>}<span>Page {conversationPage}</span>{hasMoreConversations&&<Link className="bc-button" to={`/app/inbox?q=${encodeURIComponent(conversationSearch)}&page=${conversationPage+1}`}>Next</Link>}</nav>}
           </aside>
 
-          <section className={`bc-message-panel${testSendAvailable ? "" : " bc-read-only"}`} aria-label="Message history">
+          <section className={`bc-message-panel${testSendAvailable ? "" : " bc-read-only"}${templateMode ? " is-template-mode" : ""}`} aria-label="Message history">
             {selectedConversation ? (
               <>
                 <header className="bc-message-header">
@@ -1026,34 +1049,20 @@ export default function InboxPage() {
                   {messages.length === 0 && (
                     <p className="bc-empty-state">No messages in this conversation yet.</p>
                   )}
+                  {templateMode && <div className="bc-inbox-draft-preview" aria-label="Unsent template preview">
+                    <div className="bc-inbox-draft-label"><strong>Template preview</strong><span>Not sent</span></div>
+                    <MessagePreview variant="conversation" content={previewRequirements && !previewRequirements.unsupported ? previewRequirements : undefined} resolve={key=>previewValues[key]} image={replyTemplateInput.header?.mediaType==="url"?replyTemplateInput.header.value:undefined}/>
+                  </div>}
                 </div>
 
-                {actionFetcher.data?.error && (
-                  <p className="bc-inbox-error" role="alert">{actionFetcher.data.error}</p>
-                )}
-                {actionFetcher.data?.success && (
-                  <p className="bc-inbox-success" role="status">{actionFetcher.data.success}</p>
-                )}
+                {(actionFetcher.data?.error || actionFetcher.data?.success) && (!actionFetcher.data.conversationId || actionFetcher.data.conversationId===activeId) && <div className="bc-inbox-action-feedback">
+                  {actionFetcher.data.error && <p className="bc-inbox-error" role="alert">{actionFetcher.data.error}</p>}
+                  {actionFetcher.data.success && <p className="bc-inbox-success" role="status">{actionFetcher.data.success}</p>}
+                </div>}
 
-                {testSendAvailable && <actionFetcher.Form method="post" className="bc-reply-form">
+                {testSendAvailable && <actionFetcher.Form method="post" className={`bc-reply-form ${templateMode?"bc-template-editor":"bc-text-composer"}`}>
                   <input type="hidden" name="conversationId" value={selectedConversation.id} />
                   <input type="hidden" name="clientRequestId" value={clientRequestId} />
-                  <div className="bc-reply-mode" role="group" aria-label="Message type">
-                    <button
-                      type="button"
-                      aria-pressed={mode === "reply"}
-                      onClick={() => setMode("reply")}
-                    >
-                      Text reply
-                    </button>
-                    <button
-                      type="button"
-                      aria-pressed={mode === "template"}
-                      onClick={() => setMode("template")}
-                    >
-                      Approved template
-                    </button>
-                  </div>
                   {mode === "reply" ? (
                     <>
                       <input type="hidden" name="intent" value="send-reply" />
@@ -1083,11 +1092,12 @@ export default function InboxPage() {
                           The 24-hour customer-service window has closed. Use an approved template.
                         </p>
                       )}
-                      <label htmlFor="inbox-reply">Reply</label>
+                      <div className="bc-reply-line">
+                      <label htmlFor="inbox-reply" className="bc-visually-hidden">Reply</label>
                       <textarea
                         id="inbox-reply"
                         name="text"
-                        rows={2}
+                        rows={1}
                         maxLength={4096}
                         placeholder="Write a reply…"
                         value={replyText}
@@ -1106,16 +1116,21 @@ export default function InboxPage() {
                         disabled={
                           !testSendAvailable ||
                           !isReplyAllowed ||
+                          !replyText.trim() ||
                           !clientRequestId ||
                           actionFetcher.state !== "idle"
                         }
                       >
                         {actionFetcher.state !== "idle" ? "Sending…" : "Send reply"}
                       </button>
+                      {modeSwitch}
+                      </div>
                     </>
                   ) : (
                     <>
+                      {modeSwitch}
                       <input type="hidden" name="intent" value="send-template" />
+                      <div className="bc-template-editor-scroll">
                       {inboxSendingOptIn ? (
                         <input type="hidden" name="testRecipientPhone" value={selectedConversation.phoneNumber} />
                       ) : (
@@ -1160,6 +1175,7 @@ export default function InboxPage() {
                           onChange={setReplyTemplateInput}
                           disabled={actionFetcher.state !== "idle"}
                           idPrefix="reply-template"
+                          showPreview={false}
                         />
                       )}
                       {selectedTemplate && (
@@ -1167,6 +1183,8 @@ export default function InboxPage() {
                           {selectedTemplate.name} · {selectedTemplate.language} · {selectedTemplate.bodyParameterCount === null ? "Template placeholders need review" : `${selectedTemplate.bodyParameterCount} body parameter${selectedTemplate.bodyParameterCount === 1 ? "" : "s"} required`}
                         </p>
                       )}
+                      </div>
+                      <div className="bc-template-editor-footer">
                       <label className="bc-marketing-opt-in">
                             <input
                               type="checkbox"
@@ -1194,6 +1212,7 @@ export default function InboxPage() {
                       >
                         {actionFetcher.state !== "idle" ? "Sending…" : "Send template"}
                       </button>
+                      </div>
                     </>
                   )}
                 </actionFetcher.Form>}

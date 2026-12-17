@@ -1,18 +1,20 @@
+import type {ReactNode} from "react";
 import type { WhatsAppTemplateRequirements } from "./whatsapp-shared";
 
-export function MessagePreview({content,resolve,image,alt}:{
+export function MessagePreview({content,resolve,image,alt,variant="card"}:{
   content?:WhatsAppTemplateRequirements;
   resolve:(key:string)=>string|undefined;
   image?:string;
   alt?:string;
+  variant?:"card"|"conversation";
 }){
   function chip(key:string,fallback:string){
     const value=resolve(key);
     return <mark className={value?"mapped":""}>{value||fallback}</mark>;
   }
-  function format(value: string, area: string) {
+  function format(value: string, area: string, bold=true): ReactNode[] {
     return value
-      .split(/(\{\{\s*[A-Za-z0-9_]+\s*\}\}|\*[^*\n{}]+\*)/g)
+      .split(bold?/(\*[^*\n]+\*|\{\{\s*[A-Za-z0-9_]+\s*\}\})/g:/(\{\{\s*[A-Za-z0-9_]+\s*\}\})/g)
       .map((part, i) => {
         const token = part.match(/^\{\{\s*(\w+)\s*\}\}$/);
         if (token)
@@ -20,24 +22,24 @@ export function MessagePreview({content,resolve,image,alt}:{
             <span key={i}>
               {chip(
                 area + "." + token[1],
-                "{{" + area.replaceAll(".", "_") + "_" + token[1] + "}}",
+                variant==="conversation"?area.split(".")[0]+" "+token[1]:"{{" + area.replaceAll(".", "_") + "_" + token[1] + "}}",
               )}
             </span>
           );
-        return part.startsWith("*") && part.endsWith("*") && part.length > 2 ? (
-          <strong key={i}>{part.slice(1, -1)}</strong>
+        return bold && part.startsWith("*") && part.endsWith("*") && part.length > 2 ? (
+          <strong key={i}>{format(part.slice(1, -1),area,false)}</strong>
         ) : (
           part
         );
       });
   }
   return (
-    <aside className="wa-preview" aria-label="WhatsApp preview">
-      <div className="wa-title">
+    <aside className={`wa-preview${variant==="conversation"?" wa-preview-conversation":""}`} aria-label="WhatsApp preview">
+      {variant==="card" && <div className="wa-title">
         <b aria-hidden="true">B</b>
         <strong>Bowchika</strong>
         <span>WhatsApp preview</span>
-      </div>
+      </div>}
       {content ? (
         <div className="wa-bubble" aria-live="polite">
           {content.header?.format === "IMAGE" && (
