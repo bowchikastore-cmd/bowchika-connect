@@ -52,3 +52,18 @@ assert.equal(indiaTime("2026-12-16T18:35:00Z"),"17/12/2026 · 00:05 IST");
 assert.equal(parseSchedule(""),null);
 assert.ok(Number.isNaN(parseSchedule("2026-02-30T00:00").getTime()));
 assert.match(messageCost("SIMULATED"),/0.00/);
+
+// A conversation draft reuses the shared template renderer without the large preview header.
+const {createElement}=await import("react");
+const {renderToStaticMarkup}=await import("react-dom/server");
+const {MessagePreview}=await import("./MessagePreview.tsx");
+const {getWhatsAppTemplateRequirements}=await import("./whatsapp-shared.ts");
+const previewContent=getWhatsAppTemplateRequirements(JSON.stringify([{type:"BODY",text:"Hello *{{1}}* and {{2}}"}]));
+const inlinePreview=renderToStaticMarkup(createElement(MessagePreview,{variant:"conversation",content:previewContent,resolve:key=>key==="body.1"?"Alex":undefined}));
+assert.match(inlinePreview,/wa-preview-conversation/);
+assert.match(inlinePreview,/<strong>.*Alex.*<\/strong>/);
+assert.match(inlinePreview,/body 2/);
+assert.doesNotMatch(inlinePreview,/wa-title|\*Alex\*/);
+const cardPreview=renderToStaticMarkup(createElement(MessagePreview,{content:previewContent,resolve:()=>undefined}));
+assert.match(cardPreview,/wa-title/);
+console.log("Verified inline conversation preview, live variable rendering and shared card preview.");
