@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import {randomUUID} from "node:crypto";
 import prisma from "./db.server.ts";
 import {normalizeLifecycleReceipt} from "./shopify-lifecycle.server.ts";
-import {captureAndPlanTestEvent,processDueTestJobs,setWorkflowTestMode,reviseWorkflow,validateLiveWorkflow,liveAutomationAllowed} from "./automation-test-engine.server.ts";
+import {captureAndPlanTestEvent,processDueTestJobs,setWorkflowTestMode,pauseWorkflowMode,reviseWorkflow,deleteWorkflow,validateLiveWorkflow,liveAutomationAllowed} from "./automation-test-engine.server.ts";
+import {planRetentionJobsForShop} from "./retention-automation.server.ts";
 
 const shop="automation-ci-"+randomUUID()+".myshopify.com";
 const other=shop.replace("automation-ci","other-ci");
@@ -51,8 +52,40 @@ try {
   assert.equal(await prisma.automationTestJob.count({where:{shop,workflowId:paid.id}}),1,"Duplicate payment events schedule once");
   assert.equal(await processDueTestJobs(prisma,shop,at(7)),1);
   assert.equal(await prisma.whatsAppMessage.count({where:{shop}}),0,"No provider messages");
-  console.log("Passed durable test workflow scheduling, event deduplication, due-time execution, tenant isolation, cancellation, revision protection and zero-message safety.");
+
+  // Pause & resume preserves queued jobs while holding execution; delete cancels queued jobs.
+  const mktTemplate=await prisma.approvedWhatsAppTemplate.create({data:{shop,metaTemplateId:randomUUID(),name:"ci_abandon",language:"en",category:"MARKETING",components:JSON.stringify([{type:"BODY",text:"Left {{1}} in cart"}])}});
+  const abandonStep={templateId:mktTemplate.id,delaySeconds:60,mapping:{"body.1":"checkout.items"}};
+  assert.doesNotThrow(()=>validateLiveWorkflow("Abandon","ABANDONED_CHECKOUT",[abandonStep],[mktTemplate]));
+  const abandonDraft=await prisma.automationWorkflowDraft.create({data:{shop,name:"Abandoned Cart",category:"ABANDONED_CHECKOUT",trigger:"ABANDONED_CHECKOUT",conditionsJson:"{}",stepsJson:JSON.stringify([abandonStep])}});
+  assert.equal(await setWorkflowTestMode(prisma,shop,abandonDraft.id,1,true,time),true);
+  const checkoutEvt=normalizeLifecycleReceipt("CHECKOUTS_UPDATE",{token:"tok_pause_1",line_items:[{title:"Tee",quantity:1}]},new Headers({"X-Shopify-Webhook-Id":randomUUID(),"X-Shopify-Triggered-At":at(10).toISOString()}));
+  await captureAndPlanTestEvent(prisma,shop,checkoutEvt,{checkoutSnapshot:{id:"gid://shopify/Checkout/tok_pause_1",checkoutToken:"tok_pause_1",customerId:"gid://shopify/Customer/901",customerEmail:"a@test.invalid",customerPhone:"+919000000901",customerName:"Alex",abandonedCheckoutUrl:null,totalPrice:999,currencyCode:"INR",lineItemsJson:JSON.stringify([{title:"Tee",quantity:1}]),completedAt:null,createdAtShopify:at(10),updatedAtShopify:at(10)}});
+  assert.equal(await prisma.automationTestJob.count({where:{shop,workflowId:abandonDraft.id,status:"QUEUED"}}),1);
+  assert.equal(await pauseWorkflowMode(prisma,shop,abandonDraft.id,2,"TEST",true,at(20)),true);
+  assert.equal(await processDueTestJobs(prisma,shop,at(100)),0,"Paused workflow holds queued jobs");
+  assert.equal(await pauseWorkflowMode(prisma,shop,abandonDraft.id,2,"TEST",false,at(101)),true);
+  // Simulate order completion stopping abandoned checkout before job runs.
+  await captureAndPlanTestEvent(prisma,shop,event("ORDERS_CREATE",901,102),{customerId:"gid://shopify/Customer/901",customerPhone:"+919000000901",customerEmail:"a@test.invalid"});
+  assert.equal(await prisma.automationTestJob.count({where:{shop,workflowId:abandonDraft.id,status:"CANCELLED"}}),1,"Order creation cancels abandoned checkout job");
+  assert.equal(await deleteWorkflow(prisma,shop,abandonDraft.id,at(105)),true);
+  assert.equal(await prisma.automationWorkflowDraft.count({where:{shop,id:abandonDraft.id}}),0);
+
+  // Retention workflow evaluation (Win-back) respects consent, suppression and deduplication.
+  const vipCust=await prisma.shopifyCustomerMirror.create({data:{id:"gid://shopify/Customer/vip1",shop,firstName:"Maya",phone:"+919000000902",numberOfOrders:4,amountSpent:8000,whatsappOptIn:true,whatsappConsentState:"SUBSCRIBED",syncedAt:time}});
+  await prisma.shopifyOrderMirror.create({data:{id:"gid://shopify/Order/vipord1",shop,customerId:vipCust.id,orderName:"#902",processedAt:at(-5),createdAtShopify:at(-5),totalPrice:2000,syncedAt:time}});
+  const vipStep={templateId:mktTemplate.id,delaySeconds:0,mapping:{"body.1":"customer.firstName"}};
+  const vipDraft=await prisma.automationWorkflowDraft.create({data:{shop,name:"VIP Thanks",category:"RETENTION",trigger:"VIP_APPRECIATION",conditionsJson:JSON.stringify({vipMinOrders:3,vipMinSpend:5000}),stepsJson:JSON.stringify([vipStep])}});
+  assert.equal(await setWorkflowTestMode(prisma,shop,vipDraft.id,1,true,time),true);
+  assert.equal(await planRetentionJobsForShop(prisma,shop,"TEST",at(120)),1);
+  assert.equal(await planRetentionJobsForShop(prisma,shop,"TEST",at(125)),0,"Retention deduplicates per customer");
+  assert.equal(await processDueTestJobs(prisma,shop,at(130)),1);
+
+  console.log("Passed durable test workflow scheduling, event deduplication, pause/resume/delete, abandoned-checkout purchase stop, retention planning, and zero-message safety.");
 } finally {
+  await prisma.shopifyOrderMirror.deleteMany({where:{shop}});
+  await prisma.shopifyCustomerMirror.deleteMany({where:{shop}});
+  await prisma.shopifyAbandonedCheckoutMirror.deleteMany({where:{shop}});
   await prisma.automationTestJob.deleteMany({where:{shop}});
   await prisma.shopifyLifecycleReceipt.deleteMany({where:{shop}});
   await prisma.automationWorkflowDraft.deleteMany({where:{shop}});

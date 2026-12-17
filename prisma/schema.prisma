@@ -262,6 +262,7 @@ model ShopifySyncJob {
   lastError          String?
   leaseToken         String?
   leaseExpiresAt     DateTime?
+  abandonedCheckoutSyncedAt DateTime?
   startedAt          DateTime  @default(now())
   completedAt        DateTime?
   createdAt          DateTime  @default(now())
@@ -280,15 +281,19 @@ model WhatsAppDeliverySettings {
   lastWorkerResult String?
 }
 
-// A shop-scoped, revisioned workflow draft. Sending is deliberately unavailable
-// until verified webhooks, durable jobs, and per-step eligibility are deployed.
+// A shop-scoped, revisioned workflow draft. Sending is gated by workflow
+// activation, consent, suppression, and server-side delivery flags.
 model AutomationWorkflowDraft {
   testEnabledAt DateTime?
+  testPausedAt DateTime?
   liveEnabledAt DateTime?
+  livePausedAt DateTime?
   id String @id @default(cuid())
   shop String
   name String
+  category String @default("TRANSACTIONAL")
   trigger String
+  conditionsJson String @default("{}")
   stepsJson String
   revision Int @default(1)
   createdAt DateTime @default(now())
@@ -306,8 +311,10 @@ model ShopifyLifecycleReceipt {
   topic String
   orderId String?
   fulfillmentId String?
+  checkoutId String?
   trigger String?
   reportedStatus String?
+  shipmentStatus String?
   hasTracking Boolean @default(false)
   triggeredAt DateTime?
   receivedAt DateTime @default(now())
@@ -319,6 +326,13 @@ model ShopifyLifecycleReceipt {
 model AutomationTestJob {
   mode String @default("TEST")
   fulfillmentId String?
+  subjectId String?
+  checkoutId String?
+  customerId String?
+  recipientPhone String?
+  recipientName String?
+  attempts Int @default(0)
+  nextAttemptAt DateTime?
   startedAt DateTime?
   messageId String?
   id String @id @default(cuid())
@@ -340,6 +354,34 @@ model AutomationTestJob {
   @@unique([shop, workflowId, eventKey, stepIndex])
   @@index([shop, status, dueAt])
   @@index([shop, orderId, status])
+  @@index([shop, workflowId, status])
+  @@index([shop, customerId, status])
+  @@index([shop, checkoutId, status])
+}
+
+model ShopifyAbandonedCheckoutMirror {
+  id String @id
+  shop String
+  checkoutToken String?
+  customerId String?
+  customerEmail String?
+  customerPhone String?
+  customerName String?
+  abandonedCheckoutUrl String?
+  totalPrice Float @default(0)
+  currencyCode String @default("INR")
+  lineItemsJson String @default("[]")
+  completedAt DateTime?
+  createdAtShopify DateTime?
+  updatedAtShopify DateTime?
+  abandonedAt DateTime
+  syncedAt DateTime @default(now())
+
+  @@unique([shop, id])
+  @@index([shop, abandonedAt])
+  @@index([shop, completedAt, updatedAtShopify])
+  @@index([shop, customerPhone])
+  @@index([shop, customerEmail])
 }
 
 model WhatsAppDeliveryPrice {

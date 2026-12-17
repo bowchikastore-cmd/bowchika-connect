@@ -33,8 +33,7 @@ export const action = async ({request}: ActionFunctionArgs) => {
       process.env.WHATSAPP_EMERGENCY_STOP !== "true" || process.env.BOWCHIKA_SCHEDULER_MODE !== "probe"))
       return Response.json({error:"Wrong store or capture disabled."},{status:403});
     const uri = origin + "/webhooks/shopify/lifecycle";
-    const orderTopics=["ORDERS_CREATE","ORDERS_PAID","ORDERS_CANCELLED"];
-    const topics=live?orderTopics:[...orderTopics,"FULFILLMENTS_CREATE","FULFILLMENTS_UPDATE","FULFILLMENT_EVENTS_CREATE"];
+    const topics=["ORDERS_CREATE","ORDERS_PAID","ORDERS_CANCELLED","FULFILLMENTS_CREATE","FULFILLMENTS_UPDATE","FULFILLMENT_EVENTS_CREATE","CHECKOUTS_CREATE","CHECKOUTS_UPDATE"];
     const existing = await admin.graphql(`#graphql
       query DevSubscriptions($uri:String!) { webhookSubscriptions(first: 50, uri:$uri) { nodes { topic uri } } }`,
       {variables:{uri}});

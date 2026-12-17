@@ -1,88 +1,421 @@
 import { MessagePreview } from "../MessagePreview";
 import { customerFields } from "../composer";
+import { indiaTime } from "../india-time";
 import { useState } from "react";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
-import { Link, redirect, useFetcher, useLoaderData, useSearchParams, useRevalidator } from "react-router";
+import { Form, Link, redirect, useFetcher, useLoaderData, useSearchParams, useRevalidator } from "react-router";
 import prisma from "../db.server";
 import { authenticate } from "../shopify.server";
-import { devAutomationTestAllowed, setWorkflowTestMode, reviseWorkflow, liveAutomationAllowed, setWorkflowLiveMode } from "../automation-test-engine.server";
-import { allowedSources, triggerOptions, validateWorkflow, variablesFor, type DraftStep, type TemplateDefinition, type VariableSource } from "../automation-draft";
+import {
+  devAutomationTestAllowed,
+  setWorkflowTestMode,
+  pauseWorkflowMode,
+  reviseWorkflow,
+  deleteWorkflow,
+  liveAutomationAllowed,
+  setWorkflowLiveMode,
+} from "../automation-test-engine.server";
+import {
+  allowedSources,
+  automationPresets,
+  parseConditions,
+  triggerOptions,
+  validateWorkflow,
+  variablesFor,
+  workflowCategoryForTrigger,
+  type DraftStep,
+  type TemplateDefinition,
+  type VariableSource,
+  type WorkflowConditions,
+} from "../automation-draft";
+import { syncAbandonedCheckoutsBatch } from "../abandoned-checkout.server";
 import { getWhatsAppTemplateRequirements } from "../whatsapp-shared";
-const select={id:true,name:true,language:true,category:true,components:true} as const;
-export const loader=async({request}:LoaderFunctionArgs)=>{
-  const {session}=await authenticate.admin(request);
-  const id=new URL(request.url).searchParams.get("id");
-  const testAllowed=devAutomationTestAllowed(session.shop);
-  const liveAllowed=liveAutomationAllowed(session.shop);
-  const [templates,drafts,selected,receipts,jobs]=await Promise.all([
-    prisma.approvedWhatsAppTemplate.findMany({where:{shop:session.shop},orderBy:{name:"asc"},select}),
-    prisma.automationWorkflowDraft.findMany({where:{shop:session.shop},orderBy:{updatedAt:"desc"},take:100,select:{id:true,name:true,trigger:true,revision:true,updatedAt:true,testEnabledAt:true,liveEnabledAt:true}}),
-    id?prisma.automationWorkflowDraft.findFirst({where:{id,shop:session.shop}}):null,
-    prisma.shopifyLifecycleReceipt.findMany({where:{shop:session.shop},orderBy:{receivedAt:"desc"},take:20,select:{id:true,topic:true,trigger:true,reportedStatus:true,hasTracking:true,receivedAt:true}}),
-    (testAllowed||liveAllowed)?prisma.automationTestJob.findMany({where:{shop:session.shop,mode:liveAllowed?"LIVE":"TEST"},orderBy:{createdAt:"desc"},take:50,select:{id:true,workflowName:true,templateName:true,stepIndex:true,dueAt:true,status:true,reason:true,finishedAt:true}}):[],
-  ]);
-  const testWindowOpen=process.env.BOWCHIKA_AUTOMATION_TEST_ENABLED==="true";
-  return {templates,drafts,receipts,jobs,testAllowed,liveAllowed,testWindowOpen,selected:selected?{...selected,steps:JSON.parse(selected.stepsJson) as DraftStep[]}:null};
-};
-export const action=async({request}:ActionFunctionArgs)=>{
-  const {session}=await authenticate.admin(request);
-  const form=await request.formData();
-  const intent=String(form.get("intent")??"save");
-  if(intent==="enable-live"||intent==="disable-live"){
-    if(!liveAutomationAllowed(session.shop))return Response.json({error:"Live automation is unavailable until verified."},{status:403});
-    const id=String(form.get("id")??"");const revision=Number(form.get("revision"));
-    if(!id||!Number.isSafeInteger(revision)||revision<1)return Response.json({error:"Reload the saved workflow."},{status:409});
-    try{const changed=await setWorkflowLiveMode(prisma,session.shop,id,revision,intent==="enable-live");if(!changed)return Response.json({error:"Reload the changed workflow."},{status:409});return redirect("/app/automations?id="+encodeURIComponent(id));}catch(error){return Response.json({error:error instanceof Error?error.message:"Unable to change workflow."},{status:400});}
-  }
-  if(intent==="enable-test"||intent==="disable-test"){
-    if(!devAutomationTestAllowed(session.shop))return Response.json({error:"Test mode is restricted to the isolated Dev store."},{status:403});
-    const id=String(form.get("id")??"");
-    const revision=Number(form.get("revision"));
-    if(!id||!Number.isSafeInteger(revision)||revision<1)return Response.json({error:"Reload the saved workflow."},{status:409});
-    try {
-      const changed=await setWorkflowTestMode(prisma,session.shop,id,revision,intent==="enable-test");
-      if(!changed)return Response.json({error:"Reload the changed workflow."},{status:409});
-      return redirect("/app/automations?id="+encodeURIComponent(id));
-    } catch(error) { return Response.json({error:error instanceof Error?error.message:"Unable to change test mode."},{status:400}); }
-  }
-  const raw=String(form.get("steps")??"");
-  if(raw.length>30000)return Response.json({error:"Workflow is too large."},{status:400});
-  try{
-    const templates=await prisma.approvedWhatsAppTemplate.findMany({where:{shop:session.shop},select});
-    const valid=validateWorkflow(form.get("name"),form.get("trigger"),JSON.parse(raw),templates);
-    const id=String(form.get("id")??"");
-    const data={name:valid.name,trigger:valid.trigger,stepsJson:JSON.stringify(valid.steps)};
-    if(id){
-      const revision=Number(form.get("revision"));
-      if(!Number.isSafeInteger(revision)||revision<1)return Response.json({error:"Reload this draft before saving."},{status:409});
-      const changed=await reviseWorkflow(prisma,session.shop,id,revision,data);
-      if(!changed)return Response.json({error:"This draft changed or is no longer available. Reload before saving."},{status:409});
-      return Response.json({success:"Draft saved; any active workflow is paused.",id,revision:revision+1});
-    }
-    const created=await prisma.automationWorkflowDraft.create({data:{shop:session.shop,...data}});
-    return redirect("/app/automations?id="+encodeURIComponent(created.id));
-  }catch(error){return Response.json({error:error instanceof Error?error.message:"Unable to save draft."},{status:400});}
+
+const select = { id: true, name: true, language: true, category: true, components: true } as const;
+
+type WorkflowStat = {
+  queued: number;
+  sent: number;
+  delivered: number;
+  read: number;
+  failed: number;
+  skipped: number;
+  simulated: number;
 };
 
-const labels:Record<string,string>={
-  ...Object.fromEntries(customerFields.map(([,source,label])=>[source,label])),
-  "order.number":"Trigger order number","order.products":"Trigger products","order.total":"Trigger order total",
-  "order.currency":"Currency","order.shippingAddress":"Shipping address",
-  "shipment.trackingNumber":"Tracking number","shipment.carrier":"Carrier",
-  "shipment.trackingUrl":"Tracking link","product.imageUrl":"Product image",
+const emptyStat = (): WorkflowStat => ({
+  queued: 0,
+  sent: 0,
+  delivered: 0,
+  read: 0,
+  failed: 0,
+  skipped: 0,
+  simulated: 0,
+});
+
+export const loader = async ({ request }: LoaderFunctionArgs) => {
+  const { session } = await authenticate.admin(request);
+  const url = new URL(request.url);
+  const id = url.searchParams.get("id");
+  const presetKey = url.searchParams.get("preset");
+  const tabParam = url.searchParams.get("tab");
+  const filterWorkflowId = (url.searchParams.get("workflowId") ?? "").trim();
+  const filterStatus = (url.searchParams.get("status") ?? "").trim().toUpperCase();
+  const filterMode = (url.searchParams.get("mode") ?? "").trim().toUpperCase();
+  const search = (url.searchParams.get("q") ?? "").trim().slice(0, 100);
+  const categoryFilter = (url.searchParams.get("category") ?? "").trim().toUpperCase();
+
+  const testAllowed = devAutomationTestAllowed(session.shop);
+  const liveAllowed = liveAutomationAllowed(session.shop);
+
+  const [templates, drafts, selected, receipts, abandonedCheckouts, allJobsForStats, filteredJobs] = await Promise.all([
+    prisma.approvedWhatsAppTemplate.findMany({ where: { shop: session.shop }, orderBy: { name: "asc" }, select }),
+    prisma.automationWorkflowDraft.findMany({
+      where: { shop: session.shop },
+      orderBy: { updatedAt: "desc" },
+      take: 100,
+      select: {
+        id: true,
+        name: true,
+        category: true,
+        trigger: true,
+        conditionsJson: true,
+        stepsJson: true,
+        revision: true,
+        updatedAt: true,
+        testEnabledAt: true,
+        testPausedAt: true,
+        liveEnabledAt: true,
+        livePausedAt: true,
+      },
+    }),
+    id ? prisma.automationWorkflowDraft.findFirst({ where: { id, shop: session.shop } }) : null,
+    prisma.shopifyLifecycleReceipt.findMany({
+      where: { shop: session.shop },
+      orderBy: { receivedAt: "desc" },
+      take: 25,
+      select: {
+        id: true,
+        topic: true,
+        trigger: true,
+        reportedStatus: true,
+        shipmentStatus: true,
+        hasTracking: true,
+        receivedAt: true,
+      },
+    }),
+    prisma.shopifyAbandonedCheckoutMirror.findMany({
+      where: { shop: session.shop },
+      orderBy: { abandonedAt: "desc" },
+      take: 20,
+      select: {
+        id: true,
+        customerName: true,
+        customerPhone: true,
+        totalPrice: true,
+        currencyCode: true,
+        abandonedCheckoutUrl: true,
+        completedAt: true,
+        abandonedAt: true,
+      },
+    }),
+    prisma.automationTestJob.findMany({
+      where: { shop: session.shop },
+      select: { workflowId: true, status: true, messageId: true },
+      orderBy: { createdAt: "desc" },
+      take: 2000,
+    }),
+    prisma.automationTestJob.findMany({
+      where: {
+        shop: session.shop,
+        ...(filterWorkflowId ? { workflowId: filterWorkflowId } : {}),
+        ...(filterStatus ? { status: filterStatus } : {}),
+        ...(filterMode === "LIVE" || filterMode === "TEST" ? { mode: filterMode } : {}),
+        ...(search
+          ? {
+              OR: [
+                { workflowName: { contains: search } },
+                { recipientPhone: { contains: search } },
+                { recipientName: { contains: search } },
+                { orderId: { contains: search } },
+                { templateName: { contains: search } },
+              ],
+            }
+          : {}),
+      },
+      orderBy: { createdAt: "desc" },
+      take: 100,
+      select: {
+        id: true,
+        mode: true,
+        workflowId: true,
+        workflowName: true,
+        trigger: true,
+        templateName: true,
+        stepIndex: true,
+        orderId: true,
+        checkoutId: true,
+        customerId: true,
+        recipientPhone: true,
+        recipientName: true,
+        dueAt: true,
+        status: true,
+        reason: true,
+        attempts: true,
+        messageId: true,
+        finishedAt: true,
+        createdAt: true,
+      },
+    }),
+  ]);
+
+  const msgIds = [...new Set([...allJobsForStats, ...filteredJobs].map((j) => j.messageId).filter((v): v is string => Boolean(v)))];
+  const messages = msgIds.length
+    ? await prisma.whatsAppMessage.findMany({
+        where: { shop: session.shop, id: { in: msgIds } },
+        select: { id: true, status: true, providerError: true },
+      })
+    : [];
+  const msgMap = new Map(messages.map((m) => [m.id, m]));
+
+  const statsByWorkflow: Record<string, WorkflowStat> = {};
+  const globalStats = emptyStat();
+
+  for (const j of allJobsForStats) {
+    const stat = (statsByWorkflow[j.workflowId] ??= emptyStat());
+    const msgStatus = j.messageId ? msgMap.get(j.messageId)?.status : undefined;
+    if (j.status === "QUEUED" || j.status === "PROCESSING") {
+      stat.queued++;
+      globalStats.queued++;
+    } else if (j.status === "SIMULATED") {
+      stat.simulated++;
+      globalStats.simulated++;
+    } else if (j.status === "SKIPPED" || j.status === "CANCELLED") {
+      stat.skipped++;
+      globalStats.skipped++;
+    } else if (j.status === "FAILED" || j.status === "NEEDS_REVIEW" || msgStatus === "FAILED") {
+      stat.failed++;
+      globalStats.failed++;
+    } else if (j.status === "SENT") {
+      stat.sent++;
+      globalStats.sent++;
+      if (msgStatus === "DELIVERED" || msgStatus === "READ") {
+        stat.delivered++;
+        globalStats.delivered++;
+      }
+      if (msgStatus === "READ") {
+        stat.read++;
+        globalStats.read++;
+      }
+    }
+  }
+
+  const preset = presetKey ? automationPresets.find((p) => p.key === presetKey) ?? null : null;
+  const testWindowOpen = process.env.BOWCHIKA_AUTOMATION_TEST_ENABLED === "true";
+
+  return {
+    templates,
+    drafts: drafts.map((d) => ({
+      ...d,
+      stepCount: (() => {
+        try { return (JSON.parse(d.stepsJson) as unknown[]).length; } catch { return 0; }
+      })(),
+      stats: statsByWorkflow[d.id] ?? emptyStat(),
+    })),
+    globalStats,
+    receipts,
+    abandonedCheckouts: abandonedCheckouts.map((c) => ({
+      ...c,
+      maskedPhone: c.customerPhone ? `•••• ${c.customerPhone.slice(-4)}` : null,
+      hasRecoveryUrl: Boolean(c.abandonedCheckoutUrl),
+    })),
+    jobs: filteredJobs.map((j) => {
+      const m = j.messageId ? msgMap.get(j.messageId) : undefined;
+      return {
+        ...j,
+        deliveryStatus: m?.status ?? null,
+        providerError: m?.providerError ?? null,
+      };
+    }),
+    filters: {
+      tab: tabParam === "logs" || tabParam === "events" ? tabParam : filterWorkflowId ? "logs" : "workflows",
+      workflowId: filterWorkflowId,
+      status: filterStatus,
+      mode: filterMode,
+      q: search,
+      category: categoryFilter,
+    },
+    testAllowed,
+    liveAllowed,
+    testWindowOpen,
+    preset,
+    selected: selected
+      ? {
+          ...selected,
+          conditions: parseConditions(selected.conditionsJson),
+          steps: JSON.parse(selected.stepsJson) as DraftStep[],
+        }
+      : null,
+  };
 };
+
+export const action = async ({ request }: ActionFunctionArgs) => {
+  const { session, admin } = await authenticate.admin(request);
+  const form = await request.formData();
+  const intent = String(form.get("intent") ?? "save");
+
+  if (intent === "sync-abandoned-checkouts") {
+    const mode = liveAutomationAllowed(session.shop)
+      ? "LIVE"
+      : devAutomationTestAllowed(session.shop)
+        ? "TEST"
+        : null;
+    try {
+      const res = await syncAbandonedCheckoutsBatch(prisma, session.shop, admin, { mode });
+      if (res.error) return Response.json({ error: res.error }, { status: res.accessDenied ? 403 : 502 });
+      const restrictionNote = res.restrictedRecoveryUrl
+        ? " Note: Shopify omitted abandonedCheckoutUrl because Level 2 Protected Customer Data access for all 4 customer fields is not enabled."
+        : "";
+      return Response.json({
+        success: `Synced ${res.synced} Shopify abandoned checkout(s); ${res.planned} step(s) scheduled.${restrictionNote}`,
+      });
+    } catch {
+      return Response.json({ error: "Unable to query Shopify abandonedCheckouts." }, { status: 502 });
+    }
+  }
+
+  if (intent === "delete") {
+    const id = String(form.get("id") ?? "");
+    if (!id) return Response.json({ error: "Missing workflow ID." }, { status: 400 });
+    const deleted = await deleteWorkflow(prisma, session.shop, id);
+    if (!deleted) return Response.json({ error: "Workflow not found." }, { status: 404 });
+    return redirect("/app/automations");
+  }
+
+  if (intent === "enable-live" || intent === "disable-live") {
+    if (!liveAutomationAllowed(session.shop)) return Response.json({ error: "Live automation is unavailable until verified." }, { status: 403 });
+    const id = String(form.get("id") ?? "");
+    const revision = Number(form.get("revision"));
+    if (!id || !Number.isSafeInteger(revision) || revision < 1) return Response.json({ error: "Reload the saved workflow." }, { status: 409 });
+    try {
+      const changed = await setWorkflowLiveMode(prisma, session.shop, id, revision, intent === "enable-live");
+      if (!changed) return Response.json({ error: "Reload the changed workflow." }, { status: 409 });
+      return redirect("/app/automations?id=" + encodeURIComponent(id));
+    } catch (error) {
+      return Response.json({ error: error instanceof Error ? error.message : "Unable to change workflow." }, { status: 400 });
+    }
+  }
+
+  if (intent === "pause-live" || intent === "resume-live" || intent === "pause-test" || intent === "resume-test") {
+    const isLive = intent.endsWith("-live");
+    if (isLive && !liveAutomationAllowed(session.shop)) return Response.json({ error: "Live automation is unavailable." }, { status: 403 });
+    if (!isLive && !devAutomationTestAllowed(session.shop)) return Response.json({ error: "Test mode is restricted to Dev." }, { status: 403 });
+    const id = String(form.get("id") ?? "");
+    const revision = Number(form.get("revision"));
+    if (!id || !Number.isSafeInteger(revision) || revision < 1) return Response.json({ error: "Reload the workflow." }, { status: 409 });
+    const paused = intent.startsWith("pause-");
+    const changed = await pauseWorkflowMode(prisma, session.shop, id, revision, isLive ? "LIVE" : "TEST", paused);
+    if (!changed) return Response.json({ error: "Workflow state changed; reload and try again." }, { status: 409 });
+    return Response.json({ success: paused ? "Workflow paused." : "Workflow resumed." });
+  }
+
+  if (intent === "enable-test" || intent === "disable-test") {
+    if (!devAutomationTestAllowed(session.shop)) return Response.json({ error: "Test mode is restricted to the isolated Dev store." }, { status: 403 });
+    const id = String(form.get("id") ?? "");
+    const revision = Number(form.get("revision"));
+    if (!id || !Number.isSafeInteger(revision) || revision < 1) return Response.json({ error: "Reload the saved workflow." }, { status: 409 });
+    try {
+      const changed = await setWorkflowTestMode(prisma, session.shop, id, revision, intent === "enable-test");
+      if (!changed) return Response.json({ error: "Reload the changed workflow." }, { status: 409 });
+      return redirect("/app/automations?id=" + encodeURIComponent(id));
+    } catch (error) {
+      return Response.json({ error: error instanceof Error ? error.message : "Unable to change test mode." }, { status: 400 });
+    }
+  }
+
+  const raw = String(form.get("steps") ?? "");
+  if (raw.length > 30000) return Response.json({ error: "Workflow is too large." }, { status: 400 });
+  const rawConditions = String(form.get("conditions") ?? "{}");
+  try {
+    const templates = await prisma.approvedWhatsAppTemplate.findMany({ where: { shop: session.shop }, select });
+    const valid = validateWorkflow(
+      form.get("name"),
+      form.get("trigger"),
+      JSON.parse(raw),
+      templates,
+      JSON.parse(rawConditions),
+    );
+    const id = String(form.get("id") ?? "");
+    const data = {
+      name: valid.name,
+      category: valid.category,
+      trigger: valid.trigger,
+      conditionsJson: JSON.stringify(valid.conditions),
+      stepsJson: JSON.stringify(valid.steps),
+    };
+    if (id) {
+      const revision = Number(form.get("revision"));
+      if (!Number.isSafeInteger(revision) || revision < 1) return Response.json({ error: "Reload this draft before saving." }, { status: 409 });
+      const changed = await reviseWorkflow(prisma, session.shop, id, revision, data);
+      if (!changed) return Response.json({ error: "This draft changed or is no longer available. Reload before saving." }, { status: 409 });
+      return Response.json({ success: "Draft saved; re-enable Test or Live mode when ready.", id, revision: revision + 1 });
+    }
+    const created = await prisma.automationWorkflowDraft.create({ data: { shop: session.shop, ...data } });
+    return redirect("/app/automations?id=" + encodeURIComponent(created.id));
+  } catch (error) {
+    return Response.json({ error: error instanceof Error ? error.message : "Unable to save draft." }, { status: 400 });
+  }
+};
+
+const labels: Record<string, string> = {
+  ...Object.fromEntries(customerFields.map(([, source, label]) => [source, label])),
+  "order.number": "Trigger order number",
+  "order.products": "Trigger products",
+  "order.total": "Trigger order total",
+  "order.currency": "Currency",
+  "order.shippingAddress": "Shipping address",
+  "shipment.trackingNumber": "Tracking number",
+  "shipment.carrier": "Carrier",
+  "shipment.trackingUrl": "Tracking link",
+  "shipment.status": "Shipment status",
+  "checkout.items": "Cart items",
+  "checkout.total": "Cart total",
+  "checkout.currency": "Cart currency",
+  "checkout.recoveryUrl": "Shopify checkout URL",
+  "checkout.recoveryToken": "Checkout recovery token",
+  "product.imageUrl": "Product image",
+};
+
+const CATEGORY_LABELS: Record<string, string> = {
+  TRANSACTIONAL: "Transactional",
+  ABANDONED_CHECKOUT: "Abandoned checkout",
+  RETENTION: "Retention",
+};
+
+const DELAY_PRESETS: Array<[number, string]> = [
+  [0, "Immediate"],
+  [900, "15 min"],
+  [3600, "1 hr"],
+  [21600, "6 hr"],
+  [86400, "24 hr"],
+  [259200, "3 days"],
+  [604800, "7 days"],
+];
 
 function WorkflowEditor({
   selected,
+  preset,
   templates,
 }: {
   selected: {
     id: string;
     name: string;
     trigger: string;
+    conditions: WorkflowConditions;
     steps: DraftStep[];
     revision: number;
   } | null;
+  preset: (typeof automationPresets)[number] | null;
   templates: TemplateDefinition[];
 }) {
   const save = useFetcher<{
@@ -91,90 +424,156 @@ function WorkflowEditor({
     id?: string;
     revision?: number;
   }>();
-  const [name, setName] = useState(selected?.name ?? "Order notifications");
-  const [trigger, setTrigger] = useState(selected?.trigger ?? "ORDER_CREATED");
+  const [name, setName] = useState(selected?.name ?? preset?.name ?? "Order confirmation");
+  const [trigger, setTrigger] = useState(selected?.trigger ?? preset?.trigger ?? "ORDER_CREATED");
+  const [conditions, setConditions] = useState<WorkflowConditions>(selected?.conditions ?? preset?.conditions ?? {});
   const [steps, setSteps] = useState<DraftStep[]>(
-    selected?.steps ?? [{ templateId: "", delaySeconds: 0, mapping: {} }],
+    selected?.steps ??
+      (preset?.delays.length
+        ? preset.delays.map((delaySeconds) => ({ templateId: "", delaySeconds, mapping: {} }))
+        : [{ templateId: "", delaySeconds: 0, mapping: {} }]),
   );
   const update = (index: number, patch: Partial<DraftStep>) =>
-    setSteps((old) =>
-      old.map((step, i) => (i === index ? { ...step, ...patch } : step)),
-    );
+    setSteps((old) => old.map((step, i) => (i === index ? { ...step, ...patch } : step)));
+
+  const currentTriggerInfo = triggerOptions.find((t) => t.value === trigger);
+  const groupedTriggers = [
+    { group: "Transactional", items: triggerOptions.filter((t) => t.category === "TRANSACTIONAL") },
+    { group: "Abandoned checkout", items: triggerOptions.filter((t) => t.category === "ABANDONED_CHECKOUT") },
+    { group: "Customer retention", items: triggerOptions.filter((t) => t.category === "RETENTION") },
+  ];
+
   return (
     <save.Form method="post" className="bc-workflow-editor">
-      <input
-        type="hidden"
-        name="id"
-        value={save.data?.id ?? selected?.id ?? ""}
-      />
-      <input
-        type="hidden"
-        name="revision"
-        value={save.data?.revision ?? selected?.revision ?? 0}
-      />
+      <input type="hidden" name="id" value={save.data?.id ?? selected?.id ?? ""} />
+      <input type="hidden" name="revision" value={save.data?.revision ?? selected?.revision ?? 0} />
       <input type="hidden" name="steps" value={JSON.stringify(steps)} />
+      <input type="hidden" name="conditions" value={JSON.stringify(conditions)} />
       <div className="bc-log-card wa-pair">
         <label>
           Workflow name
-          <input
-            name="name"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            required
-            maxLength={100}
-          />
+          <input name="name" value={name} onChange={(e) => setName(e.target.value)} required maxLength={100} />
         </label>
         <label>
           Shopify trigger
-          <select
-            name="trigger"
-            value={trigger}
-            onChange={(e) => setTrigger(e.target.value)}
-          >
-            {triggerOptions.map((t) => (
-              <option key={t.value} value={t.value}>
-                {t.label}
-              </option>
+          <select name="trigger" value={trigger} onChange={(e) => setTrigger(e.target.value)}>
+            {groupedTriggers.map((g) => (
+              <optgroup key={g.group} label={g.group}>
+                {g.items.map((t) => (
+                  <option key={t.value} value={t.value}>
+                    {t.label}
+                  </option>
+                ))}
+              </optgroup>
             ))}
           </select>
         </label>
+        {currentTriggerInfo && (
+          <small style={{ gridColumn: "1 / -1" }}>{currentTriggerInfo.description}</small>
+        )}
+        {trigger === "FIRST_PURCHASE" && (
+          <div className="wa-conditions-grid" style={{ gridColumn: "1 / -1" }}>
+            <label className="wa-checkbox-row">
+              <input
+                type="checkbox"
+                checked={Boolean(conditions.requirePaid)}
+                onChange={(e) => setConditions((c) => ({ ...c, requirePaid: e.target.checked }))}
+              />
+              Wait until payment is confirmed (instead of order placed)
+            </label>
+          </div>
+        )}
+        {trigger === "ABANDONED_CHECKOUT" && (
+          <div className="wa-conditions-grid" style={{ gridColumn: "1 / -1" }}>
+            <label>
+              Initial abandon wait (minutes before step 1 delay)
+              <input
+                type="number"
+                min={1}
+                max={1440}
+                value={conditions.abandonDelayMinutes ?? 15}
+                onChange={(e) => setConditions((c) => ({ ...c, abandonDelayMinutes: Number(e.target.value) || 15 }))}
+              />
+            </label>
+          </div>
+        )}
+        {trigger === "REPEAT_PURCHASE" && (
+          <div className="wa-conditions-grid" style={{ gridColumn: "1 / -1" }}>
+            <label>
+              Days after last order
+              <input
+                type="number"
+                min={1}
+                max={365}
+                value={conditions.repeatDays ?? 30}
+                onChange={(e) => setConditions((c) => ({ ...c, repeatDays: Number(e.target.value) || 30 }))}
+              />
+            </label>
+          </div>
+        )}
+        {trigger === "WIN_BACK" && (
+          <div className="wa-conditions-grid" style={{ gridColumn: "1 / -1" }}>
+            <label>
+              Inactive days since last order
+              <input
+                type="number"
+                min={7}
+                max={730}
+                value={conditions.winbackDays ?? 60}
+                onChange={(e) => setConditions((c) => ({ ...c, winbackDays: Number(e.target.value) || 60 }))}
+              />
+            </label>
+          </div>
+        )}
+        {trigger === "VIP_APPRECIATION" && (
+          <div className="wa-conditions-grid" style={{ gridColumn: "1 / -1" }}>
+            <label>
+              Minimum total orders
+              <input
+                type="number"
+                min={1}
+                max={1000}
+                value={conditions.vipMinOrders ?? 3}
+                onChange={(e) => setConditions((c) => ({ ...c, vipMinOrders: Number(e.target.value) || 3 }))}
+              />
+            </label>
+            <label>
+              Minimum lifetime spend (INR)
+              <input
+                type="number"
+                min={0}
+                step="1"
+                value={conditions.vipMinSpend ?? 5000}
+                onChange={(e) => setConditions((c) => ({ ...c, vipMinSpend: Number(e.target.value) || 0 }))}
+              />
+            </label>
+          </div>
+        )}
       </div>
+
       {steps.map((step, i) => {
         const template = templates.find((t) => t.id === step.templateId);
         let fields: ReturnType<typeof variablesFor> = [];
         let issue = "";
-        let content:
-          ReturnType<typeof getWhatsAppTemplateRequirements> | undefined;
+        let content: ReturnType<typeof getWhatsAppTemplateRequirements> | undefined;
         if (template) {
           try {
             content = getWhatsAppTemplateRequirements(template.components);
             fields = variablesFor(template.components);
           } catch (error) {
-            issue =
-              error instanceof Error
-                ? error.message
-                : "Check template mapping.";
+            issue = error instanceof Error ? error.message : "Check template mapping.";
           }
         }
         return (
           <div className="bc-log-card wa-split" key={i}>
             <div className="wa-fields">
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  gap: 12,
-                  alignItems: "center",
-                }}
-              >
-                <h2 style={{ fontSize: 17, margin: 0 }}>Message {i + 1}</h2>
+              <div style={{ display: "flex", justifyContent: "space-between", gap: 12, alignItems: "center" }}>
+                <h2 style={{ fontSize: 16, margin: 0 }}>Message {i + 1}</h2>
                 <button
                   className="bc-button"
                   type="button"
                   disabled={steps.length === 1}
-                  onClick={() =>
-                    setSteps((old) => old.filter((_, j) => j !== i))
-                  }
+                  onClick={() => setSteps((old) => old.filter((_, j) => j !== i))}
                 >
                   Remove
                 </button>
@@ -183,9 +582,7 @@ function WorkflowEditor({
                 Approved template
                 <select
                   value={step.templateId}
-                  onChange={(e) =>
-                    update(i, { templateId: e.target.value, mapping: {}, custom:{} })
-                  }
+                  onChange={(e) => update(i, { templateId: e.target.value, mapping: {}, custom: {} })}
                 >
                   <option value="">Select a template</option>
                   {templates.map((t) => (
@@ -195,31 +592,19 @@ function WorkflowEditor({
                   ))}
                 </select>
               </label>
-              <div
-                style={{
-                  display: "flex",
-                  gap: 12,
-                  flexWrap: "wrap",
-                  alignItems: "end",
-                }}
-              >
-                <label>
-                  {i === 0
-                    ? "Delay after trigger"
-                    : "Delay after previous scheduled step"}{" "}
-                  (seconds)
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "end" }}>
+                <label style={{ minWidth: 140 }}>
+                  {i === 0 ? "Delay after trigger (sec)" : "Delay after previous step (sec)"}
                   <input
                     type="number"
                     min={0}
                     max={2592000}
                     step={1}
                     value={step.delaySeconds}
-                    onChange={(e) =>
-                      update(i, { delaySeconds: Number(e.target.value) })
-                    }
+                    onChange={(e) => update(i, { delaySeconds: Number(e.target.value) })}
                   />
                 </label>
-                {[0, 60, 3600, 86400, 108000].map((delay) => (
+                {DELAY_PRESETS.map(([delay, label]) => (
                   <button
                     key={delay}
                     aria-pressed={step.delaySeconds === delay}
@@ -227,15 +612,7 @@ function WorkflowEditor({
                     className="bc-button"
                     onClick={() => update(i, { delaySeconds: delay })}
                   >
-                    {delay === 0
-                      ? "Immediate"
-                      : delay === 60
-                        ? "1 min"
-                        : delay === 3600
-                          ? "1 hr"
-                          : delay === 108000
-                            ? "30 hr"
-                            : "24 hr"}
+                    {label}
                   </button>
                 ))}
               </div>
@@ -244,9 +621,7 @@ function WorkflowEditor({
                   {f.label}
                   <select
                     value={
-                      allowedSources(f.key, trigger).includes(
-                        step.mapping[f.key],
-                      )
+                      allowedSources(f.key, trigger).includes(step.mapping[f.key])
                         ? step.mapping[f.key]
                         : ""
                     }
@@ -266,9 +641,15 @@ function WorkflowEditor({
                       </option>
                     ))}
                   </select>
-                  {step.mapping[f.key]==="custom"&&<input required maxLength={1024} placeholder="Custom text"
-                    value={step.custom?.[f.key]??""}
-                    onChange={e=>update(i,{custom:{...step.custom,[f.key]:e.target.value}})}/>}
+                  {step.mapping[f.key] === "custom" && (
+                    <input
+                      required
+                      maxLength={1024}
+                      placeholder="Custom text"
+                      value={step.custom?.[f.key] ?? ""}
+                      onChange={(e) => update(i, { custom: { ...step.custom, [f.key]: e.target.value } })}
+                    />
+                  )}
                 </label>
               ))}
               {issue && (
@@ -277,27 +658,25 @@ function WorkflowEditor({
                 </small>
               )}
             </div>
-            <MessagePreview content={content} resolve={key=>{
-              const source=step.mapping[key];
-              if(!allowedSources(key,trigger).includes(source))return undefined;
-              return source==="custom"?step.custom?.[key]:labels[source];
-            }}/>
+            <MessagePreview
+              content={content}
+              resolve={(key) => {
+                const source = step.mapping[key];
+                if (!allowedSources(key, trigger).includes(source)) return undefined;
+                return source === "custom" ? step.custom?.[key] : labels[source];
+              }}
+            />
           </div>
         );
       })}
-      <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+      <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
         <button
           className="bc-button"
           type="button"
           disabled={steps.length >= 10}
-          onClick={() =>
-            setSteps((old) => [
-              ...old,
-              { templateId: "", delaySeconds: 60, mapping: {} },
-            ])
-          }
+          onClick={() => setSteps((old) => [...old, { templateId: "", delaySeconds: 3600, mapping: {} }])}
         >
-          + Add message
+          + Add step
         </button>
         <button
           className="bc-button bc-button-primary bc-progress-button"
@@ -305,10 +684,10 @@ function WorkflowEditor({
           disabled={save.state !== "idle"}
           aria-busy={save.state !== "idle"}
         >
-          {save.state === "idle" ? "Save draft" : "Saving draft…"}
+          {save.state === "idle" ? "Save draft" : "Saving…"}
         </button>
       </div>
-      {save.data?.success && <p role="status">{save.data.success}</p>}
+      {save.data?.success && <p role="status" style={{ color: "var(--bc-success)" }}>{save.data.success}</p>}
       {save.data?.error && (
         <p role="alert" style={{ color: "var(--bc-danger)" }}>
           {save.data.error}
@@ -317,64 +696,174 @@ function WorkflowEditor({
     </save.Form>
   );
 }
-function TestControls({
+
+function ActivationControls({
   id,
   revision,
-  enabled,
+  testAllowed,
+  testEnabled,
+  testPaused,
   windowOpen,
+  liveAllowed,
+  liveEnabled,
+  livePaused,
 }: {
   id: string;
   revision: number;
-  enabled: boolean;
+  testAllowed: boolean;
+  testEnabled: boolean;
+  testPaused: boolean;
   windowOpen: boolean;
+  liveAllowed: boolean;
+  liveEnabled: boolean;
+  livePaused: boolean;
 }) {
-  const toggle = useFetcher<{ error?: string }>();
+  const toggle = useFetcher<{ error?: string; success?: string }>();
+  const del = useFetcher<{ error?: string }>();
+
   return (
-    <section className="bc-log-card" style={{ display: "grid" }}>
-      <h2 style={{ fontSize: 17, margin: 0 }}>Dev test mode</h2>
-      <p>
-        {enabled ? "Enabled for new test events" : "Disabled"} ·{" "}
-        {windowOpen
-          ? "Test scheduler active"
-          : "Test scheduler paused"}
-      </p>
-      <small>
-        Test events create durable simulation jobs. Editing or disabling the
-        workflow cancels its pending jobs. No customer messages are sent.
-      </small>
-      <toggle.Form method="post">
-        <input type="hidden" name="id" value={id} />
-        <input type="hidden" name="revision" value={revision} />
-        <button
-          type="submit"
-          name="intent"
-          value={enabled ? "disable-test" : "enable-test"}
-          className="bc-button"
-          disabled={toggle.state !== "idle"}
+    <div className="wa-gate-grid">
+      {liveAllowed && (
+        <section className="wa-gate-card">
+          <h2>Production activation</h2>
+          <p>
+            {!liveEnabled
+              ? "Disabled — no live customer messages sent"
+              : livePaused
+                ? "Paused — queued jobs held until resumed"
+                : "Active — sending enabled for new events"}
+          </p>
+          <small>
+            Transactional triggers require UTILITY templates. Retention and abandoned checkout triggers require Shopify WhatsApp opt-in and respect STOP suppressions.
+          </small>
+          <toggle.Form method="post" style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <input type="hidden" name="id" value={id} />
+            <input type="hidden" name="revision" value={revision} />
+            <button
+              type="submit"
+              name="intent"
+              className="bc-button bc-button-primary"
+              disabled={toggle.state !== "idle"}
+              value={liveEnabled ? "disable-live" : "enable-live"}
+            >
+              {liveEnabled ? "Stop live workflow" : "Start live workflow"}
+            </button>
+            {liveEnabled && (
+              <button
+                type="submit"
+                name="intent"
+                className="bc-button"
+                disabled={toggle.state !== "idle"}
+                value={livePaused ? "resume-live" : "pause-live"}
+              >
+                {livePaused ? "Resume" : "Pause"}
+              </button>
+            )}
+          </toggle.Form>
+        </section>
+      )}
+      {testAllowed && (
+        <section className="wa-gate-card">
+          <h2>Simulation (Dev test mode)</h2>
+          <p>
+            {!testEnabled ? "Disabled" : testPaused ? "Paused" : "Active"} ·{" "}
+            {windowOpen ? "Test scheduler active" : "Test scheduler paused"}
+          </p>
+          <small>
+            Creates durable simulation jobs only. No provider API calls or customer messages are ever sent.
+          </small>
+          <toggle.Form method="post" style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <input type="hidden" name="id" value={id} />
+            <input type="hidden" name="revision" value={revision} />
+            <button
+              type="submit"
+              name="intent"
+              value={testEnabled ? "disable-test" : "enable-test"}
+              className="bc-button"
+              disabled={toggle.state !== "idle"}
+            >
+              {testEnabled ? "Stop test mode" : "Start test mode"}
+            </button>
+            {testEnabled && (
+              <button
+                type="submit"
+                name="intent"
+                className="bc-button"
+                disabled={toggle.state !== "idle"}
+                value={testPaused ? "resume-test" : "pause-test"}
+              >
+                {testPaused ? "Resume test" : "Pause test"}
+              </button>
+            )}
+          </toggle.Form>
+        </section>
+      )}
+      <section className="wa-gate-card">
+        <h2>Manage workflow</h2>
+        <p>Deleting removes the workflow draft and cancels any queued jobs. Historical execution &amp; recipient logs remain preserved.</p>
+        <del.Form
+          method="post"
+          onSubmit={(e) => {
+            if (!window.confirm("Delete this workflow and cancel its queued jobs?")) e.preventDefault();
+          }}
         >
-          {enabled ? "Disable test mode" : "Enable test mode"}
-        </button>
-      </toggle.Form>
-      {toggle.data?.error && <p role="alert">{toggle.data.error}</p>}
-    </section>
+          <input type="hidden" name="id" value={id} />
+          <button
+            type="submit"
+            name="intent"
+            value="delete"
+            className="bc-button bc-button-danger"
+            disabled={del.state !== "idle"}
+          >
+            {del.state === "idle" ? "Delete workflow" : "Deleting…"}
+          </button>
+        </del.Form>
+        {(toggle.data?.error || del.data?.error) && (
+          <p role="alert" style={{ color: "var(--bc-danger)" }}>{toggle.data?.error ?? del.data?.error}</p>
+        )}
+        {toggle.data?.success && <p role="status" style={{ color: "var(--bc-success)" }}>{toggle.data.success}</p>}
+      </section>
+    </div>
   );
 }
-function LiveControls({id,revision,enabled}:{id:string;revision:number;enabled:boolean}){
-  const toggle=useFetcher<{error?:string}>();
-  return <section className="bc-log-card"><h2>Live order automation</h2>
-    <p>{enabled?"Enabled for new events only":"Disabled"}</p>
-    <small>Approved utility templates only. Requires current WhatsApp opt-in, fresh order data and the master sending switch.</small>
-    <toggle.Form method="post"><input type="hidden" name="id" value={id}/><input type="hidden" name="revision" value={revision}/>
-      <button type="submit" name="intent" className="bc-button" disabled={toggle.state!=="idle"} value={enabled?"disable-live":"enable-live"}>{enabled?"Pause automation":"Enable automation"}</button></toggle.Form>
-    {toggle.data?.error&&<p role="alert">{toggle.data.error}</p>}
-  </section>;
-}
+
 export default function Automations() {
   const data = useLoaderData<typeof loader>();
-  const [params] = useSearchParams();
+  const [params, setParams] = useSearchParams();
   const refresh = useRevalidator();
-  const [activity, setActivity] = useState(false);
-  const editing = data.selected || params.get("new") === "1";
+  const rowAction = useFetcher<{ error?: string; success?: string }>();
+  const checkoutSync = useFetcher<{ error?: string; success?: string }>();
+  const editing = Boolean(data.selected || params.get("new") === "1");
+  const activeTab = data.filters.tab;
+
+  const setTab = (tab: "workflows" | "logs" | "events") => {
+    const next = new URLSearchParams(params);
+    next.set("tab", tab);
+    if (tab !== "logs") next.delete("workflowId");
+    setParams(next);
+  };
+
+  const visibleDrafts = data.filters.category
+    ? data.drafts.filter((d) => (d.category || workflowCategoryForTrigger(d.trigger)) === data.filters.category)
+    : data.drafts;
+
+  const activeLiveCount = data.drafts.filter((d) => d.liveEnabledAt && !d.livePausedAt).length;
+  const pausedOrDraftCount = data.drafts.length - activeLiveCount;
+
+  const statusBadge = (d: (typeof data.drafts)[number]) => {
+    if (d.liveEnabledAt) {
+      return d.livePausedAt
+        ? { label: "Live · Paused", cls: "wa-pill wa-badge-warn" }
+        : { label: "Live", cls: "wa-pill wa-badge-live" };
+    }
+    if (d.testEnabledAt) {
+      return d.testPausedAt
+        ? { label: "Test · Paused", cls: "wa-pill wa-badge-warn" }
+        : { label: "Test mode", cls: "wa-pill wa-badge-live" };
+    }
+    return { label: "Draft", cls: "wa-pill" };
+  };
+
   return (
     <s-page inlineSize="large" heading="Automations">
       <section className="bc-log-workspace wa-workspace">
@@ -382,25 +871,43 @@ export default function Automations() {
           <>
             <div className="wa-bar">
               <Link to="/app/automations">← All automations</Link>
-              <span className="wa-pill">{data.selected?.liveEnabledAt?"Live enabled":"Customer sending off"}</span>
+              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                {data.selected && (
+                  <Link className="bc-button" to={`/app/automations?tab=logs&workflowId=${encodeURIComponent(data.selected.id)}`}>
+                    View recipient logs
+                  </Link>
+                )}
+                <span className={`wa-pill ${data.selected?.liveEnabledAt && !data.selected?.livePausedAt ? "wa-badge-live" : ""}`}>
+                  {data.selected?.liveEnabledAt
+                    ? data.selected.livePausedAt
+                      ? "Live paused"
+                      : "Live active"
+                    : data.selected?.testEnabledAt
+                      ? data.selected.testPausedAt
+                        ? "Test paused"
+                        : "Test active"
+                      : "Draft"}
+                </span>
+              </div>
             </div>
             <h1>{data.selected ? "Edit automation" : "New automation"}</h1>
             <WorkflowEditor
-              key={
-                data.selected
-                  ? data.selected.id + ":" + data.selected.revision
-                  : "new"
-              }
+              key={data.selected ? `${data.selected.id}:${data.selected.revision}` : `new:${data.preset?.key ?? "custom"}`}
               selected={data.selected}
+              preset={data.preset}
               templates={data.templates}
             />
-            {data.liveAllowed && data.selected && <LiveControls id={data.selected.id} revision={data.selected.revision} enabled={Boolean(data.selected.liveEnabledAt)}/>}
-            {data.testAllowed && data.selected && (
-              <TestControls
+            {data.selected && (
+              <ActivationControls
                 id={data.selected.id}
                 revision={data.selected.revision}
-                enabled={Boolean(data.selected.testEnabledAt)}
+                testAllowed={data.testAllowed}
+                testEnabled={Boolean(data.selected.testEnabledAt)}
+                testPaused={Boolean(data.selected.testPausedAt)}
                 windowOpen={data.testWindowOpen}
+                liveAllowed={data.liveAllowed}
+                liveEnabled={Boolean(data.selected.liveEnabledAt)}
+                livePaused={Boolean(data.selected.livePausedAt)}
               />
             )}
           </>
@@ -409,27 +916,35 @@ export default function Automations() {
             <header>
               <h1>Automations</h1>
               <p>
-                Manage Shopify triggers and WhatsApp messages. {data.liveAllowed?"Enable individual verified order workflows.":"Customer automation sending is off."}
+                Shopify-native transactional, abandoned checkout, and retention workflows.{" "}
+                {data.liveAllowed ? "Live automation gates are ready." : "Simulation/draft mode active; live customer sending is off."}
               </p>
             </header>
+
+            <div className="wa-stats-grid" aria-label="Automation execution summary">
+              <div className="wa-stat-card"><strong>{activeLiveCount}</strong><small>Live active</small></div>
+              <div className="wa-stat-card"><strong>{pausedOrDraftCount}</strong><small>Draft / paused</small></div>
+              <div className="wa-stat-card"><strong>{data.globalStats.queued}</strong><small>Queued</small></div>
+              <div className="wa-stat-card"><strong>{data.globalStats.sent}</strong><small>Sent</small></div>
+              <div className="wa-stat-card"><strong style={{ color: "var(--bc-success)" }}>{data.globalStats.delivered}</strong><small>Delivered</small></div>
+              <div className="wa-stat-card"><strong>{data.globalStats.read}</strong><small>Read</small></div>
+              <div className="wa-stat-card"><strong style={{ color: data.globalStats.failed ? "var(--bc-danger)" : undefined }}>{data.globalStats.failed}</strong><small>Failed / review</small></div>
+            </div>
+
             <div className="wa-bar">
-              <div className="wa-tabs">
-                {["Automations", data.liveAllowed?"Activity":"Test activity"].map((title, i) => (
-                  <button
-                    key={title}
-                    type="button"
-                    aria-pressed={activity === Boolean(i)}
-                    onClick={() => setActivity(Boolean(i))}
-                  >
-                    {title}
-                  </button>
-                ))}
+              <div className="wa-tabs" role="tablist">
+                <button type="button" aria-pressed={activeTab === "workflows"} onClick={() => setTab("workflows")}>
+                  Workflows ({data.drafts.length})
+                </button>
+                <button type="button" aria-pressed={activeTab === "logs"} onClick={() => setTab("logs")}>
+                  Execution &amp; recipient logs
+                </button>
+                <button type="button" aria-pressed={activeTab === "events"} onClick={() => setTab("events")}>
+                  Shopify events &amp; checkouts
+                </button>
               </div>
               <div className="wa-buttons">
-                <Link
-                  className="bc-button bc-button-primary"
-                  to="/app/automations?new=1"
-                >
+                <Link className="bc-button bc-button-primary" to="/app/automations?new=1">
                   + New automation
                 </Link>
                 <button
@@ -443,127 +958,334 @@ export default function Automations() {
                 </button>
               </div>
             </div>
-            {activity ? (
+
+            {(rowAction.data?.error || rowAction.data?.success) && (
+              <p role={rowAction.data.error ? "alert" : "status"} style={{ color: rowAction.data.error ? "var(--bc-danger)" : "var(--bc-success)" }}>
+                {rowAction.data.error ?? rowAction.data.success}
+              </p>
+            )}
+
+            {activeTab === "workflows" && (
               <>
-                {" "}
-                {(data.testAllowed||data.liveAllowed) && (
-                  <section className="bc-log-card" style={{ display: "grid" }}>
-                    <h2 style={{ fontSize: 17, margin: 0 }}>
-                      {data.liveAllowed?"Execution history":"Test execution history"}
-                    </h2>
-                    <small>
-                      {data.liveAllowed?"Accepted messages and later delivery status appear in Message Logs.":"Simulated jobs only. No provider messages are sent."}
-                    </small>
-                    {!data.jobs.length && (
-                      <p>No workflow jobs recorded.</p>
-                    )}
-                    {data.jobs.map((job) => (
-                      <div
-                        key={job.id}
-                        style={{
-                          borderTop: "1px solid var(--bc-border)",
-                          paddingTop: 8,
+                <div className="wa-bar">
+                  <div className="wa-tabs" role="group" aria-label="Filter by category">
+                    {[
+                      { value: "", label: "All" },
+                      { value: "TRANSACTIONAL", label: "Transactional" },
+                      { value: "ABANDONED_CHECKOUT", label: "Abandoned checkout" },
+                      { value: "RETENTION", label: "Retention" },
+                    ].map((cat) => (
+                      <button
+                        key={cat.label}
+                        type="button"
+                        aria-pressed={data.filters.category === cat.value}
+                        onClick={() => {
+                          const next = new URLSearchParams(params);
+                          if (cat.value) next.set("category", cat.value);
+                          else next.delete("category");
+                          setParams(next);
                         }}
                       >
-                        <strong>
-                          {job.workflowName} · Step {job.stepIndex + 1}
-                        </strong>{" "}
-                        · {job.status}
-                        <div>
-                          {job.templateName} · Due{" "}
-                          {new Date(job.dueAt).toLocaleString("en-IN", {
-                            timeZone: "Asia/Kolkata",
-                          })}
-                        </div>
-                        {job.reason && <small>{job.reason}</small>}
-                      </div>
+                        {cat.label}
+                      </button>
                     ))}
-                  </section>
-                )}
-                <section className="bc-log-card" style={{ display: "grid" }}>
-                  <h2 style={{ fontSize: 17, margin: 0 }}>
-                    Recent Shopify events
-                  </h2>
-                  <small>
-                    Authenticated event history. A reported event is not send-time verification.
-                  </small>
-                  {data.receipts.map((r) => (
-                    <div
-                      key={r.id}
-                      style={{
-                        borderTop: "1px solid var(--bc-border)",
-                        paddingTop: 8,
-                      }}
-                    >
-                      <strong>{r.trigger ?? r.topic}</strong> ·{" "}
-                      {r.reportedStatus ?? "No shipment status"} ·{" "}
-                      {new Date(r.receivedAt).toLocaleString("en-IN", {
-                        timeZone: "Asia/Kolkata",
+                  </div>
+                </div>
+
+                <div className="wa-table">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Workflow</th>
+                        <th>Trigger &amp; steps</th>
+                        <th>Execution stats</th>
+                        <th>Status</th>
+                        <th>Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {visibleDrafts.map((d) => {
+                        const editUrl = "/app/automations?id=" + encodeURIComponent(d.id);
+                        const logUrl = "/app/automations?tab=logs&workflowId=" + encodeURIComponent(d.id);
+                        const badge = statusBadge(d);
+                        const cat = d.category || workflowCategoryForTrigger(d.trigger);
+                        return (
+                          <tr key={d.id}>
+                            <td>
+                              <Link to={editUrl}>{d.name}</Link>
+                              <div><small>{CATEGORY_LABELS[cat] ?? cat} · Updated {indiaTime(d.updatedAt)}</small></div>
+                            </td>
+                            <td>
+                              <strong>{triggerOptions.find((t) => t.value === d.trigger)?.label ?? d.trigger}</strong>
+                              <div><small>{d.stepCount} {d.stepCount === 1 ? "message step" : "message steps"}</small></div>
+                            </td>
+                            <td>
+                              <div className="wa-inline-stats">
+                                <span>Queued <strong>{d.stats.queued}</strong></span>
+                                <span>Sent <strong>{d.stats.sent}</strong></span>
+                                <span>Delivered <strong>{d.stats.delivered}</strong></span>
+                                <span>Read <strong>{d.stats.read}</strong></span>
+                                {d.stats.failed > 0 && <span style={{ color: "var(--bc-danger)" }}>Failed <strong>{d.stats.failed}</strong></span>}
+                                {d.stats.simulated > 0 && <span>Sim <strong>{d.stats.simulated}</strong></span>}
+                              </div>
+                            </td>
+                            <td>
+                              <span className={badge.cls}>{badge.label}</span>
+                            </td>
+                            <td>
+                              <div className="wa-actions-cell">
+                                <Link className="bc-button" to={editUrl}>Edit</Link>
+                                <Link className="bc-button" to={logUrl}>Logs</Link>
+                                {data.liveAllowed && d.liveEnabledAt && (
+                                  <rowAction.Form method="post">
+                                    <input type="hidden" name="id" value={d.id} />
+                                    <input type="hidden" name="revision" value={d.revision} />
+                                    <button
+                                      type="submit"
+                                      name="intent"
+                                      value={d.livePausedAt ? "resume-live" : "pause-live"}
+                                      className="bc-button"
+                                      disabled={rowAction.state !== "idle"}
+                                    >
+                                      {d.livePausedAt ? "Resume" : "Pause"}
+                                    </button>
+                                  </rowAction.Form>
+                                )}
+                                {data.testAllowed && d.testEnabledAt && !d.liveEnabledAt && (
+                                  <rowAction.Form method="post">
+                                    <input type="hidden" name="id" value={d.id} />
+                                    <input type="hidden" name="revision" value={d.revision} />
+                                    <button
+                                      type="submit"
+                                      name="intent"
+                                      value={d.testPausedAt ? "resume-test" : "pause-test"}
+                                      className="bc-button"
+                                      disabled={rowAction.state !== "idle"}
+                                    >
+                                      {d.testPausedAt ? "Resume" : "Pause"}
+                                    </button>
+                                  </rowAction.Form>
+                                )}
+                                <rowAction.Form
+                                  method="post"
+                                  onSubmit={(e) => {
+                                    if (!window.confirm(`Delete "${d.name}"? Queued jobs will be cancelled.`)) e.preventDefault();
+                                  }}
+                                >
+                                  <input type="hidden" name="id" value={d.id} />
+                                  <button
+                                    type="submit"
+                                    name="intent"
+                                    value="delete"
+                                    className="bc-button bc-button-danger"
+                                    disabled={rowAction.state !== "idle"}
+                                  >
+                                    Delete
+                                  </button>
+                                </rowAction.Form>
+                              </div>
+                            </td>
+                          </tr>
+                        );
                       })}
-                    </div>
+                      {!visibleDrafts.length && (
+                        <tr>
+                          <td colSpan={5} className="wa-empty">
+                            <strong>No automations in this view</strong>
+                            <p>Create a new workflow or pick one of the standard templates below.</p>
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+
+                <section className="wa-presets" aria-label="Quick-start workflow presets">
+                  <strong style={{ fontSize: 13 }}>Quick-start presets:</strong>
+                  {automationPresets.map((p) => (
+                    <Link key={p.key} className="wa-preset-chip" to={`/app/automations?new=1&preset=${encodeURIComponent(p.key)}`}>
+                      + {p.name}
+                    </Link>
                   ))}
-                  {!data.receipts.length && <p>No events received.</p>}
                 </section>
               </>
-            ) : (
-              <div className="wa-table">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Automation</th>
-                      <th>Shopify event</th>
-                      <th>Last updated (IST)</th>
-                      <th>Status</th>
-                      <th>Action</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {data.drafts.map((d) => {
-                      const url =
-                        "/app/automations?id=" + encodeURIComponent(d.id);
-                      return (
-                        <tr key={d.id}>
+            )}
+
+            {activeTab === "logs" && (
+              <>
+                <Form method="get" className="bc-log-controls">
+                  <input type="hidden" name="tab" value="logs" />
+                  <label>
+                    Workflow
+                    <select name="workflowId" defaultValue={data.filters.workflowId}>
+                      <option value="">All workflows</option>
+                      {data.drafts.map((d) => (
+                        <option key={d.id} value={d.id}>{d.name}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    Status
+                    <select name="status" defaultValue={data.filters.status}>
+                      <option value="">All statuses</option>
+                      {["QUEUED", "PROCESSING", "SENT", "FAILED", "SKIPPED", "CANCELLED", "NEEDS_REVIEW", "SIMULATED"].map((s) => (
+                        <option key={s} value={s}>{s}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    Mode
+                    <select name="mode" defaultValue={data.filters.mode}>
+                      <option value="">All modes</option>
+                      <option value="LIVE">Live</option>
+                      <option value="TEST">Simulation (Test)</option>
+                    </select>
+                  </label>
+                  <label>
+                    Search recipient or order
+                    <input type="search" name="q" defaultValue={data.filters.q} placeholder="Phone, name, order ID" />
+                  </label>
+                  <button className="bc-button bc-button-primary" type="submit">Apply</button>
+                  <Link className="bc-button" to="/app/automations?tab=logs">Clear</Link>
+                </Form>
+
+                <div className="wa-table">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Scheduled / updated</th>
+                        <th>Workflow &amp; step</th>
+                        <th>Recipient</th>
+                        <th>Subject / trigger</th>
+                        <th>Status &amp; delivery</th>
+                        <th>Details</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {data.jobs.map((job) => (
+                        <tr key={job.id}>
                           <td>
-                            <Link to={url}>{d.name}</Link>
+                            <div>{indiaTime(job.dueAt)}</div>
+                            <small>{job.mode} · {job.attempts} attempt(s)</small>
                           </td>
                           <td>
-                            {triggerOptions.find((t) => t.value === d.trigger)
-                              ?.label ?? d.trigger}
+                            <strong>{job.workflowName}</strong>
+                            <div><small>Step {job.stepIndex + 1} · {job.templateName}</small></div>
                           </td>
                           <td>
-                            {new Date(d.updatedAt).toLocaleString("en-IN", {
-                              timeZone: "Asia/Kolkata",
-                              dateStyle: "medium",
-                              timeStyle: "short",
-                            })}
+                            <strong>{job.recipientName || "—"}</strong>
+                            <div><small>{job.recipientPhone || "Verified at send time"}</small></div>
                           </td>
                           <td>
-                            <span className="wa-pill">
-                              {d.liveEnabledAt?"Live":d.testEnabledAt ? "Test mode" : "Draft"}
+                            <div>{triggerOptions.find((t) => t.value === job.trigger)?.label ?? job.trigger}</div>
+                            <small>{job.orderId ? job.orderId.split("/").pop() : job.checkoutId ? "Checkout " + job.checkoutId.split("/").pop()?.slice(0, 10) : job.customerId ? "Customer " + job.customerId.split("/").pop() : "—"}</small>
+                          </td>
+                          <td>
+                            <span className={`wa-pill ${job.deliveryStatus === "READ" || job.deliveryStatus === "DELIVERED" || job.status === "SENT" ? "wa-badge-live" : job.status === "FAILED" || job.deliveryStatus === "FAILED" ? "wa-badge-danger" : ""}`}>
+                              {job.deliveryStatus ? `${job.status} · ${job.deliveryStatus}` : job.status}
                             </span>
                           </td>
                           <td>
-                            <Link to={url} aria-label={"Edit " + d.name}>
-                              Edit
-                            </Link>
+                            <small style={{ color: job.providerError ? "var(--bc-danger)" : undefined }}>
+                              {job.providerError || job.reason || "—"}
+                            </small>
                           </td>
                         </tr>
-                      );
-                    })}
-                    {!data.drafts.length && (
+                      ))}
+                      {!data.jobs.length && (
+                        <tr>
+                          <td colSpan={6} className="wa-empty">
+                            <strong>No recipient execution logs match these filters</strong>
+                            <p>Scheduled, simulated, and live automation executions appear here.</p>
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
+
+            {activeTab === "events" && (
+              <>
+                <section className="bc-log-card" style={{ justifyContent: "space-between" }}>
+                  <div>
+                    <h2 style={{ fontSize: 16, margin: 0 }}>Shopify-native abandoned checkouts</h2>
+                    <small>
+                      Populated from native Shopify <code>checkouts/create</code>, <code>checkouts/update</code> webhooks and Admin GraphQL <code>abandonedCheckouts</code>.
+                      Third-party checkout apps only appear here if they sync uncompleted checkouts back to Shopify.
+                    </small>
+                  </div>
+                  <checkoutSync.Form method="post">
+                    <button
+                      type="submit"
+                      name="intent"
+                      value="sync-abandoned-checkouts"
+                      className="bc-button bc-button-primary"
+                      disabled={checkoutSync.state !== "idle"}
+                    >
+                      {checkoutSync.state === "idle" ? "Sync Shopify checkouts" : "Syncing…"}
+                    </button>
+                  </checkoutSync.Form>
+                </section>
+                {checkoutSync.data?.success && <p role="status" style={{ color: "var(--bc-success)" }}>{checkoutSync.data.success}</p>}
+                {checkoutSync.data?.error && <p role="alert" style={{ color: "var(--bc-danger)" }}>{checkoutSync.data.error}</p>}
+
+                <div className="wa-table">
+                  <table>
+                    <thead>
                       <tr>
-                        <td colSpan={5} className="wa-empty">
-                          <strong>No automations yet</strong>
-                          <p>
-                            Choose New automation to set a Shopify trigger and
-                            add your first message.
-                          </p>
-                        </td>
+                        <th>Abandoned (IST)</th>
+                        <th>Customer</th>
+                        <th>Cart total</th>
+                        <th>Recovery URL</th>
+                        <th>State</th>
                       </tr>
-                    )}
-                  </tbody>
-                </table>
-              </div>
+                    </thead>
+                    <tbody>
+                      {data.abandonedCheckouts.map((c) => (
+                        <tr key={c.id}>
+                          <td>{indiaTime(c.abandonedAt)}</td>
+                          <td>
+                            <strong>{c.customerName || "Guest checkout"}</strong>
+                            <div><small>{c.maskedPhone || "No phone"}</small></div>
+                          </td>
+                          <td>{c.currencyCode} {c.totalPrice.toFixed(2)}</td>
+                          <td><small>{c.hasRecoveryUrl ? "Available" : "Restricted / unavailable"}</small></td>
+                          <td>
+                            <span className={`wa-pill ${c.completedAt ? "wa-badge-live" : ""}`}>
+                              {c.completedAt ? "Purchased" : "Abandoned"}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                      {!data.abandonedCheckouts.length && (
+                        <tr>
+                          <td colSpan={5} className="wa-empty">
+                            <strong>No Shopify abandoned checkouts captured yet</strong>
+                            <p>Run Sync Shopify checkouts or enable native Shopify checkout webhooks in Settings.</p>
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+
+                <section className="bc-log-card" style={{ display: "grid", gap: 8 }}>
+                  <h2 style={{ fontSize: 16, margin: 0 }}>Recent Shopify lifecycle receipts</h2>
+                  <small>Authenticated webhook deliveries (IDs and lifecycle status only; no customer PII stored in receipts).</small>
+                  {data.receipts.map((r) => (
+                    <div key={r.id} style={{ borderTop: "1px solid var(--bc-border)", paddingTop: 8, display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                      <span>
+                        <strong>{r.trigger ?? r.topic}</strong> · {r.shipmentStatus ?? r.reportedStatus ?? "No status"}
+                        {r.hasTracking ? " · Tracking present" : ""}
+                      </span>
+                      <small>{indiaTime(r.receivedAt)}</small>
+                    </div>
+                  ))}
+                  {!data.receipts.length && <p>No Shopify lifecycle events received yet.</p>}
+                </section>
+              </>
             )}
           </>
         )}

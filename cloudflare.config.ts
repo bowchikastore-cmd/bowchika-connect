@@ -90,7 +90,7 @@ const productionConfig=defineConfig({
       SHOPIFY_APP_URL:bindings.text("https://bowchika-connect-live.bowchika-global.workers.dev"),
       SHOPIFY_API_KEY:bindings.text(existingAppId),
       SHOPIFY_API_SECRET:bindings.secret(),
-      SCOPES:bindings.text("read_all_orders,read_customers,read_files,read_orders,read_products"),
+      SCOPES:bindings.text("read_all_orders,read_customers,read_files,read_fulfillments,read_orders,read_products"),
       WHATSAPP_SHOP_DOMAIN:bindings.text("2dcdue-dq.myshopify.com"),
       META_GRAPH_API_VERSION:bindings.text("v23.0"),
       WHATSAPP_BUSINESS_ACCOUNT_ID:bindings.text("30932442863036040"),

@@ -87,19 +87,23 @@ export const loader = async ({request}:LoaderFunctionArgs) => {
     });
     const ids=messages.map(m=>m.whatsappMessageId).filter((v):v is string=>Boolean(v));
     const recipientIds=messages.map(m=>/^campaign-recipient:([^:]+)(?::attempt-\d+)?$/.exec(m.clientRequestId??"")?.[1]).filter((v):v is string=>Boolean(v));
-    const [events,recipients]=await Promise.all([
+    const automationJobIds=messages.map(m=>/^automation:([^:]+)(?::attempt-\d+)?$/.exec(m.clientRequestId??"")?.[1]).filter((v):v is string=>Boolean(v));
+    const [events,recipients,automationJobs]=await Promise.all([
       ids.length?prisma.whatsAppMessageStatusEvent.findMany({where:{shop:session.shop,whatsappMessageId:{in:ids}},select:{whatsappMessageId:true,status:true,eventAt:true,providerError:true}}):[],
       recipientIds.length?prisma.whatsAppCampaignRecipient.findMany({where:{shop:session.shop,id:{in:recipientIds}},select:{id:true,campaign:{select:{name:true,templateName:true}}}}):[],
+      automationJobIds.length?prisma.automationTestJob.findMany({where:{shop:session.shop,id:{in:automationJobIds}},select:{id:true,workflowName:true,templateName:true}}):[],
     ]);
     const byRecipient=new Map(recipients.map(r=>[r.id,r]));
+    const byAutomationJob=new Map(automationJobs.map(j=>[j.id,j]));
     const byMessage=new Map<string,typeof events>();
     for(const event of events){const existing=byMessage.get(event.whatsappMessageId)??[];existing.push(event);byMessage.set(event.whatsappMessageId,existing);}
     rows=messages.map(m=>{
       const r=byRecipient.get(/^campaign-recipient:([^:]+)(?::attempt-\d+)?$/.exec(m.clientRequestId??"")?.[1]??"");
+      const aj=byAutomationJob.get(/^automation:([^:]+)(?::attempt-\d+)?$/.exec(m.clientRequestId??"")?.[1]??"");
       const history=byMessage.get(m.whatsappMessageId??"")??[];
       const at=(status:string)=>history.find(e=>e.status===status)?.eventAt??null;
       const reason=m.providerError??history.find(e=>e.status==="FAILED")?.providerError??(m.status==="FAILED"?"Historical failure: provider reason was not recorded.":null);
-      return {id:m.id,providerMessageId:m.whatsappMessageId??"",recipientPhone:m.conversation.phoneNumber,customerName:m.conversation.customerName,campaignName:r?.campaign.name??null,templateName:r?.campaign.templateName??null,type:m.type,text:m.text,status:m.status,error:reason,createdAt:m.createdAt,sentAt:at("SENT"),deliveredAt:at("DELIVERED"),readAt:at("READ"),failedAt:at("FAILED")};
+      return {id:m.id,providerMessageId:m.whatsappMessageId??"",recipientPhone:m.conversation.phoneNumber,customerName:m.conversation.customerName,campaignName:r?.campaign.name??(aj?`Automation · ${aj.workflowName}`:null),templateName:r?.campaign.templateName??aj?.templateName??null,type:m.type,text:m.text,status:m.status,error:reason,createdAt:m.createdAt,sentAt:at("SENT"),deliveredAt:at("DELIVERED"),readAt:at("READ"),failedAt:at("FAILED")};
     });
   }
   const hasMore=rows.length>50;

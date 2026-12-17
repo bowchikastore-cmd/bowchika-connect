@@ -1,12 +1,36 @@
 import { Prisma, type PrismaClient } from "@prisma/client";
-import { planDraftTimes, validateWorkflow, type TemplateDefinition } from "./automation-draft";
-import type { normalizeLifecycleReceipt } from "./shopify-lifecycle.server";
+import {
+  TRANSACTIONAL_TRIGGERS,
+  parseConditions,
+  planDraftTimes,
+  validateWorkflow,
+  type TemplateDefinition,
+} from "./automation-draft";
+import {
+  matchedLifecycleTriggers,
+  type NormalizedCheckoutSnapshot,
+  type normalizeLifecycleReceipt,
+} from "./shopify-lifecycle.server";
+import {
+  cancelAbandonedCheckoutJobsForOrder,
+  upsertAbandonedCheckoutAndPlan,
+} from "./abandoned-checkout.server";
 
 type Receipt = ReturnType<typeof normalizeLifecycleReceipt>;
 type Tx = Prisma.TransactionClient;
-const templateSelect = {id:true,name:true,language:true,category:true,components:true} as const;
-const serializable = {isolationLevel:Prisma.TransactionIsolationLevel.Serializable} as const;
+const templateSelect = { id: true, name: true, language: true, category: true, components: true } as const;
+const serializable = { isolationLevel: Prisma.TransactionIsolationLevel.Serializable } as const;
 const devStore = "bowchika-connect-dev.myshopify.com";
+
+export type LifecycleEventHints = {
+  checkoutSnapshot?: NormalizedCheckoutSnapshot | null;
+  customerId?: string | null;
+  customerPhone?: string | null;
+  customerEmail?: string | null;
+  customerName?: string | null;
+  hasEmail?: boolean | null;
+  customerNumberOfOrders?: number | null;
+};
 
 // The test engine cannot access providers or real recipient fields. It never
 // changes live campaigns/messages, and accepts no provider credentials.
@@ -18,23 +42,41 @@ export const productionLifecycleAllowed=(shop:string)=>shop==="2dcdue-dq.myshopi
 export const liveAutomationAllowed=(shop:string)=>productionLifecycleAllowed(shop)&&process.env.BOWCHIKA_AUTOMATIONS_ENABLED==="true";
 export type AutomationMode="TEST"|"LIVE";
 
-// Utility workflows are the only initial production release; marketing needs
-// separate consent, content/offer verification, and a distinct activation.
-export function validateLiveWorkflow(name:unknown,trigger:unknown,steps:unknown,templates:TemplateDefinition[]){
-  const valid=validateWorkflow(name,trigger,steps,templates);
-  if(!["ORDER_CREATED","ORDER_PAID","ORDER_CANCELLED"].includes(valid.trigger))
-    throw new Error("This release supports verified order events only.");
-  if(valid.steps.some(s=>templates.find(t=>t.id===s.templateId)?.category!=="UTILITY"))
-    throw new Error("Only approved utility templates can be activated in this release.");
-  if(valid.steps.some(s=>Object.values(s.mapping).some(source=>source.startsWith("latestOrder.")||source==="product.imageUrl")))
-    throw new Error("Use trigger-order fields rather than unrelated recent-order or product-image fields.");
+// Transactional live workflows must use approved UTILITY templates.
+// Abandoned checkout and retention workflows may use UTILITY or MARKETING
+// templates, always gated by Shopify WhatsApp marketing consent and opt-out suppression.
+export function validateLiveWorkflow(name:unknown,trigger:unknown,steps:unknown,templates:TemplateDefinition[],conditions?:unknown){
+  const valid=validateWorkflow(name,trigger,steps,templates,conditions);
+  if(TRANSACTIONAL_TRIGGERS.has(valid.trigger)){
+    if(valid.steps.some(s=>templates.find(t=>t.id===s.templateId)?.category!=="UTILITY"))
+      throw new Error("Only approved utility templates can be activated for transactional workflows.");
+  }else{
+    if(valid.steps.some(s=>{
+      const cat=templates.find(t=>t.id===s.templateId)?.category;
+      return cat!=="UTILITY"&&cat!=="MARKETING";
+    }))
+      throw new Error("Only approved utility or marketing templates can be activated.");
+  }
+  const retentionScheduled=["REPEAT_PURCHASE","WIN_BACK","VIP_APPRECIATION"].includes(valid.trigger);
+  if(valid.steps.some(s=>Object.values(s.mapping).some(source=>(!retentionScheduled&&source.startsWith("latestOrder."))||source==="product.imageUrl")))
+    throw new Error("Use trigger-event fields rather than unrelated recent-order or product-image fields.");
   return valid;
 }
-function eventKey(receipt: Receipt) {
-  if (!receipt.orderId || !receipt.trigger) return null;
-  const orderEvent = ["ORDER_CREATED","ORDER_PAID","ORDER_CANCELLED"].includes(receipt.trigger);
+
+function eventKey(receipt: Receipt, trigger: string) {
+  if (trigger === "ABANDONED_CHECKOUT") {
+    return receipt.checkoutId ? "ABANDONED_CHECKOUT:" + receipt.checkoutId : null;
+  }
+  if (!receipt.orderId) return null;
+  const orderEvent = [
+    "ORDER_CREATED",
+    "ORDER_PAID",
+    "ORDER_CANCELLED",
+    "MISSING_CUSTOMER_EMAIL",
+    "FIRST_PURCHASE",
+  ].includes(trigger);
   const subject = orderEvent ? receipt.orderId : receipt.fulfillmentId;
-  return subject ? receipt.trigger + ":" + subject : null;
+  return subject ? trigger + ":" + subject : null;
 }
 
 export async function setWorkflowTestMode(db: PrismaClient, shop: string, id: string, revision: number, enabled: boolean, now = new Date()) {
@@ -46,63 +88,174 @@ export async function setWorkflowLiveMode(db:PrismaClient,shop:string,id:string,
 }
 async function setWorkflowMode(db:PrismaClient,shop:string,id:string,revision:number,enabled:boolean,mode:AutomationMode,now:Date){
   const field=mode==="LIVE"?"liveEnabledAt":"testEnabledAt";
+  const pausedField=mode==="LIVE"?"livePausedAt":"testPausedAt";
   return db.$transaction(async tx => {
     const draft = await tx.automationWorkflowDraft.findFirst({where:{id,shop,revision}});
     if (!draft) return false;
     if (enabled) {
       const templates = await tx.approvedWhatsAppTemplate.findMany({where:{shop},select:templateSelect});
-      (mode==="LIVE"?validateLiveWorkflow:validateWorkflow)(draft.name,draft.trigger,JSON.parse(draft.stepsJson),templates);
+      (mode==="LIVE"?validateLiveWorkflow:validateWorkflow)(
+        draft.name,
+        draft.trigger,
+        JSON.parse(draft.stepsJson),
+        templates,
+        parseConditions(draft.conditionsJson),
+      );
       if (!draft[field] && await tx.automationWorkflowDraft.count({where:{shop,[field]:{not:null}}}) >= 20)
         throw new Error("At most 20 workflows can be enabled.");
     }
-    const changed = await tx.automationWorkflowDraft.updateMany({where:{id,shop,revision},data:{[field]:enabled?(draft[field]??now):null,revision:{increment:1}}});
+    const changed = await tx.automationWorkflowDraft.updateMany({
+      where:{id,shop,revision},
+      data:{[field]:enabled?(draft[field]??now):null,[pausedField]:null,revision:{increment:1}},
+    });
     if (changed.count !== 1) return false;
     if (!enabled) await tx.automationTestJob.updateMany({where:{shop,workflowId:id,mode,status:"QUEUED"},data:{status:"CANCELLED",reason:"Workflow disabled",finishedAt:now}});
     return true;
   },serializable);
 }
 
-export async function reviseWorkflow(db: PrismaClient, shop: string, id: string, revision: number, data: {name:string;trigger:string;stepsJson:string}, now = new Date()) {
+export async function pauseWorkflowMode(
+  db: PrismaClient,
+  shop: string,
+  id: string,
+  revision: number,
+  mode: AutomationMode,
+  paused: boolean,
+  now = new Date(),
+) {
+  if (mode === "LIVE" && !liveAutomationAllowed(shop)) return false;
+  const enabledField = mode === "LIVE" ? "liveEnabledAt" : "testEnabledAt";
+  const pausedField = mode === "LIVE" ? "livePausedAt" : "testPausedAt";
+  const changed = await db.automationWorkflowDraft.updateMany({
+    where: {
+      id,
+      shop,
+      revision,
+      [enabledField]: { not: null },
+      [pausedField]: paused ? null : { not: null },
+    },
+    data: { [pausedField]: paused ? now : null },
+  });
+  return changed.count === 1;
+}
+
+export async function reviseWorkflow(
+  db: PrismaClient,
+  shop: string,
+  id: string,
+  revision: number,
+  data: { name: string; category?: string; trigger: string; conditionsJson?: string; stepsJson: string },
+  now = new Date(),
+) {
   return db.$transaction(async tx => {
-    const changed = await tx.automationWorkflowDraft.updateMany({where:{id,shop,revision},data:{...data,testEnabledAt:null,liveEnabledAt:null,revision:{increment:1}}});
+    const changed = await tx.automationWorkflowDraft.updateMany({
+      where:{id,shop,revision},
+      data:{...data,testEnabledAt:null,testPausedAt:null,liveEnabledAt:null,livePausedAt:null,revision:{increment:1}},
+    });
     if (changed.count !== 1) return false;
     await tx.automationTestJob.updateMany({where:{shop,workflowId:id,status:"QUEUED"},data:{status:"CANCELLED",reason:"Workflow revised",finishedAt:now}});
     return true;
   },serializable);
 }
 
+export async function deleteWorkflow(db: PrismaClient, shop: string, id: string, now = new Date()) {
+  return db.$transaction(async tx => {
+    const existing = await tx.automationWorkflowDraft.findFirst({ where: { id, shop }, select: { id: true } });
+    if (!existing) return false;
+    await tx.automationTestJob.updateMany({
+      where: { shop, workflowId: id, status: "QUEUED" },
+      data: { status: "CANCELLED", reason: "Workflow deleted", finishedAt: now },
+    });
+    const deleted = await tx.automationWorkflowDraft.deleteMany({ where: { id, shop } });
+    return deleted.count === 1;
+  }, serializable);
+}
+
 // Capture plus scheduling in one transaction. A redelivery or repeated event
 // for the same order/fulfillment cannot create duplicate steps. Out-of-order
 // order events cannot resurrect work cancelled by a prior cancellation receipt.
-export async function captureAndPlanTestEvent(db: PrismaClient,shop:string,receipt:Receipt){
-  return captureAndPlanEvent(db,shop,receipt,"TEST");
+export async function captureAndPlanTestEvent(db: PrismaClient,shop:string,receipt:Receipt,hints?:LifecycleEventHints){
+  return captureAndPlanEvent(db,shop,receipt,"TEST",hints);
 }
-export async function captureAndPlanLiveEvent(db: PrismaClient,shop:string,receipt:Receipt){
+export async function captureAndPlanLiveEvent(db: PrismaClient,shop:string,receipt:Receipt,hints?:LifecycleEventHints){
   if(!liveAutomationAllowed(shop))throw new Error("Live automation disabled");
-  return captureAndPlanEvent(db,shop,receipt,"LIVE");
+  return captureAndPlanEvent(db,shop,receipt,"LIVE",hints);
 }
-async function captureAndPlanEvent(db:PrismaClient,shop:string,receipt:Receipt,mode:AutomationMode) {
+async function captureAndPlanEvent(db:PrismaClient,shop:string,receipt:Receipt,mode:AutomationMode,hints?:LifecycleEventHints) {
   const field=mode==="LIVE"?"liveEnabledAt":"testEnabledAt";
+  const pausedField=mode==="LIVE"?"livePausedAt":"testPausedAt";
   return db.$transaction(async tx => {
     const saved = await tx.shopifyLifecycleReceipt.upsert({where:{shop_deliveryId:{shop,deliveryId:receipt.deliveryId}},create:{shop,...receipt},update:{}});
-    const event: Receipt = {deliveryId:saved.deliveryId,eventId:saved.eventId,topic:saved.topic,orderId:saved.orderId,fulfillmentId:saved.fulfillmentId,trigger:saved.trigger,reportedStatus:saved.reportedStatus,hasTracking:saved.hasTracking,triggeredAt:saved.triggeredAt};
-    const key = eventKey(event);
-    if (!key || !event.orderId || !event.trigger) return saved;
+    const event: Receipt = {
+      deliveryId:saved.deliveryId,
+      eventId:saved.eventId,
+      topic:saved.topic,
+      orderId:saved.orderId,
+      fulfillmentId:saved.fulfillmentId,
+      checkoutId:saved.checkoutId,
+      trigger:saved.trigger,
+      reportedStatus:saved.reportedStatus,
+      shipmentStatus:saved.shipmentStatus,
+      hasTracking:saved.hasTracking,
+      triggeredAt:saved.triggeredAt,
+    };
+
     const now = new Date();
-    if (event.trigger === "ORDER_CANCELLED") {
-      await tx.automationTestJob.updateMany({where:{shop,mode,orderId:event.orderId,status:"QUEUED",trigger:{not:"ORDER_CANCELLED"}},data:{status:"CANCELLED",reason:"Order cancelled",finishedAt:now}});
-    } else if (await tx.shopifyLifecycleReceipt.findFirst({where:{shop,orderId:event.orderId,trigger:"ORDER_CANCELLED"},select:{id:true}})) {
+    if (event.topic === "CHECKOUTS_CREATE" || event.topic === "CHECKOUTS_UPDATE") {
+      if (hints?.checkoutSnapshot) {
+        await upsertAbandonedCheckoutAndPlan(tx, shop, hints.checkoutSnapshot, mode, event.triggeredAt ?? now);
+      }
       return saved;
     }
+
+    if (event.topic === "ORDERS_CREATE" || event.topic === "ORDERS_PAID") {
+      await cancelAbandonedCheckoutJobsForOrder(tx, shop, {
+        orderId: event.orderId,
+        customerId: hints?.customerId,
+        phone: hints?.customerPhone,
+        email: hints?.customerEmail,
+        now,
+      });
+    }
+
+    if (event.trigger === "ORDER_CANCELLED" && event.orderId) {
+      await tx.automationTestJob.updateMany({where:{shop,mode,orderId:event.orderId,status:"QUEUED",trigger:{not:"ORDER_CANCELLED"}},data:{status:"CANCELLED",reason:"Order cancelled",finishedAt:now}});
+    } else if (event.orderId && await tx.shopifyLifecycleReceipt.findFirst({where:{shop,orderId:event.orderId,trigger:"ORDER_CANCELLED"},select:{id:true}})) {
+      return saved;
+    }
+
     // If Shopify did not supply an event timestamp, do not schedule: this
     // prevents delayed/redelivered older events from starting new workflows.
     if (!event.triggeredAt) return saved;
-    const workflows = await tx.automationWorkflowDraft.findMany({where:{shop,trigger:event.trigger,[field]:{not:null,lte:event.triggeredAt}},take:20});
+    const triggers = matchedLifecycleTriggers(event);
+    if (!triggers.length) return saved;
+
+    const workflows = await tx.automationWorkflowDraft.findMany({
+      where:{shop,trigger:{in:triggers},[field]:{not:null,lte:event.triggeredAt},[pausedField]:null},
+      take:20,
+    });
     if (!workflows.length) return saved;
     const templates:TemplateDefinition[] = await tx.approvedWhatsAppTemplate.findMany({where:{shop},select:templateSelect});
     for (const workflow of workflows) {
+      if (workflow.trigger === "MISSING_CUSTOMER_EMAIL" && hints?.hasEmail === true) continue;
+      if (workflow.trigger === "FIRST_PURCHASE") {
+        const cond = parseConditions(workflow.conditionsJson);
+        if (cond.requirePaid && event.topic !== "ORDERS_PAID") continue;
+        if (!cond.requirePaid && event.topic === "ORDERS_PAID") continue;
+        if (typeof hints?.customerNumberOfOrders === "number" && hints.customerNumberOfOrders !== 1) continue;
+      }
+      const key = eventKey(event, workflow.trigger);
+      if (!key) continue;
       let valid;
-      try { valid=(mode==="LIVE"?validateLiveWorkflow:validateWorkflow)(workflow.name,workflow.trigger,JSON.parse(workflow.stepsJson),templates); }
+      try {
+        valid=(mode==="LIVE"?validateLiveWorkflow:validateWorkflow)(
+          workflow.name,
+          workflow.trigger,
+          JSON.parse(workflow.stepsJson),
+          templates,
+          parseConditions(workflow.conditionsJson),
+        );
+      }
       catch { continue; } // deleted or changed template: fail closed
       const times=planDraftTimes(valid.steps,event.triggeredAt);
       for (const [stepIndex,step] of valid.steps.entries()) {
@@ -110,7 +263,26 @@ async function captureAndPlanEvent(db:PrismaClient,shop:string,receipt:Receipt,m
         if(!template)continue;
         await tx.automationTestJob.upsert({
           where:{shop_workflowId_eventKey_stepIndex:{shop,workflowId:workflow.id,eventKey:key,stepIndex}},
-          create:{shop,mode,fulfillmentId:event.fulfillmentId,workflowId:workflow.id,workflowRevision:workflow.revision,workflowName:workflow.name,eventKey:key,orderId:event.orderId,trigger:event.trigger,templateId:step.templateId,templateName:template.name,stepIndex,dueAt:times[stepIndex]},
+          create:{
+            shop,
+            mode,
+            fulfillmentId:event.fulfillmentId,
+            subjectId:event.orderId??event.checkoutId,
+            checkoutId:event.checkoutId,
+            customerId:hints?.customerId??null,
+            recipientPhone:hints?.customerPhone??null,
+            recipientName:hints?.customerName??null,
+            workflowId:workflow.id,
+            workflowRevision:workflow.revision,
+            workflowName:workflow.name,
+            eventKey:key,
+            orderId:event.orderId??"",
+            trigger:workflow.trigger,
+            templateId:step.templateId,
+            templateName:template.name,
+            stepIndex,
+            dueAt:times[stepIndex],
+          },
           update:{},
         });
       }
@@ -123,7 +295,23 @@ async function captureAndPlanEvent(db:PrismaClient,shop:string,receipt:Receipt,m
 // Shopify Admin or other provider occurs. Overlapping invocations are safe.
 export async function processDueTestJobs(db: Tx,shop: string, now = new Date(), limit = 10) {
   const take=Math.max(1,Math.min(20,Math.floor(limit)||1));
-  const rows=await db.automationTestJob.findMany({where:{shop,mode:"TEST",status:"QUEUED",dueAt:{lte:now}},select:{id:true},orderBy:[{dueAt:"asc"},{stepIndex:"asc"},{id:"asc"}],take});
+  const pausedDrafts = await db.automationWorkflowDraft.findMany({
+    where: { shop, testPausedAt: { not: null } },
+    select: { id: true },
+  });
+  const pausedIds = pausedDrafts.map((d) => d.id);
+  const rows=await db.automationTestJob.findMany({
+    where:{
+      shop,
+      mode:"TEST",
+      status:"QUEUED",
+      dueAt:{lte:now},
+      ...(pausedIds.length ? { workflowId: { notIn: pausedIds } } : {}),
+    },
+    select:{id:true},
+    orderBy:[{dueAt:"asc"},{stepIndex:"asc"},{id:"asc"}],
+    take,
+  });
   if(!rows.length)return 0;
   const result=await db.automationTestJob.updateMany({where:{shop,mode:"TEST",id:{in:rows.map(r=>r.id)},status:"QUEUED",dueAt:{lte:now}},data:{status:"SIMULATED",reason:"Test only; no provider request",finishedAt:now}});
   return result.count;
