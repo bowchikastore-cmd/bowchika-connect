@@ -203,4 +203,10 @@ assert.equal(evaluateOrderAutomationEligibility({...guestOrder,phone:"123",shipp
 assert.equal(evaluateOrderAutomationEligibility({...neverSubscribedFirstTime,cancelledAt:"2026-12-18T00:00:00Z"},"ORDER_CREATED",{templateCategory:"UTILITY",transactionalPermission:permGrant}).code,"CANCELLED_ORDER");
 assert.equal(evaluateOrderAutomationEligibility(neverSubscribedFirstTime,"ORDER_CREATED",{templateCategory:"UTILITY",transactionalPermission:permGrant,suppression:{lastOptOutAt:"2026-12-18T05:00:00Z"}}).code,"OPTED_OUT");
 assert.equal(evaluateOrderAutomationEligibility({...neverSubscribedFirstTime,fulfillments:[{...withFulfillment.fulfillments[0],displayStatus:"FULFILLED"}]},"DELIVERED",{fulfillmentId:fid,templateCategory:"UTILITY",transactionalPermission:permGrant}).code,"INCORRECT_FULFILLMENT_STATUS");
+
+// Stale order attributes (older than or equal to revocation, or without timestamp) must NEVER override STOP/revocation.
+const revokedGrant={grantedAt:"2026-12-18T10:00:00Z",revokedAt:"2026-12-18T10:05:00Z",source:"CHECKOUT_ATTRIBUTE"};
+assert.equal(evaluateOrderAutomationEligibility({...guestOrder,createdAt:"2026-12-18T10:00:00Z"},"ORDER_CREATED",{templateCategory:"UTILITY",transactionalPermission:revokedGrant}).code,"OPTED_OUT","Stale older order attribute blocked after revocation");
+assert.equal(evaluateOrderAutomationEligibility(guestOrder,"ORDER_CREATED",{templateCategory:"UTILITY",transactionalPermission:revokedGrant}).code,"OPTED_OUT","Timeless order attribute blocked after revocation");
+assert.equal(evaluateOrderAutomationEligibility({...guestOrder,createdAt:"2026-12-18T10:20:00Z",customAttributes:[{key:"fastrr_whatsapp_opt_in",value:"yes"},{key:"fastrr_consent_at",value:"2026-12-18T10:20:00Z"}]},"ORDER_CREATED",{templateCategory:"UTILITY",transactionalPermission:revokedGrant}).eligible,true,"Newer order consent strictly after revocation passes");
 console.log("Passed shared transactional vs marketing eligibility, Fastrr/guest consent, and precise skip-reason checks.");

@@ -34,7 +34,7 @@ import {
 const orderQuery = `#graphql
 query ConnectAutomationOrder($id:ID!){
   order(id:$id){
-    id name email cancelledAt displayFinancialStatus displayFulfillmentStatus phone
+    id name email createdAt processedAt cancelledAt displayFinancialStatus displayFulfillmentStatus phone
     tags
     customAttributes{key value}
     currentTotalPriceSet{shopMoney{amount currencyCode}}
@@ -516,11 +516,15 @@ export async function processDueLiveAutomation(
       : { transactionalPermission: null, suppression: null };
 
     if (phoneResolution.ok && usesTransactionalEligibility(job.trigger, template.category)) {
+      const rawOrderTime = order.processedAt ?? order.createdAt ?? null;
+      const parsedOrderTime = rawOrderTime ? new Date(rawOrderTime) : null;
+      const orderTimestamp = parsedOrderTime && Number.isFinite(parsedOrderTime.getTime()) ? parsedOrderTime : null;
       const orderSignal = extractOrderPermissionSignal({
         customAttributes: order.customAttributes,
         tags: order.tags,
         whatsAppMarketingConsent: order.customer?.defaultPhoneNumber?.whatsAppMarketingConsent,
         metafield: order.customer?.metafield,
+        orderCreatedAt: orderTimestamp,
       });
       if (orderSignal.status !== "NONE") {
         await syncOrderPermissionFromSignals(db, {
@@ -529,7 +533,7 @@ export async function processDueLiveAutomation(
           customerId: order.customer?.id ?? job.customerId,
           orderId: order.id,
           signal: orderSignal,
-          eventAt: job.createdAt,
+          eventAt: orderTimestamp,
         });
       }
     }

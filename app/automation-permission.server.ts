@@ -5,6 +5,9 @@ import {
   type StoredTransactionalPermission,
 } from "./automation-context";
 
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
 type Db = PrismaClient | Prisma.TransactionClient;
 
 export type RecordPermissionInput = {
@@ -133,7 +136,7 @@ export async function syncOrderPermissionFromSignals(
   },
 ) {
   if (!input.phoneNumber || !input.signal || input.signal.status === "NONE") return null;
-  const at = input.signal.at ?? input.eventAt ?? new Date();
+  const effectiveAt = input.signal.at ?? input.eventAt ?? null;
   if (input.signal.status === "DENIED" || input.signal.status === "UNSUBSCRIBED") {
     return revokeTransactionalPermission(db, {
       shop: input.shop,
@@ -142,9 +145,12 @@ export async function syncOrderPermissionFromSignals(
       orderId: input.orderId,
       source: input.signal.source ?? "ORDER_DENIED",
       evidence: input.signal.evidence,
-      revokedAt: at,
+      revokedAt: effectiveAt ?? new Date(),
     });
   }
+  // Never invent a current timestamp when syncing a grant that lacked a concrete event/order timestamp;
+  // an epoch timestamp (1970-01-01) lets first-time grants save while never overriding newer revocations.
+  const grantedAt = effectiveAt ?? new Date(0);
   return recordTransactionalPermission(db, {
     shop: input.shop,
     phoneNumber: input.phoneNumber,
@@ -152,7 +158,7 @@ export async function syncOrderPermissionFromSignals(
     orderId: input.orderId,
     source: input.signal.source ?? "ORDER_PERMISSION",
     evidence: input.signal.evidence,
-    grantedAt: at,
+    grantedAt,
   });
 }
 
@@ -179,5 +185,97 @@ export async function readTransactionalPermissionState(
   return {
     transactionalPermission: perm,
     suppression,
+  };
+}
+
+export type ProxyConsentDeps = {
+  db: Db;
+  lookupCustomerPhones: (shop: string, customerGid: string) => Promise<Set<string>>;
+};
+
+export async function processVerifiedAppProxyConsent(
+  input: {
+    shop: string;
+    loggedInCustomerId: string | null | undefined;
+    body: unknown;
+  },
+  deps: ProxyConsentDeps,
+): Promise<{ status: number; payload: Record<string, unknown> }> {
+  const shop = input.shop.trim();
+  const loggedInId = input.loggedInCustomerId?.trim() ?? "";
+  if (!shop) {
+    return { status: 401, payload: { error: "Unauthorized shop proxy session" } };
+  }
+  if (!/^[1-9]\d{0,30}$/.test(loggedInId)) {
+    return {
+      status: 401,
+      payload: {
+        error: "Signed-in Shopify customer is required to update phone permission directly. Guest buyers record opt-in via cart/checkout attributes.",
+      },
+    };
+  }
+  if (!isRecord(input.body)) {
+    return { status: 400, payload: { error: "Invalid payload" } };
+  }
+
+  const rawPhone = typeof input.body.phoneNumber === "string"
+    ? input.body.phoneNumber
+    : typeof input.body.phone === "string"
+      ? input.body.phone
+      : "";
+  const country = typeof input.body.country === "string" ? input.body.country : "IN";
+  const phoneNumber = normalizeOrderPhoneCandidate(rawPhone, country, "INR");
+  if (!phoneNumber) {
+    return { status: 400, payload: { error: "Invalid customer phone number" } };
+  }
+
+  const consent = input.body.consent;
+  if (typeof consent !== "boolean") {
+    return { status: 400, payload: { error: "Explicit consent boolean is required" } };
+  }
+
+  const customerGid = `gid://shopify/Customer/${loggedInId}`;
+  if (typeof input.body.customerId === "string" && input.body.customerId !== customerGid) {
+    return { status: 403, payload: { error: "Customer identifier does not match signed-in Shopify session" } };
+  }
+
+  const verifiedPhones = await deps.lookupCustomerPhones(shop, customerGid);
+  if (!verifiedPhones.has(phoneNumber)) {
+    return {
+      status: 403,
+      payload: { error: "Submitted phone number does not belong to the signed-in Shopify customer account" },
+    };
+  }
+
+  const source = input.body.channel === "fastrr" ? "FASTRR_CHECKOUT_CONSENT" : "STOREFRONT_CHECKOUT_OPT_IN";
+  const orderId = typeof input.body.orderId === "string" && /^gid:\/\/shopify\/Order\/[1-9]\d{0,30}$/.test(input.body.orderId)
+    ? input.body.orderId
+    : null;
+
+  if (consent) {
+    await recordTransactionalPermission(deps.db, {
+      shop,
+      phoneNumber,
+      customerId: customerGid,
+      orderId,
+      source,
+      evidence: `proxy:${source.toLowerCase()}:verified_customer`,
+      grantedAt: new Date(),
+    });
+  } else {
+    await revokeTransactionalPermission(deps.db, {
+      shop,
+      phoneNumber,
+      customerId: customerGid,
+      orderId,
+      source,
+      evidence: "proxy:revoked:verified_customer",
+      revokedAt: new Date(),
+    });
+  }
+
+  return {
+    status: 200,
+    payload: { ok: true, phoneNumber, granted: consent },
   };
 }

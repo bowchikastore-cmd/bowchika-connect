@@ -374,6 +374,31 @@ try {
     await processDueLiveAutomation(prisma,prodShop,at(329),{readOrder:guestOrderMock,sendMessage:txSendStub});
     await processDueLiveAutomation(prisma,prodShop,at(329),{readOrder:guestOrderMock,sendMessage:txSendStub});
     assert.equal(sentTxCount,5,"Guest checkout order confirm + tracking notification both send cleanly");
+
+    // F) App Proxy rejects unauthenticated visitors & arbitrary unowned phone submissions, accepts verified customer phone.
+    const {processVerifiedAppProxyConsent}=await import("./automation-permission.server.ts");
+    const anonProxy=await processVerifiedAppProxyConsent({shop:prodShop,loggedInCustomerId:null,body:{phoneNumber:"+919000001777",consent:true}},{db:prisma,lookupCustomerPhones:async()=>new Set(["+919000001777"])});
+    assert.equal(anonProxy.status,401,"Anonymous App Proxy write rejected");
+    assert.equal(await prisma.whatsAppTransactionalPermission.findUnique({where:{shop_phoneNumber:{shop:prodShop,phoneNumber:"+919000001777"}}}),null);
+    const foreignProxy=await processVerifiedAppProxyConsent({shop:prodShop,loggedInCustomerId:"777",body:{phoneNumber:"+919000001888",consent:true}},{db:prisma,lookupCustomerPhones:async()=>new Set(["+919000001777"])});
+    assert.equal(foreignProxy.status,403,"App Proxy rejects arbitrary phone not owned by signed-in customer");
+    assert.equal(await prisma.whatsAppTransactionalPermission.findUnique({where:{shop_phoneNumber:{shop:prodShop,phoneNumber:"+919000001888"}}}),null);
+    const validProxy=await processVerifiedAppProxyConsent({shop:prodShop,loggedInCustomerId:"777",body:{phoneNumber:"9000001777",consent:true,channel:"fastrr"}},{db:prisma,lookupCustomerPhones:async()=>new Set(["+919000001777"])});
+    assert.equal(validProxy.status,200);
+    assert.equal((await prisma.whatsAppTransactionalPermission.findUniqueOrThrow({where:{shop_phoneNumber:{shop:prodShop,phoneNumber:"+919000001777"}}})).source,"FASTRR_CHECKOUT_CONSENT");
+
+    // G) Stale order checkout attributes on an earlier order cannot revive permission after later WhatsApp STOP/revocation.
+    await captureAndPlanLiveEvent(prisma,prodShop,normalizeLifecycleReceipt("ORDERS_CREATE",{id:1700},new Headers({"X-Shopify-Webhook-Id":randomUUID(),"X-Shopify-Triggered-At":at(330).toISOString()})),{customerId:"gid://shopify/Customer/1700",customerPhone:"+919000001700",customerName:"First Buyer",permissionSignal:{status:"GRANTED",source:"FASTRR_CHECKOUT_CONSENT",evidence:"attr:fastrr_whatsapp_opt_in=true",at:at(330)}});
+    await revokeTransactionalPermission(prisma,{shop:prodShop,phoneNumber:"+919000001700",source:"WHATSAPP_OPT_OUT",revokedAt:at(335)});
+    await captureAndPlanLiveEvent(prisma,prodShop,normalizeLifecycleReceipt("FULFILLMENTS_UPDATE",{id:1701,order_id:1700,status:"success",tracking_number:"TRK1700",tracking_company:"Delhivery"},new Headers({"X-Shopify-Webhook-Id":randomUUID(),"X-Shopify-Triggered-At":at(340).toISOString()})),{customerId:"gid://shopify/Customer/1700",customerPhone:"+919000001700"});
+    const staleOrderPayload=async()=>({id:"gid://shopify/Order/1700",name:"#1700",email:null,createdAt:at(330).toISOString(),processedAt:at(330).toISOString(),cancelledAt:null,displayFinancialStatus:"PAID",displayFulfillmentStatus:"FULFILLED",phone:"+919000001700",tags:[],customAttributes:[{key:"fastrr_whatsapp_opt_in",value:"true"}],currentTotalPriceSet:{shopMoney:{amount:"599",currencyCode:"INR"}},shippingAddress:{firstName:"First",lastName:"Buyer",name:"First Buyer",address1:"Delhi",address2:null,city:"Delhi",province:"DL",zip:"110001",country:"India",phone:"+919000001700"},customer:{id:"gid://shopify/Customer/1700",firstName:"First",lastName:"Buyer",numberOfOrders:1,amountSpent:{amount:"599",currencyCode:"INR"},defaultEmailAddress:null,metafield:null,defaultPhoneNumber:{phoneNumber:"+919000001700",whatsAppMarketingConsent:{state:"NEVER_SUBSCRIBED",updatedAt:null}}},lineItems:{pageInfo:{hasNextPage:false},nodes:[{name:"Socks",quantity:1}]},fulfillments:[{id:"gid://shopify/Fulfillment/1701",status:"SUCCESS",displayStatus:"IN_TRANSIT",trackingInfo:[{company:"Delhivery",number:"TRK1700",url:null}]}]});
+    // Flush queued jobs for Order 1700; BOTH order_created & tracking_assigned must SKIP as revoked (stale attribute from at(330) must NOT override STOP at(335)).
+    await processDueLiveAutomation(prisma,prodShop,at(340),{readOrder:staleOrderPayload,sendMessage:txSendStub});
+    await processDueLiveAutomation(prisma,prodShop,at(340),{readOrder:staleOrderPayload,sendMessage:txSendStub});
+    assert.equal(sentTxCount,5,"Stale order attributes after STOP never send");
+    const trk1700=await prisma.automationTestJob.findFirstOrThrow({where:{shop:prodShop,orderId:"gid://shopify/Order/1700",fulfillmentId:"gid://shopify/Fulfillment/1701"}});
+    assert.equal(trk1700.status,"SKIPPED");
+    assert.match(trk1700.reason??"",/revoked/);
   } finally {
     for(const [k,v] of Object.entries(prevEnv)){if(v===undefined)delete process.env[k];else process.env[k]=v;}
     await prisma.whatsAppTransactionalPermission.deleteMany({where:{shop:prodShop}});

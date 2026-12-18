@@ -1,0 +1,50 @@
+<div
+  class="bc-whatsapp-consent-box"
+  data-bc-consent-widget
+  data-logged-in-customer="{{ customer.id | default: '' }}"
+  style="margin:12px 0;padding:10px 12px;border:1px solid {{ block.settings.border_color }};border-radius:8px;"
+>
+  <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:13px;line-height:1.4;">
+    <input
+      type="checkbox"
+      data-bc-consent-checkbox
+      {% if cart.attributes.whatsapp_order_updates == 'true' %}checked{% endif %}
+      style="margin-top:3px;"
+    />
+    <span>
+      <strong>{{ block.settings.label }}</strong>
+      {% if block.settings.subtext != blank %}
+        <span style="display:block;font-size:12px;opacity:0.78;">{{ block.settings.subtext }}</span>
+      {% endif %}
+    </span>
+  </label>
+</div>
+
+<script src="{{ 'whatsapp-order-consent.js' | asset_url }}" defer></script>
+
+{% schema %}
+{
+  "name": "WhatsApp order updates",
+  "target": "section",
+  "settings": [
+    {
+      "type": "text",
+      "id": "label",
+      "label": "Checkbox label",
+      "default": "Send order confirmation, tracking and delivery updates on WhatsApp"
+    },
+    {
+      "type": "text",
+      "id": "subtext",
+      "label": "Helper text",
+      "default": "Transactional order notifications only. Reply STOP anytime."
+    },
+    {
+      "type": "color",
+      "id": "border_color",
+      "label": "Border color",
+      "default": "#d1d5db"
+    }
+  ]
+}
+{% endschema %}

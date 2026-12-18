@@ -1,0 +1,24 @@
+{% if block.settings.enabled %}
+  <div
+    data-bc-consent-embed
+    data-logged-in-customer="{{ customer.id | default: '' }}"
+    data-initial-consent="{{ cart.attributes.whatsapp_order_updates | default: '' }}"
+    style="display:none;"
+  ></div>
+  <script src="{{ 'whatsapp-order-consent.js' | asset_url }}" defer></script>
+{% endif %}
+
+{% schema %}
+{
+  "name": "Bowchika WhatsApp Consent Sync",
+  "target": "body",
+  "settings": [
+    {
+      "type": "checkbox",
+      "id": "enabled",
+      "label": "Sync WhatsApp order-update permission for Native & Fastrr checkout",
+      "default": true
+    }
+  ]
+}
+{% endschema %}

@@ -30,7 +30,7 @@ export type CommerceProductLink = {
 };
 
 export type CommerceOrder={
-  id:string;name:string;email?:string|null;cancelledAt:string|null;displayFinancialStatus:string;displayFulfillmentStatus?:string|null;phone:string|null;
+  id:string;name:string;email?:string|null;createdAt?:string|null;processedAt?:string|null;cancelledAt:string|null;displayFinancialStatus:string;displayFulfillmentStatus?:string|null;phone:string|null;
   tags?:string[]|null;
   customAttributes?:Array<{key:string;value?:string|null}>|null;
   currentTotalPriceSet:{shopMoney:{amount:string;currencyCode:string}};
@@ -223,9 +223,14 @@ export function usesTransactionalEligibility(trigger: string, templateCategory?:
 const CONSENT_ATTRIBUTE_KEYS = new Set([
   "whatsapp_opt_in",
   "whatsapp_optin",
+  "is_whatsapp_opt_in",
+  "opt_in_whatsapp",
   "whatsapp_consent",
   "whatsapp_order_updates",
   "whatsapp_updates",
+  "whatsapp_transactional_opt_in",
+  "send_whatsapp_updates",
+  "order_notifications_whatsapp",
   "whatsapp_notification",
   "whatsapp_notifications",
   "wa_opt_in",
@@ -244,6 +249,14 @@ const CONSENT_ATTRIBUTE_KEYS = new Set([
   "fastrr_order_updates",
   "shiprocket_whatsapp_opt_in",
   "shiprocket_consent",
+]);
+
+const CONSENT_TIMESTAMP_ATTRIBUTE_KEYS = new Set([
+  "whatsapp_order_updates_at",
+  "whatsapp_opt_in_at",
+  "fastrr_consent_at",
+  "fastrr_whatsapp_opt_in_at",
+  "consent_timestamp",
 ]);
 
 const CONSENT_TAGS = new Set([
@@ -287,8 +300,21 @@ export function extractOrderPermissionSignal(input: {
   tags?: string[] | string | null;
   whatsAppMarketingConsent?: { state?: string | null; updatedAt?: string | null } | null;
   metafield?: { value?: string | null; updatedAt?: string | null } | null;
+  orderCreatedAt?: Date | string | null;
 }): OrderPermissionSignal {
   const attributes = Array.isArray(input.customAttributes) ? input.customAttributes : [];
+  let attrTimestamp: Date | null = null;
+  for (const attr of attributes) {
+    const rawKey = typeof attr?.key === "string" ? attr.key : typeof attr?.name === "string" ? attr.name : "";
+    const normKey = rawKey.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+    if (normKey && CONSENT_TIMESTAMP_ATTRIBUTE_KEYS.has(normKey) && typeof attr?.value === "string") {
+      const parsed = parseTimestamp(attr.value);
+      if (parsed) attrTimestamp = parsed;
+    }
+  }
+  const orderTimestamp = parseTimestamp(input.orderCreatedAt);
+  const resolvedAttrAt = attrTimestamp ?? orderTimestamp;
+
   for (const attr of attributes) {
     const rawKey = typeof attr?.key === "string" ? attr.key : typeof attr?.name === "string" ? attr.name : "";
     const normKey = rawKey.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
@@ -301,13 +327,13 @@ export function extractOrderPermissionSignal(input: {
           ? attr.value.trim().toLowerCase()
           : "";
     if (NEGATIVE_VALUES.has(val)) {
-      return { status: "DENIED", source: "CHECKOUT_ATTRIBUTE", evidence: `attr:${normKey}=${val}`, at: null };
+      return { status: "DENIED", source: "CHECKOUT_ATTRIBUTE", evidence: `attr:${normKey}=${val}`, at: resolvedAttrAt };
     }
     if (AFFIRMATIVE_VALUES.has(val)) {
       const source = normKey.startsWith("fastrr") || normKey.startsWith("shiprocket")
         ? "FASTRR_CHECKOUT_CONSENT"
         : "CHECKOUT_ATTRIBUTE";
-      return { status: "GRANTED", source, evidence: `attr:${normKey}=${val}`, at: null };
+      return { status: "GRANTED", source, evidence: `attr:${normKey}=${val}`, at: resolvedAttrAt };
     }
   }
 
@@ -320,10 +346,10 @@ export function extractOrderPermissionSignal(input: {
     const tag = typeof rawTag === "string" ? rawTag.trim().toLowerCase() : "";
     if (!tag) continue;
     if (OPT_OUT_TAGS.has(tag)) {
-      return { status: "DENIED", source: "ORDER_CONSENT_TAG", evidence: `tag:${tag}`, at: null };
+      return { status: "DENIED", source: "ORDER_CONSENT_TAG", evidence: `tag:${tag}`, at: orderTimestamp };
     }
     if (CONSENT_TAGS.has(tag)) {
-      return { status: "GRANTED", source: "ORDER_CONSENT_TAG", evidence: `tag:${tag}`, at: null };
+      return { status: "GRANTED", source: "ORDER_CONSENT_TAG", evidence: `tag:${tag}`, at: orderTimestamp };
     }
   }
 
@@ -546,6 +572,7 @@ export function evaluateOrderAutomationEligibility(
     tags: order.tags,
     whatsAppMarketingConsent: p?.whatsAppMarketingConsent,
     metafield: c?.metafield,
+    orderCreatedAt: order.processedAt ?? order.createdAt,
   });
 
   const suppressionAt = parseTimestamp(options?.suppression?.lastOptOutAt);
@@ -557,9 +584,19 @@ export function evaluateOrderAutomationEligibility(
     (!storedRevokedAt || storedGrantAt > storedRevokedAt) &&
     (!suppressionAt || storedGrantAt > suppressionAt),
   );
+  // An inline order signal can only satisfy permission after a prior revocation/suppression if its
+  // timestamp is explicitly known and strictly newer than every revocation/suppression timestamp.
+  const latestBlockAt =
+    suppressionAt && storedRevokedAt
+      ? (suppressionAt > storedRevokedAt ? suppressionAt : storedRevokedAt)
+      : suppressionAt ?? storedRevokedAt;
+  const signalGrantFresh = Boolean(
+    signal.status === "GRANTED" &&
+    (!latestBlockAt || (signal.at && signal.at.getTime() > latestBlockAt.getTime())),
+  );
 
   // Explicit opt-outs and suppressions fail closed for both transactional and marketing flows.
-  if (suppressionAt && !storedGrantValid) {
+  if (suppressionAt && !storedGrantValid && !signalGrantFresh) {
     return { eligible: false, code: "OPTED_OUT", reason: "Recipient opted out via WhatsApp STOP", phone };
   }
   if (signal.status === "DENIED") {
@@ -570,16 +607,14 @@ export function evaluateOrderAutomationEligibility(
   let permissionSource: string | null = null;
 
   if (isTransactional) {
-    if (storedRevokedAt && (!storedGrantAt || storedRevokedAt >= storedGrantAt)) {
-      if (!(signal.status === "GRANTED" && signal.source !== "SHOPIFY_WHATSAPP_SUBSCRIBED")) {
-        return { eligible: false, code: "OPTED_OUT", reason: "Transactional WhatsApp permission was revoked", phone };
-      }
+    if (storedRevokedAt && (!storedGrantAt || storedRevokedAt >= storedGrantAt) && !signalGrantFresh) {
+      return { eligible: false, code: "OPTED_OUT", reason: "Transactional WhatsApp permission was revoked", phone };
     }
     if (signal.status === "UNSUBSCRIBED" && !storedGrantValid) {
       return { eligible: false, code: "OPTED_OUT", reason: "Customer unsubscribed from Shopify WhatsApp messages", phone };
     }
 
-    if (signal.status === "GRANTED" && !suppressionAt) {
+    if (signalGrantFresh) {
       permissionSource = signal.source ?? "ORDER_PERMISSION";
     } else if (storedGrantValid) {
       permissionSource = storedPerm?.source ?? "STORED_TRANSACTIONAL_PERMISSION";
