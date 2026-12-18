@@ -2,6 +2,8 @@ import {releaseWindow,checkRelease} from "../release-check.server";
 import {indiaTime} from "../india-time";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { useFetcher, useLoaderData } from "react-router";
+import { useState } from "react";
+import { useAppBridge } from "@shopify/app-bridge-react";
 import { authenticate } from "../shopify.server";
 import {productionLifecycleAllowed} from "../automation-test-engine.server";
 import prisma from "../db.server";
@@ -70,6 +72,20 @@ export default function SettingsPage() {
   const { theme, density, setTheme, setDensity } = usePreferences();
   const {delivery,ownerCheck,probe,liveCapture,lastProbe,until}=useLoaderData<typeof loader>();
   const fetcher=useFetcher<{success?:string;error?:string}>();
+  const bridge=useAppBridge();
+  const [scopeStatus,setScopeStatus]=useState("");
+  const [scopeBusy,setScopeBusy]=useState(false);
+  async function requestFulfillmentScope(){
+    setScopeBusy(true);
+    try {
+      const scopes=(bridge as unknown as {scopes:{query:()=>Promise<{granted:string[]}>;request:(scopes:string[])=>Promise<{result:string;detail:{granted:string[]}}>}}).scopes;
+      const current=await scopes.query();
+      if(current.granted.includes("read_fulfillments")) {setScopeStatus("Fulfillment access granted. Register Shopify order webhooks below.");return;}
+      const response=await scopes.request(["read_fulfillments"]);
+      setScopeStatus(response.detail.granted.includes("read_fulfillments")?"Fulfillment access granted. Register Shopify order webhooks below.":"Fulfillment access was not granted. No workflow was enabled.");
+    } catch { setScopeStatus("Unable to request fulfillment access. Reopen Bowchika Connect and try again."); }
+    finally {setScopeBusy(false);}
+  }
   const switches=[
     {key:"masterEnabled",label:"All WhatsApp sending",enabled:delivery.masterPreference,description:"Emergency pause for campaigns, inbox and test sends. Inbound webhooks remain active."},
     {key:"campaignEnabled",label:"Campaign sending",enabled:delivery.campaignPreference,description:"Allow due campaigns and queued recipients to be processed in the background."},
@@ -97,7 +113,7 @@ export default function SettingsPage() {
           {fetcher.data?.error && <p style={{color:"var(--bc-text)"}} role="alert">{fetcher.data.error}</p>}
           {ownerCheck && delivery.master && !delivery.campaignPreference && !delivery.inboxPreference &&
             <fetcher.Form method="post"><button className="bc-button" name="intent" value="owner-check" disabled={fetcher.state!=="idle"}>Send one utility test to verified owner</button></fetcher.Form>}
-          {liveCapture && <fetcher.Form method="post"><button className="bc-button" name="intent" value="register-live-events" disabled={fetcher.state!=="idle"}>Register Shopify order webhooks</button></fetcher.Form>}
+          {liveCapture && <div><p style={{fontSize:13,color:"var(--bc-muted)"}}>Shopify lifecycle capture is separate from automatic sending. Grant read-only fulfillment access, then register webhooks to verify shipping and delivery events.</p><button type="button" className="bc-button" onClick={requestFulfillmentScope} disabled={scopeBusy}>{scopeBusy?"Checking fulfillment access…":"Grant fulfillment access"}</button>{scopeStatus && <p role="status">{scopeStatus}</p>}<fetcher.Form method="post"><button className="bc-button" name="intent" value="register-live-events" disabled={fetcher.state!=="idle"}>Register Shopify order webhooks</button></fetcher.Form></div>}
           {probe && <fetcher.Form method="post"><button className="bc-button" name="intent" value="register-dev-events" disabled={fetcher.state!=="idle"}>Register Dev order and fulfilment webhooks</button></fetcher.Form>}
           <p style={{fontSize:12,color:"var(--bc-muted)"}}>{probe ? <span>Cloudflare Dev scheduler · Simulation only · Last check-in {lastProbe ? indiaTime(lastProbe) : "pending"} · Test window ends {indiaTime(new Date(until))}. No messages are sent.</span> : <span>Last worker contact: {delivery.lastWorkerAt ? indiaTime(delivery.lastWorkerAt) : "Not recorded yet"}. The scheduler must be running to process campaigns when the browser is closed.</span>}</p>
         </section>
