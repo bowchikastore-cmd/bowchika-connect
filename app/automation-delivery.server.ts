@@ -44,6 +44,7 @@ query ConnectAutomationOrder($id:ID!){
       pageInfo{hasNextPage}
       nodes{
         name quantity
+        customAttributes{key value}
         product{id handle onlineStoreUrl}
         variant{product{id handle onlineStoreUrl}}
       }
@@ -520,7 +521,10 @@ export async function processDueLiveAutomation(
       const parsedOrderTime = rawOrderTime ? new Date(rawOrderTime) : null;
       const orderTimestamp = parsedOrderTime && Number.isFinite(parsedOrderTime.getTime()) ? parsedOrderTime : null;
       const orderSignal = extractOrderPermissionSignal({
-        customAttributes: order.customAttributes,
+        customAttributes: [
+          ...(order.customAttributes ?? []),
+          ...order.lineItems.nodes.flatMap((item) => item.customAttributes ?? []),
+        ],
         tags: order.tags,
         whatsAppMarketingConsent: order.customer?.defaultPhoneNumber?.whatsAppMarketingConsent,
         metafield: order.customer?.metafield,

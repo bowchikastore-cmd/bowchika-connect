@@ -77,12 +77,27 @@ function extractHints(topic: string, payload: unknown): LifecycleEventHints | un
         name: typeof a.name === "string" ? a.name : typeof a.key === "string" ? a.key : "",
         value: a.value,
       }))
-    : null;
+    : [];
+  const lineItemProperties = Array.isArray(payload.line_items)
+    ? payload.line_items.filter(isRecord).flatMap((item) =>
+        Array.isArray(item.properties)
+          ? item.properties.filter(isRecord).map((p) => ({
+              name: typeof p.name === "string" ? p.name : typeof p.key === "string" ? p.key : "",
+              value: p.value,
+            }))
+          : [],
+      )
+    : [];
+  const mergedAttributes = [...noteAttributes, ...lineItemProperties];
   const tags = typeof payload.tags === "string" || Array.isArray(payload.tags) ? (payload.tags as string | string[]) : null;
   const orderCreatedAt = typeof payload.created_at === "string" ? payload.created_at : null;
   const permissionSignal: OrderPermissionSignal | null =
     ["ORDERS_CREATE", "ORDERS_PAID", "ORDERS_CANCELLED"].includes(topic)
-      ? extractOrderPermissionSignal({ customAttributes: noteAttributes, tags, orderCreatedAt })
+      ? extractOrderPermissionSignal({
+          customAttributes: mergedAttributes.length ? mergedAttributes : null,
+          tags,
+          orderCreatedAt,
+        })
       : null;
   return {
     customerId,

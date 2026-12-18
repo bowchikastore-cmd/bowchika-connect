@@ -36,7 +36,7 @@ export type CommerceOrder={
   currentTotalPriceSet:{shopMoney:{amount:string;currencyCode:string}};
   shippingAddress:{firstName?:string|null;lastName?:string|null;name?:string|null;address1:string|null;address2:string|null;city:string|null;province:string|null;zip:string|null;country:string|null;phone:string|null}|null;
   customer:{id:string;firstName:string|null;lastName:string|null;numberOfOrders:string|number;amountSpent:{amount:string;currencyCode:string};defaultEmailAddress:{emailAddress:string}|null;metafield?:{value?:string|null;updatedAt?:string|null}|null;defaultPhoneNumber:{phoneNumber?:string|null;whatsAppMarketingConsent:{state:string;updatedAt:string|null}|null}|null}|null;
-  lineItems:{pageInfo:{hasNextPage:boolean};nodes:{name:string;quantity:number;product?:CommerceProductLink|null;variant?:{product?:CommerceProductLink|null}|null}[]};
+  lineItems:{pageInfo:{hasNextPage:boolean};nodes:{name:string;quantity:number;customAttributes?:Array<{key:string;value?:string|null}>|null;product?:CommerceProductLink|null;variant?:{product?:CommerceProductLink|null}|null}[]};
   fulfillments?: CommerceFulfillment[];
 };
 
@@ -568,7 +568,10 @@ export function evaluateOrderAutomationEligibility(
   const c = order.customer;
   const p = c?.defaultPhoneNumber;
   const signal = extractOrderPermissionSignal({
-    customAttributes: order.customAttributes,
+    customAttributes: [
+      ...(order.customAttributes ?? []),
+      ...order.lineItems.nodes.flatMap((item) => item.customAttributes ?? []),
+    ],
     tags: order.tags,
     whatsAppMarketingConsent: p?.whatsAppMarketingConsent,
     metafield: c?.metafield,
