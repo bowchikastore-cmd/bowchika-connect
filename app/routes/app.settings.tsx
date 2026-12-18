@@ -6,7 +6,7 @@ import { useState } from "react";
 import { useAppBridge } from "@shopify/app-bridge-react";
 import { authenticate } from "../shopify.server";
 import {productionLifecycleAllowed, liveAutomationAllowed} from "../automation-test-engine.server";
-import { AutomationMasterControl } from "../AutomationMasterControl";
+import { changeAutomationControl } from "../automation-control.server";
 import prisma from "../db.server";
 import { getWhatsAppDeliverySettings } from "../whatsapp.server";
 import { usePreferences } from "../theme-provider";
@@ -63,7 +63,16 @@ export const action = async ({request}: ActionFunctionArgs) => {
   if(!current.configured) return Response.json({error:"WhatsApp is not configured for this shop."},{status:403});
   const key=String(form.get("key")??"");
   const value=String(form.get("enabled")??"");
-  if (!["masterEnabled","campaignEnabled","inboxEnabled"].includes(key) || !["true","false"].includes(value)) return Response.json({error:"Invalid switch."},{status:400});
+  if (!["masterEnabled","campaignEnabled","inboxEnabled","automationEnabled"].includes(key) || !["true","false"].includes(value)) return Response.json({error:"Invalid switch."},{status:400});
+  if (key==="automationEnabled") {
+    if (value==="true" && !liveAutomationAllowed(session.shop)) return Response.json({error:"Automation sending is unavailable for this store."},{status:403});
+    try {
+      const success=await changeAutomationControl(prisma,session.shop,"master",value==="true");
+      return Response.json({success});
+    } catch(error) {
+      return Response.json({error:error instanceof Error?error.message:"Unable to save automation preference."},{status:409});
+    }
+  }
   const data = key==="masterEnabled" ? {masterEnabled:value==="true"} : key==="campaignEnabled" ? {campaignEnabled:value==="true"} : {inboxEnabled:value==="true"};
   await prisma.whatsAppDeliverySettings.upsert({where:{shop:session.shop},create:{shop:session.shop,...data},update:data});
   return Response.json({success:"Sending preference saved."});
@@ -88,9 +97,10 @@ export default function SettingsPage() {
     finally {setScopeBusy(false);}
   }
   const switches=[
-    {key:"masterEnabled",label:"All WhatsApp sending",enabled:delivery.masterPreference,description:"Emergency pause for campaigns, inbox and test sends. Inbound webhooks remain active."},
+    {key:"masterEnabled",label:"All WhatsApp sending",enabled:delivery.masterPreference,description:"Emergency pause for campaigns, inbox, automations and test sends. Inbound webhooks remain active."},
     {key:"campaignEnabled",label:"Campaign sending",enabled:delivery.campaignPreference,description:"Allow due campaigns and queued recipients to be processed in the background."},
     {key:"inboxEnabled",label:"Inbox live sending",enabled:delivery.inboxPreference,description:"Allow live customer replies and new chats. Allow-listed test mode remains separate."},
+    {key:"automationEnabled",label:"Automation sending",enabled:delivery.automationPreference,description:"Pause all started workflows without changing individual workflow settings. Held jobs may resume when switched on."},
   ];
 
   return (
@@ -102,14 +112,13 @@ export default function SettingsPage() {
         </div>
 
         <section className="bc-settings-group" aria-labelledby="delivery-heading">
-          <div><h2 id="delivery-heading" style={{fontSize:16,margin:0}}>WhatsApp delivery</h2><p style={{color:"var(--bc-muted)",fontSize:13}}>Saved for this store. No server redeploy required. Turning sending back on can resume previously queued or due campaigns. In-flight requests may finish after turning off.</p></div>
+          <div><h2 id="delivery-heading" style={{fontSize:16,margin:0}}>WhatsApp delivery</h2><p style={{color:"var(--bc-muted)",fontSize:13}}>Saved for this store. No server redeploy required. Turning sending back on can resume previously queued campaigns or automation jobs. In-flight requests may finish after turning off.</p></div>
           {delivery.emergencyStopped && <p style={{color:"var(--bc-text)"}} role="alert">The server emergency stop is active; outbound sending is blocked.</p>}
           {!delivery.configured && <p style={{color:"var(--bc-text)"}} role="alert">WhatsApp is not configured for this store.</p>}
           {switches.map(item=><div key={item.key} style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:16,padding:"12px 0",borderBottom:"1px solid var(--bc-border)"}}>
             <div><strong>{item.label}</strong><p style={{fontSize:12,color:"var(--bc-muted)",margin:"4px 0"}}>{item.description}</p></div>
-            <fetcher.Form method="post"><input type="hidden" name="key" value={item.key}/><input type="hidden" name="enabled" value={String(!item.enabled)}/><button type="submit" role="switch" aria-label={item.label} aria-checked={item.enabled} className="bc-button bc-squash-switch bc-progress-button" aria-busy={fetcher.state!=="idle"&&fetcher.formData?.get("key")===item.key} disabled={!delivery.configured||fetcher.state!=="idle"}><span className="bc-switch-track" aria-hidden="true"><span /></span><span>{item.enabled?"ON":"OFF"}</span></button></fetcher.Form>
+            <fetcher.Form method="post"><input type="hidden" name="key" value={item.key}/><input type="hidden" name="enabled" value={String(!item.enabled)}/><button type="submit" role="switch" aria-label={item.label} aria-checked={item.enabled} className="bc-button bc-squash-switch bc-progress-button" aria-busy={fetcher.state!=="idle"&&fetcher.formData?.get("key")===item.key} disabled={!delivery.configured||fetcher.state!=="idle"||(item.key==="automationEnabled"&&!item.enabled&&(!automationAvailable||(delivery.automationOwnerOnly&&!delivery.automationOwnerLast4)))}><span className="bc-switch-track" aria-hidden="true"><span /></span><span>{item.enabled?"ON":"OFF"}</span></button></fetcher.Form>
           </div>)}
-          <AutomationMasterControl available={automationAvailable} enabled={delivery.automationPreference} effective={automationAvailable&&delivery.automation} ownerOnly={delivery.automationOwnerOnly} ownerLast4={delivery.automationOwnerLast4}/>
           <p role="status" style={{fontSize:13,color:"var(--bc-text)"}}>Effective state: Campaigns {delivery.campaign?"ON":"OFF"} · Inbox {delivery.inbox?"ON":"OFF"} · Automations {automationAvailable&&delivery.automation?"ON":"OFF"}</p>
           {fetcher.data?.success && <p role="status">{fetcher.data.success}</p>}
           {fetcher.data?.error && <p style={{color:"var(--bc-text)"}} role="alert">{fetcher.data.error}</p>}
