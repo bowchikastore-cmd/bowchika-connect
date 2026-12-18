@@ -242,14 +242,26 @@ async function captureAndPlanEvent(db:PrismaClient,shop:string,receipt:Receipt,m
     if (!event.triggeredAt) return saved;
     const triggers = matchedLifecycleTriggers(event);
     if (!triggers.length) return saved;
+    const queryTriggers = triggers.includes("TRACKING_ASSIGNED") && !triggers.includes("SHIPMENT_CREATED")
+      ? [...triggers, "SHIPMENT_CREATED"]
+      : triggers;
 
     const workflows = await tx.automationWorkflowDraft.findMany({
-      where:{shop,trigger:{in:triggers},[field]:{not:null,lte:event.triggeredAt},[pausedField]:null},
+      where:{shop,trigger:{in:queryTriggers},[field]:{not:null,lte:event.triggeredAt},[pausedField]:null},
       take:20,
     });
     if (!workflows.length) return saved;
+    const hasDedicatedTrackingWorkflow = workflows.some((w) => w.trigger === "TRACKING_ASSIGNED");
     const templates:TemplateDefinition[] = await tx.approvedWhatsAppTemplate.findMany({where:{shop},select:templateSelect});
     for (const workflow of workflows) {
+      let effectiveTrigger = workflow.trigger;
+      if (workflow.trigger === "SHIPMENT_CREATED") {
+        if (triggers.includes("TRACKING_ASSIGNED") && !hasDedicatedTrackingWorkflow) {
+          effectiveTrigger = "TRACKING_ASSIGNED";
+        } else if (!triggers.includes("SHIPMENT_CREATED")) {
+          continue;
+        }
+      }
       if (workflow.trigger === "MISSING_CUSTOMER_EMAIL" && hints?.hasEmail === true) continue;
       if (workflow.trigger === "FIRST_PURCHASE") {
         const cond = parseConditions(workflow.conditionsJson);
@@ -257,8 +269,33 @@ async function captureAndPlanEvent(db:PrismaClient,shop:string,receipt:Receipt,m
         if (!cond.requirePaid && event.topic === "ORDERS_PAID") continue;
         if (typeof hints?.customerNumberOfOrders === "number" && hints.customerNumberOfOrders !== 1) continue;
       }
-      const key = eventKey(event, workflow.trigger);
+      const key = eventKey(event, effectiveTrigger);
       if (!key) continue;
+      // Avoid resending shipment confirmation when physical pickup/transit reports the same tracking already confirmed.
+      if (
+        workflow.trigger === "SHIPMENT_CREATED" &&
+        effectiveTrigger === "SHIPMENT_CREATED" &&
+        event.fulfillmentId
+      ) {
+        const existingShipmentJob = await tx.automationTestJob.findFirst({
+          where: {
+            shop,
+            mode,
+            workflowId: workflow.id,
+            fulfillmentId: event.fulfillmentId,
+            trigger: { in: ["TRACKING_ASSIGNED", "SHIPMENT_CREATED"] },
+            status: { in: ["QUEUED", "PROCESSING", "SENT", "SIMULATED"] },
+          },
+          orderBy: { createdAt: "desc" },
+          select: { eventKey: true },
+        });
+        if (
+          existingShipmentJob &&
+          (!event.trackingSignature || existingShipmentJob.eventKey.endsWith(`:${event.trackingSignature}`))
+        ) {
+          continue;
+        }
+      }
       let valid;
       try {
         valid=(mode==="LIVE"?validateLiveWorkflow:validateWorkflow)(
@@ -270,6 +307,45 @@ async function captureAndPlanEvent(db:PrismaClient,shop:string,receipt:Receipt,m
         );
       }
       catch { continue; } // deleted or changed template: fail closed
+      // Skip stale out-of-order tracking events if a newer tracking receipt was already captured.
+      if (
+        (effectiveTrigger === "TRACKING_ASSIGNED" || effectiveTrigger === "SHIPMENT_CREATED") &&
+        event.fulfillmentId &&
+        event.triggeredAt
+      ) {
+        const newerTracking = await tx.shopifyLifecycleReceipt.findFirst({
+          where: {
+            shop,
+            fulfillmentId: event.fulfillmentId,
+            triggeredAt: { gt: event.triggeredAt },
+            trackingSignature: { not: null },
+          },
+          select: { id: true },
+        });
+        if (newerTracking) continue;
+      }
+      // Cancel older queued tracking jobs for this fulfillment before scheduling newer tracking details.
+      if (
+        (effectiveTrigger === "TRACKING_ASSIGNED" || effectiveTrigger === "SHIPMENT_CREATED") &&
+        event.fulfillmentId
+      ) {
+        await tx.automationTestJob.updateMany({
+          where: {
+            shop,
+            mode,
+            workflowId: workflow.id,
+            fulfillmentId: event.fulfillmentId,
+            trigger: { in: ["TRACKING_ASSIGNED", "SHIPMENT_CREATED"] },
+            status: "QUEUED",
+            eventKey: { not: key },
+          },
+          data: {
+            status: "CANCELLED",
+            reason: "Superseded by newer tracking details",
+            finishedAt: now,
+          },
+        });
+      }
       const times=planDraftTimes(valid.steps,event.triggeredAt);
       for (const [stepIndex,step] of valid.steps.entries()) {
         const template=templates.find(t=>t.id===step.templateId);
@@ -290,7 +366,7 @@ async function captureAndPlanEvent(db:PrismaClient,shop:string,receipt:Receipt,m
             workflowName:workflow.name,
             eventKey:key,
             orderId:event.orderId??"",
-            trigger:workflow.trigger,
+            trigger:effectiveTrigger,
             templateId:step.templateId,
             templateName:template.name,
             stepIndex,

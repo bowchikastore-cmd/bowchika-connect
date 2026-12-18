@@ -20,6 +20,7 @@ assert.deepEqual(matchedLifecycleTriggers(pickedUpUpdate).sort(),["SHIPMENT_CREA
 const pickedUpEvent=normalizeLifecycleReceipt("FULFILLMENT_EVENTS_CREATE",{fulfillment_id:458,order_id:123,status:"picked_up"},headers);
 assert.deepEqual(matchedLifecycleTriggers(pickedUpEvent),["SHIPMENT_CREATED"]);
 assert.equal(pickedUpUpdate.trackingSignature,computeTrackingSignature([{number:"TRK1",company:"Delhivery",url:null}]));
+assert.equal(pickedUpUpdate.trackingSignature,computeTrackingSignature([{number:"TRK1",company:"Delhivery",url:"https://delhivery.example/TRK1"}]),"Webhook and GraphQL auto-URL signatures match");
 const updatedTracking=normalizeLifecycleReceipt("FULFILLMENTS_UPDATE",{id:458,order_id:123,status:"success",tracking_number:"TRK2",tracking_company:"Delhivery"},headers);
 assert.notEqual(updatedTracking.trackingSignature,pickedUpUpdate.trackingSignature,"Genuine tracking change produces distinct signature");
 assert.equal(normalizeLifecycleReceipt("FULFILLMENTS_UPDATE",{id:459,order_id:123,status:"success",shipment_status:"in_transit"},headers).trigger,"IN_TRANSIT");

@@ -144,3 +144,8 @@ assert.equal(verifiedOrderContext(order,"SHIPMENT_CREATED"),null);
 const destResolved=verifiedOrderContext({...withFulfillment,phone:null,shippingAddress:{address1:"A",address2:null,city:"Delhi",province:null,zip:null,country:"India",phone:null},customer:{...order.customer,defaultPhoneNumber:{phoneNumber:"",whatsAppMarketingConsent:{state:"SUBSCRIBED",updatedAt:null}}}},"TRACKING_ASSIGNED",{fulfillmentId:fid,destinationPhone:"+919000000777"});
 assert.equal(destResolved?.phone,"+919000000777");
 assert.equal(verifiedOrderContext(withFulfillment,"TRACKING_ASSIGNED",{fulfillmentId:fid,destinationPhone:"+919000000777"}),null,"Conflicting destination phone fails closed");
+
+// Real Indian Shopify formats (10-digit / leading-zero) normalize consistently against subscribed E.164 customer phone.
+const indianRawPhoneOrder={...withFulfillment,phone:"09000000000",shippingAddress:{...withFulfillment.shippingAddress,country:"India",phone:"9000000000"}};
+assert.equal(verifiedOrderContext(indianRawPhoneOrder,"TRACKING_ASSIGNED",{fulfillmentId:fid,destinationPhone:"9000000000"})?.phone,"+919000000000");
+assert.equal(verifiedOrderContext({...indianRawPhoneOrder,customer:{...order.customer,defaultPhoneNumber:{phoneNumber:"+919000000000",whatsAppMarketingConsent:{state:"NOT_SUBSCRIBED",updatedAt:null}}}},"ORDER_CREATED"),null,"NOT_SUBSCRIBED consent fails closed");

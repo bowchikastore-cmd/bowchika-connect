@@ -123,7 +123,8 @@ export function computeTrackingSignature(entries: TrackingSignatureInput[] | nul
       const company = typeof entry.company === "string" ? entry.company.trim().toLowerCase() : "";
       const url = typeof entry.url === "string" ? entry.url.trim() : "";
       if (!number && !url) return null;
-      return `${number}\u0001${company}\u0001${url}`;
+      // Key by (number, company); fall back to url only if number is absent so REST webhooks and GraphQL match identically.
+      return `${number}\u0001${company}\u0001${number ? "" : url}`;
     })
     .filter((v): v is string => v !== null);
   if (normalized.length === 0) return null;

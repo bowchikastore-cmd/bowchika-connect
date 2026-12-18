@@ -170,6 +170,26 @@ export function resolveProductLink(
   return { url: "", handle: "" };
 }
 
+export function normalizeOrderPhoneCandidate(
+  raw: string | null | undefined,
+  countryHint?: string | null,
+  currencyOrPrefixHint?: string | null,
+): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim().replace(/[().\s-]/g, "");
+  const indianContext =
+    (typeof countryHint === "string" && /^(in|india)$/i.test(countryHint.trim())) ||
+    currencyOrPrefixHint === "INR" ||
+    Boolean(currencyOrPrefixHint?.startsWith("+91"));
+  if (indianContext) {
+    const stripped = trimmed.replace(/^\+/, "");
+    if (/^0?[6-9]\d{9}$/.test(stripped)) {
+      return `+91${stripped.slice(-10)}`;
+    }
+  }
+  return normalizeE164Phone(raw);
+}
+
 export function verifiedOrderContext(
   order: CommerceOrder,
   trigger: string,
@@ -192,10 +212,13 @@ export function verifiedOrderContext(
     if (!fulfillment || !isFulfillmentStatusCurrent(trigger, fulfillment)) return null;
   }
   const c=order.customer,p=c?.defaultPhoneNumber;
-  const customerPhone=normalizeE164Phone(p?.phoneNumber??"");
-  const destinationPhone=SHIPMENT_TRIGGER_SET.has(trigger)?normalizeE164Phone(options?.destinationPhone??fulfillment?.destinationPhone??""):null;
-  const shippingPhone=normalizeE164Phone(order.shippingAddress?.phone??"");
-  const orderPhone=normalizeE164Phone(order.phone??"");
+  const countryHint = order.shippingAddress?.country ?? null;
+  const currencyOrPrefixHint = order.currentTotalPriceSet?.shopMoney?.currencyCode ?? null;
+  const customerPhone=normalizeOrderPhoneCandidate(p?.phoneNumber,countryHint,currencyOrPrefixHint);
+  const phonePrefixHint = customerPhone ?? currencyOrPrefixHint;
+  const destinationPhone=SHIPMENT_TRIGGER_SET.has(trigger)?normalizeOrderPhoneCandidate(options?.destinationPhone??fulfillment?.destinationPhone,countryHint,phonePrefixHint):null;
+  const shippingPhone=normalizeOrderPhoneCandidate(order.shippingAddress?.phone,countryHint,phonePrefixHint);
+  const orderPhone=normalizeOrderPhoneCandidate(order.phone,countryHint,phonePrefixHint);
   const phone=destinationPhone??shippingPhone??orderPhone??customerPhone;
   // Require verified Shopify SUBSCRIBED consent and prevent routing to a phone
   // that conflicts with the subscribed Shopify customer number.

@@ -14,7 +14,7 @@ import {
   productionLifecycleAllowed,
   type LifecycleEventHints,
 } from "../automation-test-engine.server";
-import { normalizeE164Phone } from "../whatsapp-shared";
+import { normalizeOrderPhoneCandidate } from "../automation-context";
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
@@ -33,14 +33,24 @@ function extractHints(topic: string, payload: unknown): LifecycleEventHints | un
         : null;
   const destination = isRecord(payload.destination) ? payload.destination : null;
   const shipping = isRecord(payload.shipping_address) ? payload.shipping_address : null;
+  const currencyHint = typeof payload.currency === "string" ? payload.currency : null;
+  const destCountry =
+    (destination && typeof destination.country_code === "string" ? destination.country_code : null) ??
+    (destination && typeof destination.country === "string" ? destination.country : null) ??
+    (shipping && typeof shipping.country_code === "string" ? shipping.country_code : null) ??
+    (shipping && typeof shipping.country === "string" ? shipping.country : null);
   const destinationPhone =
-    destination && typeof destination.phone === "string" ? normalizeE164Phone(destination.phone) : null;
+    destination && typeof destination.phone === "string"
+      ? normalizeOrderPhoneCandidate(destination.phone, destCountry, currencyHint ?? "INR")
+      : null;
   const shippingPhone =
-    shipping && typeof shipping.phone === "string" ? normalizeE164Phone(shipping.phone) : null;
+    shipping && typeof shipping.phone === "string"
+      ? normalizeOrderPhoneCandidate(shipping.phone, destCountry, currencyHint ?? "INR")
+      : null;
   const rawPhone =
     (typeof payload.phone === "string" ? payload.phone : null) ??
     (customer && typeof customer.phone === "string" ? customer.phone : null);
-  const customerPhone = (rawPhone ? normalizeE164Phone(rawPhone) : null) ?? shippingPhone;
+  const customerPhone = normalizeOrderPhoneCandidate(rawPhone, destCountry, currencyHint ?? "INR") ?? shippingPhone;
   const rawEmail =
     (typeof payload.email === "string" ? payload.email : null) ??
     (customer && typeof customer.email === "string" ? customer.email : null);

@@ -1,6 +1,6 @@
 import type { PrismaClient } from "@prisma/client";
 import type { unauthenticated } from "./shopify.server";
-import { buildUpdatedAtSearchQuery } from "./shopify-sync.shared";
+import { normalizeOrderPhoneCandidate } from "./automation-context";
 import {
   captureAndPlanLiveEvent,
   captureAndPlanTestEvent,
@@ -10,14 +10,13 @@ import {
 } from "./automation-test-engine.server";
 import { computeTrackingSignature } from "./shopify-lifecycle.server";
 import { getWhatsAppDeliverySettings } from "./whatsapp.server";
-import { normalizeE164Phone } from "./whatsapp-shared";
 
 type Admin = Awaited<ReturnType<typeof unauthenticated.admin>>["admin"];
 
 const PAGE_SIZE = 15;
 const RECONCILE_INTERVAL_MS = 15 * 60_000;
-const WINDOW_OVERLAP_MS = 5 * 60_000;
-const DEFAULT_LOOKBACK_MS = 24 * 3600_000;
+const ACTIVE_ORDER_LOOKBACK_MS = 14 * 86400_000;
+const RECEIPT_LOOKBACK_MS = 30 * 86400_000;
 const LEASE_MS = 120_000;
 
 const SHIPMENT_TRIGGERS = [
@@ -30,56 +29,70 @@ const SHIPMENT_TRIGGERS = [
   "PRODUCT_REVIEW_REQUEST",
 ];
 
+const ORDER_SHIPMENT_FIELDS = `
+  id
+  name
+  cancelledAt
+  updatedAt
+  displayFulfillmentStatus
+  phone
+  shippingAddress {
+    phone
+    country
+  }
+  customer {
+    id
+    firstName
+    lastName
+    numberOfOrders
+    defaultEmailAddress {
+      emailAddress
+    }
+    defaultPhoneNumber {
+      phoneNumber
+    }
+  }
+  fulfillments {
+    id
+    status
+    displayStatus
+    createdAt
+    updatedAt
+    inTransitAt
+    deliveredAt
+    trackingInfo {
+      company
+      number
+      url
+    }
+    events(first: 10) {
+      nodes {
+        id
+        status
+        happenedAt
+      }
+    }
+  }
+`;
+
 const SHIPMENT_RECONCILIATION_QUERY = `#graphql
 query ConnectShipmentReconciliation($first: Int!, $after: String, $query: String!) {
-  orders(first: $first, after: $after, query: $query, sortKey: UPDATED_AT) {
+  orders(first: $first, after: $after, query: $query, sortKey: CREATED_AT, reverse: true) {
     pageInfo {
       hasNextPage
       endCursor
     }
     nodes {
-      id
-      name
-      cancelledAt
-      updatedAt
-      displayFulfillmentStatus
-      phone
-      shippingAddress {
-        phone
-      }
-      customer {
-        id
-        firstName
-        lastName
-        numberOfOrders
-        defaultEmailAddress {
-          emailAddress
-        }
-        defaultPhoneNumber {
-          phoneNumber
-        }
-      }
-      fulfillments {
-        id
-        status
-        displayStatus
-        createdAt
-        updatedAt
-        inTransitAt
-        deliveredAt
-        trackingInfo {
-          company
-          number
-          url
-        }
-        events(first: 10) {
-          nodes {
-            id
-            status
-            happenedAt
-          }
-        }
-      }
+      ${ORDER_SHIPMENT_FIELDS}
+    }
+  }
+}`;
+
+const SHIPMENT_NODES_REFRESH_QUERY = `#graphql
+query ConnectShipmentNodesRefresh($ids: [ID!]!) {
+  nodes(ids: $ids) {
+    ... on Order {
+      ${ORDER_SHIPMENT_FIELDS}
     }
   }
 }`;
@@ -113,7 +126,7 @@ type GraphqlOrder = {
   updatedAt?: string | null;
   displayFulfillmentStatus?: string | null;
   phone?: string | null;
-  shippingAddress?: { phone?: string | null } | null;
+  shippingAddress?: { phone?: string | null; country?: string | null } | null;
   customer?: {
     id?: string | null;
     firstName?: string | null;
@@ -323,7 +336,7 @@ function buildOrderHints(order: GraphqlOrder): LifecycleEventHints {
   const c = order.customer;
   const email = c?.defaultEmailAddress?.emailAddress?.trim().toLowerCase() || null;
   const rawPhone = order.shippingAddress?.phone ?? order.phone ?? c?.defaultPhoneNumber?.phoneNumber ?? "";
-  const phone = normalizeE164Phone(rawPhone);
+  const phone = normalizeOrderPhoneCandidate(rawPhone, order.shippingAddress?.country ?? null, c?.defaultPhoneNumber?.phoneNumber ?? "INR");
   const name = [c?.firstName, c?.lastName].filter(Boolean).join(" ").trim() || null;
   const numOrders = c?.numberOfOrders !== undefined && c?.numberOfOrders !== null ? Number(c.numberOfOrders) : null;
   return {
@@ -403,14 +416,37 @@ export async function reconcileActiveShipmentsBatch(
   const resuming = Boolean(preState.cursor && preState.windowSince);
   const windowSince = resuming && preState.windowSince
     ? preState.windowSince
-    : options?.since ?? (preState.lastCompletedAt ? new Date(preState.lastCompletedAt.getTime() - WINDOW_OVERLAP_MS) : new Date(now.getTime() - DEFAULT_LOOKBACK_MS));
+    : options?.since ?? new Date(now.getTime() - ACTIVE_ORDER_LOOKBACK_MS);
   let cursor = resuming ? preState.cursor : null;
   let hasMore = false;
   let scanned = 0;
   let eventsPlanned = 0;
+  const scannedOrderIds = new Set<string>();
+
+  const processOrders = async (ordersList: GraphqlOrder[]) => {
+    for (const order of ordersList) {
+      if (!order?.id) continue;
+      scannedOrderIds.add(order.id);
+      scanned++;
+      const events = extractReconciledEventsForOrder(order);
+      if (!events.length) continue;
+      const hints = buildOrderHints(order);
+      for (const event of events) {
+        if (mode === "LIVE") {
+          await captureAndPlanLiveEvent(db, shop, event, hints);
+        } else if (mode === "TEST") {
+          await captureAndPlanTestEvent(db, shop, event, hints);
+        }
+        eventsPlanned++;
+      }
+    }
+  };
 
   try {
-    const query = buildUpdatedAtSearchQuery(windowSince);
+    // Filter by created_at + shipped/partial status instead of order.updatedAt so manual delivery
+    // marks are still discovered even if Shopify did not bump the parent order updatedAt field.
+    const safeSince = new Date(Math.min(windowSince.getTime(), now.getTime())).toISOString();
+    const query = `(fulfillment_status:shipped OR fulfillment_status:partial) created_at:>='${safeSince}'`;
     for (let page = 0; page < maxPages; page++) {
       const response = await admin.graphql(SHIPMENT_RECONCILIATION_QUERY, {
         variables: { first: PAGE_SIZE, after: cursor, query },
@@ -429,21 +465,7 @@ export async function reconcileActiveShipmentsBatch(
       }
 
       const connection = payload.data?.orders;
-      const nodes = connection?.nodes ?? [];
-      for (const order of nodes) {
-        scanned++;
-        const events = extractReconciledEventsForOrder(order);
-        if (!events.length) continue;
-        const hints = buildOrderHints(order);
-        for (const event of events) {
-          if (mode === "LIVE") {
-            await captureAndPlanLiveEvent(db, shop, event, hints);
-          } else if (mode === "TEST") {
-            await captureAndPlanTestEvent(db, shop, event, hints);
-          }
-          eventsPlanned++;
-        }
-      }
+      await processOrders(connection?.nodes ?? []);
 
       const pageHasNext = Boolean(connection?.pageInfo?.hasNextPage && connection?.pageInfo?.endCursor);
       cursor = pageHasNext ? (connection?.pageInfo?.endCursor ?? null) : null;
@@ -461,6 +483,44 @@ export async function reconcileActiveShipmentsBatch(
         },
       });
       if (!hasMore) break;
+    }
+
+    // Directly refresh unconfirmed fulfilled orders tracked locally that were not in the page sweep,
+    // guaranteeing detection even when parent order search timestamps or cursors lag behind.
+    {
+      const receiptSince = new Date(now.getTime() - RECEIPT_LOOKBACK_MS);
+      const [openFulfillments, terminalOrders] = await Promise.all([
+        db.shopifyLifecycleReceipt.findMany({
+          where: { shop, orderId: { not: null }, fulfillmentId: { not: null }, receivedAt: { gte: receiptSince } },
+          orderBy: { receivedAt: "desc" },
+          distinct: ["orderId"],
+          take: 40,
+          select: { orderId: true },
+        }),
+        db.shopifyLifecycleReceipt.findMany({
+          where: { shop, orderId: { not: null }, trigger: { in: ["DELIVERED", "ORDER_CANCELLED"] }, receivedAt: { gte: receiptSince } },
+          distinct: ["orderId"],
+          select: { orderId: true },
+        }),
+      ]);
+      const terminalSet = new Set(terminalOrders.map((r) => r.orderId).filter((v): v is string => Boolean(v)));
+      const directIds = openFulfillments
+        .map((r) => r.orderId)
+        .filter((id): id is string => Boolean(id))
+        .filter((id) => !terminalSet.has(id) && !scannedOrderIds.has(id))
+        .slice(0, PAGE_SIZE);
+      if (directIds.length > 0) {
+        const directRes = await admin.graphql(SHIPMENT_NODES_REFRESH_QUERY, {
+          variables: { ids: directIds },
+        });
+        const directPayload = (await directRes.json()) as {
+          errors?: Array<{ message?: string }>;
+          data?: { nodes?: Array<GraphqlOrder | null> };
+        };
+        if (!directPayload.errors?.length && Array.isArray(directPayload.data?.nodes)) {
+          await processOrders(directPayload.data.nodes.filter((n): n is GraphqlOrder => Boolean(n && n.id)));
+        }
+      }
     }
 
     await db.shopifyShipmentSyncState.updateMany({

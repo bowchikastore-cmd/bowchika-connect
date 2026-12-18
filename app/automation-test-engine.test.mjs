@@ -101,28 +101,50 @@ try {
   await captureAndPlanTestEvent(prisma,shop,normalizeLifecycleReceipt("FULFILLMENT_EVENTS_CREATE",{fulfillment_id:702,order_id:700,status:"delivered"},new Headers({"X-Shopify-Webhook-Id":randomUUID(),"X-Shopify-Triggered-At":at(15).toISOString()})));
   assert.equal(await prisma.automationTestJob.count({where:{shop,workflowId:reviewDraft.id}}),1,"Split shipments schedule one review request per order");
 
-  // Genuine tracking updates on same fulfillment reschedule TRACKING_ASSIGNED, while duplicates stay idempotent.
+  // Genuine tracking updates on same fulfillment reschedule TRACKING_ASSIGNED, cancel stale QUEUED jobs, and work via SHIPMENT_CREATED preset fallback.
   const trkDraft=await prisma.automationWorkflowDraft.create({data:{shop,name:"Tracking Notify",category:"TRANSACTIONAL",trigger:"TRACKING_ASSIGNED",conditionsJson:"{}",stepsJson:JSON.stringify([step])}});
   assert.equal(await setWorkflowTestMode(prisma,shop,trkDraft.id,1,true,time),true);
   await captureAndPlanTestEvent(prisma,shop,normalizeLifecycleReceipt("FULFILLMENTS_UPDATE",{id:801,order_id:800,status:"success",tracking_number:"AWB111",tracking_company:"Delhivery",destination:{phone:"+919000000811"}},new Headers({"X-Shopify-Webhook-Id":randomUUID(),"X-Shopify-Triggered-At":at(20).toISOString()})),{destinationPhone:"+919000000811"});
   await captureAndPlanTestEvent(prisma,shop,normalizeLifecycleReceipt("FULFILLMENTS_UPDATE",{id:801,order_id:800,status:"success",tracking_number:"AWB111",tracking_company:"Delhivery"},new Headers({"X-Shopify-Webhook-Id":randomUUID(),"X-Shopify-Triggered-At":at(25).toISOString()})));
   assert.equal(await prisma.automationTestJob.count({where:{shop,workflowId:trkDraft.id}}),1,"Identical tracking notification deduplicates");
   await captureAndPlanTestEvent(prisma,shop,normalizeLifecycleReceipt("FULFILLMENTS_UPDATE",{id:801,order_id:800,status:"success",tracking_number:"AWB222",tracking_company:"BlueDart"},new Headers({"X-Shopify-Webhook-Id":randomUUID(),"X-Shopify-Triggered-At":at(30).toISOString()})));
-  assert.equal(await prisma.automationTestJob.count({where:{shop,workflowId:trkDraft.id}}),2,"Genuine tracking number/carrier change schedules updated alert");
+  assert.equal(await prisma.automationTestJob.count({where:{shop,workflowId:trkDraft.id}}),2,"Genuine tracking number/carrier change creates updated job");
+  assert.equal(await prisma.automationTestJob.count({where:{shop,workflowId:trkDraft.id,status:"CANCELLED"}}),1,"Rapid tracking change cancels superseded QUEUED tracking job");
+  assert.equal(await prisma.automationTestJob.count({where:{shop,workflowId:trkDraft.id,status:"QUEUED"}}),1,"Only latest tracking update stays QUEUED");
+  // Delayed out-of-order tracking webhook must not supersede newer tracking.
+  await captureAndPlanTestEvent(prisma,shop,normalizeLifecycleReceipt("FULFILLMENTS_UPDATE",{id:801,order_id:800,status:"success",tracking_number:"AWB000",tracking_company:"Old"},new Headers({"X-Shopify-Webhook-Id":randomUUID(),"X-Shopify-Triggered-At":at(22).toISOString()})));
+  assert.equal(await prisma.automationTestJob.count({where:{shop,workflowId:trkDraft.id}}),2,"Out-of-order stale tracking webhook ignored");
   const trkFirstJob=await prisma.automationTestJob.findFirstOrThrow({where:{shop,workflowId:trkDraft.id,eventKey:{startsWith:"TRACKING_ASSIGNED:gid://shopify/Fulfillment/801:"}},orderBy:{createdAt:"asc"}});
   assert.equal(trkFirstJob.recipientPhone,"+919000000811","Fulfillment destination phone persisted on job");
 
-  // Periodic active shipment reconciliation: disabled when no dev/live match, bounded pagination, historical safety, manual delivery catchup & backoff.
+  // Disable dedicated TRACKING_ASSIGNED workflow to verify fallback onto SHIPMENT_CREATED workflow (production preset setup).
+  await prisma.automationWorkflowDraft.update({where:{id:trkDraft.id},data:{testPausedAt:time}});
+  const shipFallbackDraft=await prisma.automationWorkflowDraft.create({data:{shop,name:"Shipment confirmation",category:"TRANSACTIONAL",trigger:"SHIPMENT_CREATED",conditionsJson:"{}",stepsJson:JSON.stringify([step])}});
+  assert.equal(await setWorkflowTestMode(prisma,shop,shipFallbackDraft.id,1,true,time),true);
+  await captureAndPlanTestEvent(prisma,shop,normalizeLifecycleReceipt("FULFILLMENTS_CREATE",{id:810,order_id:809,status:"success",tracking_number:"FB111",tracking_company:"Delhivery"},new Headers({"X-Shopify-Webhook-Id":randomUUID(),"X-Shopify-Triggered-At":at(31).toISOString()})));
+  await captureAndPlanTestEvent(prisma,shop,normalizeLifecycleReceipt("FULFILLMENTS_UPDATE",{id:810,order_id:809,status:"success",shipment_status:"in_transit",tracking_number:"FB111",tracking_company:"Delhivery"},new Headers({"X-Shopify-Webhook-Id":randomUUID(),"X-Shopify-Triggered-At":at(32).toISOString()})));
+  assert.equal(await prisma.automationTestJob.count({where:{shop,workflowId:shipFallbackDraft.id}}),1,"Fallback SHIPMENT_CREATED handles tracking-added without duplicating IN_TRANSIT on same tracking");
+  await captureAndPlanTestEvent(prisma,shop,normalizeLifecycleReceipt("FULFILLMENTS_UPDATE",{id:810,order_id:809,status:"success",tracking_number:"FB222",tracking_company:"Delhivery"},new Headers({"X-Shopify-Webhook-Id":randomUUID(),"X-Shopify-Triggered-At":at(33).toISOString()})));
+  assert.equal(await prisma.automationTestJob.count({where:{shop,workflowId:shipFallbackDraft.id,status:"CANCELLED"}}),1,"Fallback cancels prior QUEUED tracking on rapid update");
+  assert.equal(await prisma.automationTestJob.count({where:{shop,workflowId:shipFallbackDraft.id,status:"QUEUED"}}),1,"Fallback queues only new tracking FB222");
+
+  // Periodic active shipment reconciliation: disabled check, created_at+status scan with stale order.updatedAt, direct nodes refresh, historical safety, & backoff.
   let shipPageCalls=0;
-  const mockShipmentAdmin={graphql:async(_q,{variables})=>{
+  let directNodeDelivered=false;
+  const mockShipmentAdmin={graphql:async(q,{variables})=>{
+    if(q.includes("nodes(")){
+      return Response.json({data:{nodes:directNodeDelivered?[{id:"gid://shopify/Order/809",name:"#809",cancelledAt:null,updatedAt:at(-259200).toISOString(),displayFulfillmentStatus:"FULFILLED",phone:"+919000000809",shippingAddress:{phone:"+919000000809",country:"India"},customer:{id:"gid://shopify/Customer/809",firstName:"Direct",lastName:"Buyer",numberOfOrders:1,defaultEmailAddress:null,defaultPhoneNumber:{phoneNumber:"+919000000809"}},fulfillments:[{id:"gid://shopify/Fulfillment/810",status:"SUCCESS",displayStatus:"FULFILLED",createdAt:at(31).toISOString(),updatedAt:at(45).toISOString(),deliveredAt:at(45).toISOString(),trackingInfo:[{company:"Delhivery",number:"FB222",url:null}],events:{nodes:[]}}]}]:[]}});
+    }
     shipPageCalls++;
+    assert.ok(variables.query.includes("fulfillment_status:shipped OR fulfillment_status:partial"),"Query does not filter by order.updatedAt");
     if(shipPageCalls===1){
       assert.equal(variables.after,null);
-      return Response.json({data:{orders:{pageInfo:{hasNextPage:true,endCursor:"ship_cur_1"},nodes:[{id:"gid://shopify/Order/850",name:"#850",cancelledAt:null,updatedAt:at(-30).toISOString(),displayFulfillmentStatus:"FULFILLED",phone:"+919000000850",shippingAddress:{phone:"+919000000850"},customer:{id:"gid://shopify/Customer/850",firstName:"Old",lastName:"Buyer",numberOfOrders:1,defaultEmailAddress:null,defaultPhoneNumber:{phoneNumber:"+919000000850"}},fulfillments:[{id:"gid://shopify/Fulfillment/8501",status:"SUCCESS",displayStatus:"FULFILLED",createdAt:at(-60).toISOString(),updatedAt:at(-30).toISOString(),deliveredAt:at(-30).toISOString(),trackingInfo:[{company:"Delhivery",number:"HIST1",url:null}],events:{nodes:[]}}]}]}}});
+      return Response.json({data:{orders:{pageInfo:{hasNextPage:true,endCursor:"ship_cur_1"},nodes:[{id:"gid://shopify/Order/850",name:"#850",cancelledAt:null,updatedAt:at(-30).toISOString(),displayFulfillmentStatus:"FULFILLED",phone:"+919000000850",shippingAddress:{phone:"+919000000850",country:"India"},customer:{id:"gid://shopify/Customer/850",firstName:"Old",lastName:"Buyer",numberOfOrders:1,defaultEmailAddress:null,defaultPhoneNumber:{phoneNumber:"+919000000850"}},fulfillments:[{id:"gid://shopify/Fulfillment/8501",status:"SUCCESS",displayStatus:"FULFILLED",createdAt:at(-60).toISOString(),updatedAt:at(-30).toISOString(),deliveredAt:at(-30).toISOString(),trackingInfo:[{company:"Delhivery",number:"HIST1",url:null}],events:{nodes:[]}}]}]}}});
     }
     if(shipPageCalls===2){
       assert.equal(variables.after,"ship_cur_1");
-      return Response.json({data:{orders:{pageInfo:{hasNextPage:false,endCursor:null},nodes:[{id:"gid://shopify/Order/851",name:"#851",cancelledAt:null,updatedAt:at(40).toISOString(),displayFulfillmentStatus:"FULFILLED",phone:"+919000000851",shippingAddress:{phone:"+919000000851"},customer:{id:"gid://shopify/Customer/851",firstName:"New",lastName:"Buyer",numberOfOrders:1,defaultEmailAddress:null,defaultPhoneNumber:{phoneNumber:"+919000000851"}},fulfillments:[{id:"gid://shopify/Fulfillment/8511",status:"SUCCESS",displayStatus:"FULFILLED",createdAt:at(35).toISOString(),updatedAt:at(40).toISOString(),deliveredAt:at(40).toISOString(),trackingInfo:[{company:"Delhivery",number:"LIVE1",url:null}],events:{nodes:[{id:"ev851",status:"DELIVERED",happenedAt:at(40).toISOString()}]}}]}]}}});
+      // Parent order.updatedAt stayed -3 days stale, while fulfillment.deliveredAt reflects manual delivery at at(40).
+      return Response.json({data:{orders:{pageInfo:{hasNextPage:false,endCursor:null},nodes:[{id:"gid://shopify/Order/851",name:"#851",cancelledAt:null,updatedAt:at(-259200).toISOString(),displayFulfillmentStatus:"FULFILLED",phone:"+919000000851",shippingAddress:{phone:"+919000000851",country:"India"},customer:{id:"gid://shopify/Customer/851",firstName:"New",lastName:"Buyer",numberOfOrders:1,defaultEmailAddress:null,defaultPhoneNumber:{phoneNumber:"+919000000851"}},fulfillments:[{id:"gid://shopify/Fulfillment/8511",status:"SUCCESS",displayStatus:"DELIVERED",createdAt:at(35).toISOString(),updatedAt:at(40).toISOString(),deliveredAt:at(40).toISOString(),trackingInfo:[{company:"Delhivery",number:"LIVE1",url:null}],events:{nodes:[{id:"ev851",status:"DELIVERED",happenedAt:at(40).toISOString()}]}}]}]}}});
     }
     return Response.json({errors:[{message:"Rate limited"}]});
   }};
@@ -132,9 +154,12 @@ try {
   const sp1=await reconcileActiveShipmentsBatch(prisma,shop,mockShipmentAdmin,{mode:"TEST",maxPages:1,now:at(50)});
   assert.equal(sp1.scanned,1);assert.equal(sp1.hasMore,true);
   assert.equal(await prisma.automationTestJob.count({where:{shop,workflowId:delivDraft.id}}),0,"Historical delivery before workflow enablement never schedules");
+  directNodeDelivered=true;
   const sp2=await reconcileActiveShipmentsBatch(prisma,shop,mockShipmentAdmin,{mode:"TEST",maxPages:1,now:at(51)});
-  assert.equal(sp2.scanned,1);assert.equal(sp2.hasMore,false);
-  assert.equal(await prisma.automationTestJob.count({where:{shop,workflowId:delivDraft.id,orderId:"gid://shopify/Order/851"}}),1,"Manual deliveredAt catchup schedules once");
+  assert.equal(sp2.scanned,2,"Scanned order page plus direct unconfirmed fulfillment node refresh");
+  assert.equal(sp2.hasMore,false);
+  assert.equal(await prisma.automationTestJob.count({where:{shop,workflowId:delivDraft.id,orderId:"gid://shopify/Order/851"}}),1,"Manual deliveredAt catchup works even with stale parent order.updatedAt");
+  assert.equal(await prisma.automationTestJob.count({where:{shop,workflowId:delivDraft.id,orderId:"gid://shopify/Order/809"}}),1,"Direct nodes refresh detects manual delivery when orders scan skips it");
   const spErr=await reconcileActiveShipmentsBatch(prisma,shop,mockShipmentAdmin,{mode:"TEST",force:true,maxPages:1,now:at(52)});
   assert.ok(spErr.error);
   const spBackoff=await reconcileActiveShipmentsBatch(prisma,shop,mockShipmentAdmin,{mode:"TEST",maxPages:1,now:at(53)});
@@ -256,6 +281,20 @@ try {
     await processDueLiveAutomation(prisma,prodShop,at(300),mockDeps);
     const step1Sent=await prisma.automationTestJob.findUniqueOrThrow({where:{shop_workflowId_eventKey_stepIndex:{shop:prodShop,workflowId:liveDraft.id,eventKey:"ABANDONED_CHECKOUT:gid://shopify/Checkout/seq_1",stepIndex:1}}});
     assert.equal(step1Sent.status,"SENT");
+
+    // 3. Stale queued/in-flight tracking job (AWB_OLD) skips safely when Shopify order already holds AWB_NEW.
+    const shipTpl=await prisma.approvedWhatsAppTemplate.create({data:{shop:prodShop,metaTemplateId:randomUUID(),name:"bc_shipment_confirmed_v1",language:"en",category:"UTILITY",components:JSON.stringify([{type:"BODY",text:"Hi {{1}} order {{2}} AWB {{3}} via {{4}}"}])}});
+    const shipDraft=await prisma.automationWorkflowDraft.create({data:{shop:prodShop,name:"Shipment confirmation",category:"TRANSACTIONAL",trigger:"SHIPMENT_CREATED",conditionsJson:"{}",stepsJson:JSON.stringify([{templateId:shipTpl.id,delaySeconds:0,mapping:{"body.1":"customer.firstName","body.2":"order.number","body.3":"shipment.trackingNumber","body.4":"shipment.carrier"}}]),liveEnabledAt:at(0),revision:1}});
+    const staleSig=(await import("./shopify-lifecycle.server.ts")).computeTrackingSignature([{number:"AWB_OLD",company:"Delhivery"}]);
+    await prisma.automationTestJob.create({data:{shop:prodShop,mode:"LIVE",workflowId:shipDraft.id,workflowRevision:1,workflowName:shipDraft.name,eventKey:`TRACKING_ASSIGNED:gid://shopify/Fulfillment/911:${staleSig}`,orderId:"gid://shopify/Order/910",fulfillmentId:"gid://shopify/Fulfillment/911",customerId:"gid://shopify/Customer/seq1",trigger:"TRACKING_ASSIGNED",templateId:shipTpl.id,templateName:shipTpl.name,stepIndex:0,dueAt:at(310)}});
+    let shipSendCount=0;
+    await processDueLiveAutomation(prisma,prodShop,at(310),{
+      readOrder:async()=>({id:"gid://shopify/Order/910",name:"#910",email:null,cancelledAt:null,displayFinancialStatus:"PAID",displayFulfillmentStatus:"FULFILLED",phone:"+919000000802",currentTotalPriceSet:{shopMoney:{amount:"999",currencyCode:"INR"}},shippingAddress:{address1:"A",address2:null,city:"Delhi",province:null,zip:null,country:"India",phone:"+919000000802"},customer:{id:"gid://shopify/Customer/seq1",firstName:"Neha",lastName:"K",numberOfOrders:1,amountSpent:{amount:"800",currencyCode:"INR"},defaultEmailAddress:null,defaultPhoneNumber:{phoneNumber:"+919000000802",whatsAppMarketingConsent:{state:"SUBSCRIBED",updatedAt:null}}},lineItems:{pageInfo:{hasNextPage:false},nodes:[{name:"Tee",quantity:1}]},fulfillments:[{id:"gid://shopify/Fulfillment/911",status:"SUCCESS",displayStatus:"IN_TRANSIT",trackingInfo:[{company:"Delhivery",number:"AWB_NEW",url:null}]}]}),
+      sendMessage:async()=>{shipSendCount++;throw Error("Stale tracking job must not send newer tracking");},
+    });
+    assert.equal(shipSendCount,0,"Stale tracking job does not send duplicate AWB_NEW");
+    const skippedStale=await prisma.automationTestJob.findFirstOrThrow({where:{shop:prodShop,workflowId:shipDraft.id,fulfillmentId:"gid://shopify/Fulfillment/911"}});
+    assert.equal(skippedStale.status,"SKIPPED");
   } finally {
     for(const [k,v] of Object.entries(prevEnv)){if(v===undefined)delete process.env[k];else process.env[k]=v;}
     await prisma.whatsAppMessage.deleteMany({where:{shop:prodShop}});

@@ -12,6 +12,7 @@ import { parseConditions } from "./automation-draft";
 import { liveAutomationAllowed, validateLiveWorkflow } from "./automation-test-engine.server";
 import { readAutomationControl, automationJobPermitted } from "./automation-control.server";
 import { planRetentionJobsForShop } from "./retention-automation.server";
+import { computeTrackingSignature } from "./shopify-lifecycle.server";
 import { unauthenticated } from "./shopify.server";
 import { buildWhatsAppTemplatePayload, normalizeE164Phone } from "./whatsapp-shared";
 import {
@@ -423,6 +424,25 @@ export async function processDueLiveAutomation(
       : {};
     currencyCode = latestTotal?.currencyCode ?? liveCustomer.amountSpent.currencyCode ?? "INR";
   } else {
+    if ((job.trigger === "TRACKING_ASSIGNED" || job.trigger === "SHIPMENT_CREATED") && job.fulfillmentId) {
+      const newerTrackingJob = await db.automationTestJob.findFirst({
+        where: {
+          shop,
+          mode: "LIVE",
+          workflowId: job.workflowId,
+          fulfillmentId: job.fulfillmentId,
+          stepIndex: job.stepIndex,
+          trigger: { in: ["TRACKING_ASSIGNED", "SHIPMENT_CREATED"] },
+          status: { in: ["QUEUED", "PROCESSING", "SENT"] },
+          createdAt: { gt: job.createdAt },
+          id: { not: job.id },
+        },
+        select: { id: true },
+      });
+      if (newerTrackingJob) {
+        return finish("SKIPPED", "Superseded by newer tracking event");
+      }
+    }
     const order = await readOrder(shop, job.orderId);
     if(job.trigger==="PRODUCT_REVIEW_REQUEST" && order && !order.cancelledAt){
       const delivered=latestConfirmedDelivery(order);
@@ -432,6 +452,14 @@ export async function processDueLiveAutomation(
         if(now.getTime()-job.createdAt.getTime()>30*86400_000)return finish("SKIPPED","Full delivery could not be verified within 30 days");
         const next=eligibleAt && eligibleAt>now?eligibleAt:new Date(now.getTime()+24*3600_000);
         return finish("QUEUED","Waiting for full delivery and review delay",{dueAt:next,nextAttemptAt:next,dueCount:0});
+      }
+    }
+    const expectedSigMatch = /^TRACKING_ASSIGNED:.+:([0-9a-f]{16})$/.exec(job.eventKey);
+    if (expectedSigMatch && order && job.fulfillmentId) {
+      const targetFulfillment = order.fulfillments?.find((f) => f.id === job.fulfillmentId);
+      const liveSig = targetFulfillment ? computeTrackingSignature(targetFulfillment.trackingInfo) : null;
+      if (liveSig && liveSig !== expectedSigMatch[1]) {
+        return finish("SKIPPED", "Tracking changed before send; superseded by newer tracking");
       }
     }
     const context = order
