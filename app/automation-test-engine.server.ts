@@ -1,4 +1,5 @@
 import { Prisma, type PrismaClient } from "@prisma/client";
+import { readAutomationControl } from "./automation-control.server";
 import {
   TRANSACTIONAL_TRIGGERS,
   parseConditions,
@@ -202,9 +203,11 @@ async function captureAndPlanEvent(db:PrismaClient,shop:string,receipt:Receipt,m
     };
 
     const now = new Date();
+    const control = mode === "LIVE" ? await readAutomationControl(tx,shop) : null;
+    const eligible = !control || (control.enabled && (!control.changedAt || (!!event.triggeredAt && event.triggeredAt >= control.changedAt)));
     if (event.topic === "CHECKOUTS_CREATE" || event.topic === "CHECKOUTS_UPDATE") {
       if (hints?.checkoutSnapshot) {
-        await upsertAbandonedCheckoutAndPlan(tx, shop, hints.checkoutSnapshot, mode, event.triggeredAt ?? now);
+        await upsertAbandonedCheckoutAndPlan(tx, shop, hints.checkoutSnapshot, eligible && !control?.ownerOnly ? mode : null, event.triggeredAt ?? now);
       }
       return saved;
     }
@@ -225,6 +228,7 @@ async function captureAndPlanEvent(db:PrismaClient,shop:string,receipt:Receipt,m
       return saved;
     }
 
+    if (!eligible) return saved;
     // If Shopify did not supply an event timestamp, do not schedule: this
     // prevents delayed/redelivered older events from starting new workflows.
     if (!event.triggeredAt) return saved;
@@ -261,7 +265,7 @@ async function captureAndPlanEvent(db:PrismaClient,shop:string,receipt:Receipt,m
       const times=planDraftTimes(valid.steps,event.triggeredAt);
       for (const [stepIndex,step] of valid.steps.entries()) {
         const template=templates.find(t=>t.id===step.templateId);
-        if(!template)continue;
+        if(!template || (control?.ownerOnly && template.category !== "UTILITY"))continue;
         await tx.automationTestJob.upsert({
           where:{shop_workflowId_eventKey_stepIndex:{shop,workflowId:workflow.id,eventKey:key,stepIndex}},
           create:{

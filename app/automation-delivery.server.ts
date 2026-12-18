@@ -10,6 +10,7 @@ import {
 } from "./automation-context";
 import { parseConditions } from "./automation-draft";
 import { liveAutomationAllowed, validateLiveWorkflow } from "./automation-test-engine.server";
+import { readAutomationControl, automationJobPermitted } from "./automation-control.server";
 import { planRetentionJobsForShop } from "./retention-automation.server";
 import { unauthenticated } from "./shopify.server";
 import { buildWhatsAppTemplatePayload, normalizeE164Phone } from "./whatsapp-shared";
@@ -158,9 +159,10 @@ export async function runScheduledLiveAutomation(
 ) {
   const now = options?.now ?? new Date();
   if (!liveAutomationAllowed(shop)) return { processed: 0, dueCount: 0, disabled: true };
-  if (!(await getWhatsAppDeliverySettings(db, shop)).master) return { processed: 0, dueCount: 0, disabled: true };
+  const settings=await getWhatsAppDeliverySettings(db,shop);
+  if (!settings.automation) return { processed: 0, dueCount: 0, disabled: true };
 
-  if (options?.evaluateRetention) {
+  if (options?.evaluateRetention && !settings.automationOwnerOnly) {
     await planRetentionJobsForShop(db, shop, "LIVE", now).catch((err) => {
       console.warn("Retention planning skipped", err instanceof Error ? err.message : "unknown");
     });
@@ -176,7 +178,7 @@ export async function processDueLiveAutomation(
   deps?: AutomationDeliveryDeps,
 ) {
   if (!liveAutomationAllowed(shop)) return { processed: 0, dueCount: 0, disabled: true };
-  if (!(await getWhatsAppDeliverySettings(db, shop)).master) return { processed: 0, dueCount: 0, disabled: true };
+  if (!(await getWhatsAppDeliverySettings(db, shop)).automation) return { processed: 0, dueCount: 0, disabled: true };
 
   const readOrder = deps?.readOrder ?? readOrderFromShopify;
   const readCustomer = deps?.readCustomer ?? readCustomerFromShopify;
@@ -271,6 +273,9 @@ export async function processDueLiveAutomation(
   const step = valid.steps[job.stepIndex];
   const template = templates.find((t) => t.id === job.templateId);
   if (!step || step.templateId !== job.templateId || !template) return finish("SKIPPED", "Template mapping changed");
+  const audience=await readAutomationControl(db,shop);
+  if (!audience.enabled) return {processed:0,dueCount:0,disabled:true};
+  if ((audience.changedAt && job.createdAt < audience.changedAt) || (audience.ownerOnly && template.category!=="UTILITY")) return finish("SKIPPED","Outside selected automation audience");
 
   // Later steps defer while a prior step is still queued/processing/retrying,
   // and skip only after a prior step reaches a non-sent terminal state.
@@ -443,6 +448,7 @@ export async function processDueLiveAutomation(
     recipientName = [context.customer.firstName, context.customer.lastName].filter(Boolean).join(" ") || recipientName;
   }
 
+  if (!automationJobPermitted(audience,phone,template.category,job.createdAt)) return finish("SKIPPED","Outside selected automation audience");
   if (await db.whatsAppContactSuppression.findUnique({ where: { shop_phoneNumber: { shop, phoneNumber: phone } } })) {
     return finish("SKIPPED", "Recipient opted out", { recipientPhone: phone, recipientName });
   }
@@ -484,7 +490,8 @@ export async function processDueLiveAutomation(
 
   try {
     if (
-      !(await getWhatsAppDeliverySettings(db, shop)).master ||
+      !(await getWhatsAppDeliverySettings(db, shop)).automation ||
+      !automationJobPermitted(await readAutomationControl(db,shop),phone,template.category,job.createdAt) ||
       !(await db.automationWorkflowDraft.findFirst({
         where: { shop, id: job.workflowId, revision: job.workflowRevision, liveEnabledAt: { not: null }, livePausedAt: null },
         select: { id: true },

@@ -1,3 +1,4 @@
+import { automationJobPermitted, readAutomationControl, changeAutomationControl } from "./automation-control.server.ts";
 import assert from "node:assert/strict";
 import {randomUUID} from "node:crypto";
 import prisma from "./db.server.ts";
@@ -160,12 +161,24 @@ try {
       WHATSAPP_PHONE_NUMBER_ID:"1234567890",
       WHATSAPP_ACCESS_TOKEN:"ci-fake-token",
     });
-    await prisma.whatsAppDeliverySettings.upsert({where:{shop:prodShop},create:{shop:prodShop,masterEnabled:true,senderEngine:"cloudflare"},update:{masterEnabled:true,senderEngine:"cloudflare"}});
+    await prisma.whatsAppDeliverySettings.upsert({where:{shop:prodShop},create:{shop:prodShop,masterEnabled:true,senderEngine:"cloudflare",automationEnabled:true,automationOwnerOnly:false},update:{masterEnabled:true,senderEngine:"cloudflare",automationEnabled:true,automationOwnerOnly:false}});
+    const control=await readAutomationControl(prisma,prodShop);
+    const owner={...control,ownerOnly:true,ownerPhone:"+919000000802",changedAt:at(0)};
+    assert.equal(automationJobPermitted(owner,"+919000000802","UTILITY",at(1)),true);
+    assert.equal(automationJobPermitted(owner,"+919000000803","UTILITY",at(1)),false);
+    assert.equal(automationJobPermitted(owner,"+919000000802","MARKETING",at(1)),false);
+    assert.equal(automationJobPermitted({...owner,enabled:false},"+919000000802","UTILITY",at(1)),false);
+    assert.equal(automationJobPermitted({...owner,changedAt:at(2)},"+919000000802","UTILITY",at(1)),false);
     const liveTpl=await prisma.approvedWhatsAppTemplate.create({data:{shop:prodShop,metaTemplateId:randomUUID(),name:"ci_live_abandon",language:"en",category:"MARKETING",components:JSON.stringify([{type:"BODY",text:"Hi {{1}}"}])}});
     const liveDraft=await prisma.automationWorkflowDraft.create({data:{shop:prodShop,name:"Live Abandon",category:"ABANDONED_CHECKOUT",trigger:"ABANDONED_CHECKOUT",conditionsJson:"{}",stepsJson:JSON.stringify([{templateId:liveTpl.id,delaySeconds:0,mapping:{"body.1":"customer.firstName"}},{templateId:liveTpl.id,delaySeconds:0,mapping:{"body.1":"customer.firstName"}}]),liveEnabledAt:at(0),revision:1}});
     // 1. Checkout without verified customerId fails closed (even if mirror customer exists with SUBSCRIBED!).
     await prisma.shopifyAbandonedCheckoutMirror.create({data:{id:"gid://shopify/Checkout/no_cust",shop:prodShop,customerId:null,customerPhone:"+919000000801",customerName:"Guest",totalPrice:500,currencyCode:"INR",lineItemsJson:JSON.stringify([{title:"Tee",quantity:1}]),abandonedAt:at(5)}});
     await prisma.automationTestJob.create({data:{shop:prodShop,mode:"LIVE",workflowId:liveDraft.id,workflowRevision:1,workflowName:liveDraft.name,eventKey:"ABANDONED_CHECKOUT:gid://shopify/Checkout/no_cust",orderId:"",checkoutId:"gid://shopify/Checkout/no_cust",trigger:"ABANDONED_CHECKOUT",templateId:liveTpl.id,templateName:liveTpl.name,stepIndex:0,dueAt:at(10)}});
+    await changeAutomationControl(prisma,prodShop,"master",false);
+    const disabled=await processDueLiveAutomation(prisma,prodShop,at(10),{readCustomer:async()=>{throw Error("No customer lookup while off");}});
+    assert.equal(disabled.disabled,true);
+    assert.equal((await prisma.automationTestJob.findFirstOrThrow({where:{shop:prodShop,checkoutId:"gid://shopify/Checkout/no_cust"}})).status,"QUEUED");
+    await changeAutomationControl(prisma,prodShop,"master",true);
     await processDueLiveAutomation(prisma,prodShop,at(10),{readCustomer:async()=>null,hasLiveOrderSince:async()=>false});
     const noCustJob=await prisma.automationTestJob.findFirstOrThrow({where:{shop:prodShop,checkoutId:"gid://shopify/Checkout/no_cust"}});
     assert.equal(noCustJob.status,"SKIPPED","Missing Shopify customer fails closed");

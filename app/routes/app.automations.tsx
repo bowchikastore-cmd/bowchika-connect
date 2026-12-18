@@ -33,6 +33,9 @@ import { ownerTestsAllowed, runNextOwnerUtilityTest } from "../automation-owner-
 import { resolvePresetMappings } from "../automation-preset-map";
 import { syncAbandonedCheckoutsBatch } from "../abandoned-checkout.server";
 import { getWhatsAppTemplateRequirements } from "../whatsapp-shared";
+import { getWhatsAppDeliverySettings } from "../whatsapp.server";
+import { changeAutomationControl } from "../automation-control.server";
+import { AutomationMasterControl } from "../AutomationMasterControl";
 
 const select = { id: true, name: true, language: true, category: true, components: true } as const;
 
@@ -79,6 +82,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 
   const testAllowed = devAutomationTestAllowed(session.shop);
   const liveAllowed = liveAutomationAllowed(session.shop);
+  const delivery=await getWhatsAppDeliverySettings(prisma,session.shop);
 
   const [templates, drafts, selected, receipts, abandonedCheckouts, jobStatusGroups, sentDeliveryGroups, rawFilteredJobs] = await Promise.all([
     prisma.approvedWhatsAppTemplate.findMany({ where: { shop: session.shop }, orderBy: { name: "asc" }, select }),
@@ -303,6 +307,10 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     nextLogsUrl,
     testAllowed,
     liveAllowed,
+    automationEnabled:delivery.automationPreference,
+    automationEffective:liveAllowed&&delivery.automation,
+    automationOwnerOnly:delivery.automationOwnerOnly,
+    automationOwnerLast4:delivery.automationOwnerLast4,
     testWindowOpen,
     preset,
     selected: selected
@@ -319,6 +327,13 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   const { session, admin } = await authenticate.admin(request);
   const form = await request.formData();
   const intent = String(form.get("intent") ?? "save");
+  if(intent==="automation-master"||intent==="automation-audience"){
+    const delivery=await getWhatsAppDeliverySettings(prisma,session.shop);
+    if(!liveAutomationAllowed(session.shop)||!delivery.configured)return Response.json({error:"Automation controls unavailable for this store."},{status:403});
+    const value=form.get("enabled");if(value!=="true"&&value!=="false")return Response.json({error:"Invalid automation setting."},{status:400});
+    try {const success=await changeAutomationControl(prisma,session.shop,intent==="automation-master"?"master":"audience",value==="true");return Response.json({success});}
+    catch(error){return Response.json({error:error instanceof Error?error.message:"Unable to save automation setting."},{status:409});}
+  }
 
   if(intent==="owner-utility-test"){
     if(!ownerTestsAllowed(session.shop)) return Response.json({error:"Owner-only test window closed."},{status:403});
@@ -331,7 +346,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     catch { return Response.json({error:"Could not refresh Meta approvals. No unapproved template was mapped."},{status:502}); }
   }
   if (intent === "sync-abandoned-checkouts") {
-    const mode = liveAutomationAllowed(session.shop)
+    const delivery=await getWhatsAppDeliverySettings(prisma,session.shop);
+    const mode = liveAutomationAllowed(session.shop) && delivery.automation && !delivery.automationOwnerOnly
       ? "LIVE"
       : devAutomationTestAllowed(session.shop)
         ? "TEST"
@@ -367,6 +383,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     try {
       const changed = await setWorkflowLiveMode(prisma, session.shop, id, revision, intent === "enable-live");
       if (!changed) return Response.json({ error: "Reload the changed workflow." }, { status: 409 });
+      if(form.get("returnTo")==="list")return Response.json({success:intent==="enable-live"?"Workflow started. Master and audience controls still apply.":"Workflow stopped."});
       return redirect("/app/automations?id=" + encodeURIComponent(id));
     } catch (error) {
       return Response.json({ error: error instanceof Error ? error.message : "Unable to change workflow." }, { status: 400 });
@@ -774,6 +791,8 @@ function ActivationControls({
   testPaused,
   windowOpen,
   liveAllowed,
+  automationEffective,
+  ownerOnly,
   liveEnabled,
   livePaused,
 }: {
@@ -784,6 +803,8 @@ function ActivationControls({
   testPaused: boolean;
   windowOpen: boolean;
   liveAllowed: boolean;
+  automationEffective: boolean;
+  ownerOnly: boolean;
   liveEnabled: boolean;
   livePaused: boolean;
 }) {
@@ -800,7 +821,7 @@ function ActivationControls({
               ? "Disabled — no live customer messages sent"
               : livePaused
                 ? "Paused — queued jobs held until resumed"
-                : "Active — sending enabled for new events"}
+                : !automationEffective ? "Started — master automation switch is off" : ownerOnly ? "Started — owner-only utility testing" : "Active — eligible customer sending enabled"}
           </p>
           <small>
             Transactional triggers require UTILITY templates. Retention and abandoned checkout triggers require Shopify WhatsApp opt-in and respect STOP suppressions.
@@ -815,7 +836,7 @@ function ActivationControls({
               disabled={toggle.state !== "idle"}
               value={liveEnabled ? "disable-live" : "enable-live"}
             >
-              {liveEnabled ? "Stop live workflow" : "Start live workflow"}
+              {liveEnabled ? "Stop workflow" : "Start workflow"}
             </button>
             {liveEnabled && (
               <button
@@ -925,7 +946,7 @@ export default function Automations() {
     if (d.liveEnabledAt) {
       return d.livePausedAt
         ? { label: "Live · Paused", cls: "wa-pill wa-badge-warn" }
-        : { label: "Live", cls: "wa-pill wa-badge-live" };
+        : data.automationEffective ? {label:data.automationOwnerOnly?"Owner test":"Live",cls:"wa-pill wa-badge-live"} : {label:"Started · master off",cls:"wa-pill wa-badge-warn"};
     }
     if (d.testEnabledAt) {
       return d.testPausedAt
@@ -938,6 +959,7 @@ export default function Automations() {
   return (
     <s-page inlineSize="large" heading="Automations">
       <section className="bc-log-workspace wa-workspace">
+        <AutomationMasterControl available={data.liveAllowed} enabled={data.automationEnabled} effective={data.automationEffective} ownerOnly={data.automationOwnerOnly} ownerLast4={data.automationOwnerLast4}/>
         {editing ? (
           <>
             <div className="wa-bar">
@@ -952,7 +974,7 @@ export default function Automations() {
                   {data.selected?.liveEnabledAt
                     ? data.selected.livePausedAt
                       ? "Live paused"
-                      : "Live active"
+                      : data.automationEffective ? data.automationOwnerOnly ? "Owner test active" : "Live active" : "Started · master off"
                     : data.selected?.testEnabledAt
                       ? data.selected.testPausedAt
                         ? "Test paused"
@@ -977,6 +999,8 @@ export default function Automations() {
                 testPaused={Boolean(data.selected.testPausedAt)}
                 windowOpen={data.testWindowOpen}
                 liveAllowed={data.liveAllowed}
+                automationEffective={data.automationEffective}
+                ownerOnly={data.automationOwnerOnly}
                 liveEnabled={Boolean(data.selected.liveEnabledAt)}
                 livePaused={Boolean(data.selected.livePausedAt)}
               />
@@ -988,12 +1012,12 @@ export default function Automations() {
               <h1>Automations</h1>
               <p>
                 Shopify-native transactional, abandoned checkout, and retention workflows.{" "}
-                {data.liveAllowed ? "Live automation gates are ready." : "Simulation/draft mode active; live customer sending is off."}
+                {data.automationEffective ? data.automationOwnerOnly?"Owner-only utility testing enabled.":"Eligible customer sending enabled." : "Automatic sending is off."}
               </p>
             </header>
 
             <div className="wa-stats-grid" aria-label="Automation execution summary">
-              <div className="wa-stat-card"><strong>{activeLiveCount}</strong><small>Live active</small></div>
+              <div className="wa-stat-card"><strong>{activeLiveCount}</strong><small>Started workflows</small></div>
               <div className="wa-stat-card"><strong>{pausedOrDraftCount}</strong><small>Draft / paused</small></div>
               <div className="wa-stat-card"><strong>{data.globalStats.queued}</strong><small>Queued</small></div>
               <div className="wa-stat-card"><strong>{data.globalStats.sent}</strong><small>Sent</small></div>
@@ -1107,6 +1131,9 @@ export default function Automations() {
                               <div className="wa-actions-cell">
                                 <Link className="bc-button" to={editUrl}>Edit</Link>
                                 <Link className="bc-button" to={logUrl}>Logs</Link>
+                                {data.liveAllowed && (
+                                  <rowAction.Form method="post"><input type="hidden" name="id" value={d.id}/><input type="hidden" name="revision" value={d.revision}/><input type="hidden" name="returnTo" value="list"/><button type="submit" name="intent" value={d.liveEnabledAt?"disable-live":"enable-live"} className="bc-button" disabled={rowAction.state!=="idle"}>{d.liveEnabledAt?"Stop":"Start"}</button></rowAction.Form>
+                                )}
                                 {data.liveAllowed && d.liveEnabledAt && (
                                   <rowAction.Form method="post">
                                     <input type="hidden" name="id" value={d.id} />

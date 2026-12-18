@@ -1,6 +1,7 @@
 import { Prisma, type PrismaClient } from "@prisma/client";
 import { parseConditions, planDraftTimes, validateWorkflow, type TemplateDefinition } from "./automation-draft";
 import { normalizeE164Phone } from "./whatsapp-shared";
+import { readAutomationControl } from "./automation-control.server";
 
 const RETENTION_EVALUATED_TRIGGERS = ["REPEAT_PURCHASE", "WIN_BACK", "VIP_APPRECIATION"] as const;
 const templateSelect = { id: true, name: true, language: true, category: true, components: true } as const;
@@ -32,6 +33,7 @@ export async function planRetentionJobsForShop(
   now = new Date(),
   options?: { force?: boolean; batchSize?: number },
 ) {
+  if(mode==="LIVE"){const control=await readAutomationControl(db,shop);if(!control.enabled||control.ownerOnly)return {planned:0,hasMore:false};}
   const enabledField = mode === "LIVE" ? "liveEnabledAt" : "testEnabledAt";
   const pausedField = mode === "LIVE" ? "livePausedAt" : "testPausedAt";
 

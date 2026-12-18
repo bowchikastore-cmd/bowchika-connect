@@ -3,6 +3,7 @@ import { Prisma, type PrismaClient } from "@prisma/client";
 import { parseConditions, planDraftTimes, validateWorkflow, type TemplateDefinition } from "./automation-draft";
 import { extractCheckoutRecoveryToken } from "./automation-context";
 import { devAutomationTestAllowed, liveAutomationAllowed } from "./automation-test-engine.server";
+import { readAutomationControl } from "./automation-control.server";
 import { normalizeE164Phone } from "./whatsapp-shared";
 import { getWhatsAppDeliverySettings } from "./whatsapp.server";
 import type { NormalizedCheckoutSnapshot } from "./shopify-lifecycle.server";
@@ -260,6 +261,10 @@ export async function upsertAbandonedCheckoutAndPlan(
   }
 
   if (!mode || isStaleSnapshot) return { saved, planned: 0 };
+  if(mode==="LIVE"){
+    const control=await readAutomationControl(tx,shop);
+    if(!control.enabled||control.ownerOnly||(control.changedAt && effectiveAbandonedAt < control.changedAt))return {saved,planned:0};
+  }
 
   let items: unknown[] = [];
   try { items = JSON.parse(saved.lineItemsJson || "[]"); } catch { items = []; }
@@ -390,7 +395,7 @@ export async function upsertAbandonedCheckoutAndPlan(
 export async function shouldPollAbandonedCheckouts(db: PrismaClient, shop: string): Promise<"LIVE" | "TEST" | null> {
   if (liveAutomationAllowed(shop)) {
     const settings = await getWhatsAppDeliverySettings(db, shop);
-    if (settings.master) {
+    if (settings.automation && !settings.automationOwnerOnly) {
       const activeLive = await db.automationWorkflowDraft.findFirst({
         where: { shop, trigger: "ABANDONED_CHECKOUT", liveEnabledAt: { not: null }, livePausedAt: null },
         select: { id: true },

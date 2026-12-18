@@ -1,0 +1,1 @@
+ALTER TABLE "WhatsAppDeliverySettings" ADD COLUMN IF NOT EXISTS "automationEnabled" BOOLEAN NOT NULL DEFAULT false, ADD COLUMN IF NOT EXISTS "automationOwnerOnly" BOOLEAN NOT NULL DEFAULT true, ADD COLUMN IF NOT EXISTS "automationOwnerPhone" TEXT, ADD COLUMN IF NOT EXISTS "automationAudienceChangedAt" TIMESTAMP(3);

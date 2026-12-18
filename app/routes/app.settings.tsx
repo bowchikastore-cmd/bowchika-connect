@@ -5,7 +5,8 @@ import { useFetcher, useLoaderData } from "react-router";
 import { useState } from "react";
 import { useAppBridge } from "@shopify/app-bridge-react";
 import { authenticate } from "../shopify.server";
-import {productionLifecycleAllowed} from "../automation-test-engine.server";
+import {productionLifecycleAllowed, liveAutomationAllowed} from "../automation-test-engine.server";
+import { AutomationMasterControl } from "../AutomationMasterControl";
 import prisma from "../db.server";
 import { getWhatsAppDeliverySettings } from "../whatsapp.server";
 import { usePreferences } from "../theme-provider";
@@ -16,7 +17,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const probe = process.env.BOWCHIKA_SCHEDULER_MODE === "probe" &&
     session.shop === "bowchika-connect-dev.myshopify.com" && delivery.emergencyStopped;
   const heartbeat = probe ? await prisma.$queryRaw<Array<{received_at: Date}>>`SELECT received_at FROM connect_dev_probe.heartbeat WHERE id='scheduler'` : [];
-  return {delivery, ownerCheck:releaseWindow(session.shop), probe,liveCapture:productionLifecycleAllowed(session.shop), lastProbe: heartbeat[0]?.received_at ?? null,
+  return {delivery, ownerCheck:releaseWindow(session.shop), probe,liveCapture:productionLifecycleAllowed(session.shop),automationAvailable:liveAutomationAllowed(session.shop), lastProbe: heartbeat[0]?.received_at ?? null,
     until: probe ? Number(process.env.BOWCHIKA_DEV_PROBE_UNTIL || 0) : 0};
 };
 
@@ -70,7 +71,7 @@ export const action = async ({request}: ActionFunctionArgs) => {
 
 export default function SettingsPage() {
   const { theme, density, setTheme, setDensity } = usePreferences();
-  const {delivery,ownerCheck,probe,liveCapture,lastProbe,until}=useLoaderData<typeof loader>();
+  const {delivery,ownerCheck,probe,liveCapture,automationAvailable,lastProbe,until}=useLoaderData<typeof loader>();
   const fetcher=useFetcher<{success?:string;error?:string}>();
   const bridge=useAppBridge();
   const [scopeStatus,setScopeStatus]=useState("");
@@ -108,7 +109,8 @@ export default function SettingsPage() {
             <div><strong>{item.label}</strong><p style={{fontSize:12,color:"var(--bc-muted)",margin:"4px 0"}}>{item.description}</p></div>
             <fetcher.Form method="post"><input type="hidden" name="key" value={item.key}/><input type="hidden" name="enabled" value={String(!item.enabled)}/><button type="submit" role="switch" aria-label={item.label} aria-checked={item.enabled} className="bc-button bc-squash-switch bc-progress-button" aria-busy={fetcher.state!=="idle"&&fetcher.formData?.get("key")===item.key} disabled={!delivery.configured||fetcher.state!=="idle"}><span className="bc-switch-track" aria-hidden="true"><span /></span><span>{item.enabled?"ON":"OFF"}</span></button></fetcher.Form>
           </div>)}
-          <p role="status" style={{fontSize:13,color:"var(--bc-text)"}}>Effective state: Campaigns {delivery.campaign?"ON":"OFF"} · Inbox {delivery.inbox?"ON":"OFF"}</p>
+          <AutomationMasterControl available={automationAvailable} enabled={delivery.automationPreference} effective={automationAvailable&&delivery.automation} ownerOnly={delivery.automationOwnerOnly} ownerLast4={delivery.automationOwnerLast4}/>
+          <p role="status" style={{fontSize:13,color:"var(--bc-text)"}}>Effective state: Campaigns {delivery.campaign?"ON":"OFF"} · Inbox {delivery.inbox?"ON":"OFF"} · Automations {automationAvailable&&delivery.automation?"ON":"OFF"}</p>
           {fetcher.data?.success && <p role="status">{fetcher.data.success}</p>}
           {fetcher.data?.error && <p style={{color:"var(--bc-text)"}} role="alert">{fetcher.data.error}</p>}
           {ownerCheck && delivery.master && !delivery.campaignPreference && !delivery.inboxPreference &&

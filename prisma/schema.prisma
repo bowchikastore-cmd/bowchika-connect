@@ -277,6 +277,10 @@ model WhatsAppDeliverySettings {
   senderEngine String @default("render")
   campaignEnabled Boolean?
   inboxEnabled Boolean?
+  automationEnabled Boolean @default(false)
+  automationOwnerOnly Boolean @default(true)
+  automationOwnerPhone String?
+  automationAudienceChangedAt DateTime?
   lastWorkerAt DateTime?
   lastWorkerResult String?
 }
