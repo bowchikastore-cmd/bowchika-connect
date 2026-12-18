@@ -33,24 +33,24 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bc-bg: #101114;
-  --bc-surface: #1c1e23;
-  --bc-surface-muted: #282b31;
-  --bc-text: #e9ebf0;
-  --bc-heading: #f5f5f7;
-  --bc-muted: #b2b5bf;
-  --bc-border: #383c46;
-  --bc-primary: #40594c;
-  --bc-primary-hover: #506c5b;
+  --bc-bg: #121212;
+  --bc-surface: #1a1a1d;
+  --bc-surface-muted: #24262b;
+  --bc-text: #eceef2;
+  --bc-heading: #f6f7f9;
+  --bc-muted: #b2b6c2;
+  --bc-border: #343740;
+  --bc-primary: #3b594a;
+  --bc-primary-hover: #4b6e5c;
   --bc-primary-contrast: #ffffff;
-  --bc-secondary-button: #30333b;
+  --bc-secondary-button: #2a2c33;
   --bc-link: #a9d3bb;
   --bc-link-hover: #cde6d5;
-  --bc-placeholder: #b2b5bf;
+  --bc-placeholder: #b2b6c2;
   --bc-focus: #a0c8b1;
-  --bc-disabled-bg: #282b31;
-  --bc-disabled-text: #9a9da8;
-  --bc-disabled-border: #454954;
+  --bc-disabled-bg: #24262b;
+  --bc-disabled-text: #9a9ea8;
+  --bc-disabled-border: #434650;
   --bc-success: #74c598;
   --bc-success-bg: #1d3327;
   --bc-success-border: #365c45;
@@ -1476,7 +1476,7 @@ dialog.bc-dialog::backdrop {
 .wa-tabs {padding:4px;background:var(--bc-surface-muted);border:1px solid var(--bc-border);border-radius:10px;gap:3px}
 .wa-tabs button {background:transparent;border:0;color:var(--bc-muted);font:inherit;font-weight:600;padding:9px 15px;border-radius:7px;cursor:pointer}
 .wa-tabs button[aria-pressed=true] {background:var(--bc-surface);color:var(--bc-heading);box-shadow:0 1px 4px #0002}
-.wa-buttons button {font-size:20px}
+.wa-buttons button[aria-label="Refresh automations"] {font-size:16px}
 .wa-table {overflow:auto;border:1px solid var(--bc-border);border-radius:13px;background:var(--bc-surface)}
 .wa-table table {width:100%;border-collapse:collapse;text-align:left}
 .wa-table th,.wa-table td {padding:16px;overflow-wrap:anywhere;min-width:90px}
@@ -1779,3 +1779,26 @@ dialog.bc-dialog::backdrop {
   .is-template-mode > .bc-template-editor { max-height:250px; }
   .bc-message-panel.is-template-mode { height: max(620px,80dvh); }
 }
+
+/* Compact automation stats, controls, presets and recipient log table */
+.wa-stats-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:10px; }
+.wa-stat-card { display:grid; gap:4px; padding:12px 14px; border:1px solid var(--bc-border); border-radius:12px; background:var(--bc-surface); font-variant-numeric:tabular-nums; }
+.wa-stat-card strong { font-size:20px; line-height:1.15; color:var(--bc-heading); }
+.wa-stat-card small { font-size:12px; color:var(--bc-muted); }
+.wa-presets { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:12px 14px; border:1px solid var(--bc-border); border-radius:12px; background:var(--bc-surface); }
+.wa-preset-chip { font-size:12px; padding:6px 10px; border-radius:999px; border:1px solid var(--bc-border); background:var(--bc-surface-muted); color:var(--bc-text); text-decoration:none; font-weight:600; }
+.wa-preset-chip:hover { border-color:var(--bc-primary); }
+.wa-actions-cell { display:flex; gap:6px; justify-content:flex-end; align-items:center; flex-wrap:wrap; }
+.wa-actions-cell .bc-button, .wa-bar .bc-button { padding:6px 11px; font-size:12px; min-height:32px; border-radius:8px; }
+.wa-badge-live { background:var(--bc-success-bg); border-color:var(--bc-success-border); color:var(--bc-success); }
+.wa-badge-warn { background:var(--bc-surface-muted); border-color:var(--bc-warning); color:var(--bc-warning); }
+.wa-badge-danger { background:var(--bc-danger-bg); border-color:var(--bc-danger-border); color:var(--bc-danger); }
+.wa-conditions-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:12px; width:100%; }
+.wa-gate-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); gap:14px; }
+.wa-gate-card { display:grid; gap:8px; padding:16px; border:1px solid var(--bc-border); border-radius:14px; background:var(--bc-surface); align-content:start; }
+.wa-gate-card h2 { font-size:16px; margin:0; }
+.wa-checkbox-row { display:flex !important; align-items:center; gap:8px; font-size:13px; }
+.wa-checkbox-row input { width:auto !important; }
+.wa-table th, .wa-table td { padding:11px 14px; font-size:13px; }
+.wa-inline-stats { display:flex; gap:10px; flex-wrap:wrap; font-size:12px; color:var(--bc-muted); font-variant-numeric:tabular-nums; }
+.wa-inline-stats strong { color:var(--bc-text); }

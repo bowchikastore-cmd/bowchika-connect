@@ -188,6 +188,21 @@ const processIncomingMessage = async (
             error: "Customer opted out via WhatsApp.",
           },
         });
+        await transaction.automationTestJob.updateMany({
+          where: {
+            shop,
+            status: "QUEUED",
+            OR: [
+              { recipientPhone: phoneNumber },
+              ...(matchingCustomerIds.length ? [{ customerId: { in: matchingCustomerIds } }] : []),
+            ],
+          },
+          data: {
+            status: "SKIPPED",
+            reason: "Customer opted out via WhatsApp.",
+            finishedAt: receivedAt,
+          },
+        });
       }
     });
   } catch (error) {

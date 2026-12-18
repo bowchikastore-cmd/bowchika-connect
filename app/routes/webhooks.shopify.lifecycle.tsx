@@ -1,20 +1,75 @@
 import type {ActionFunctionArgs} from "react-router";
 import {authenticate} from "../shopify.server";
 import prisma from "../db.server";
-import {normalizeLifecycleReceipt} from "../shopify-lifecycle.server";
-import {captureAndPlanTestEvent,devAutomationTestAllowed} from "../automation-test-engine.server";
+import {
+  normalizeLifecycleReceipt,
+  captureLifecycleReceipt,
+  extractCheckoutSnapshotFromWebhook,
+} from "../shopify-lifecycle.server";
+import {
+  captureAndPlanTestEvent,
+  devAutomationTestAllowed,
+  captureAndPlanLiveEvent,
+  liveAutomationAllowed,
+  productionLifecycleAllowed,
+  type LifecycleEventHints,
+} from "../automation-test-engine.server";
+import { normalizeE164Phone } from "../whatsapp-shared";
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+function extractHints(topic: string, payload: unknown): LifecycleEventHints | undefined {
+  if (!isRecord(payload)) return undefined;
+  if (topic === "CHECKOUTS_CREATE" || topic === "CHECKOUTS_UPDATE") {
+    return { checkoutSnapshot: extractCheckoutSnapshotFromWebhook(payload) };
+  }
+  const customer = isRecord(payload.customer) ? payload.customer : null;
+  const customerId =
+    customer && typeof customer.id === "number" && Number.isSafeInteger(customer.id) && customer.id > 0
+      ? `gid://shopify/Customer/${customer.id}`
+      : customer && typeof customer.admin_graphql_api_id === "string"
+        ? customer.admin_graphql_api_id
+        : null;
+  const rawPhone =
+    (typeof payload.phone === "string" ? payload.phone : null) ??
+    (customer && typeof customer.phone === "string" ? customer.phone : null);
+  const customerPhone = rawPhone ? normalizeE164Phone(rawPhone) : null;
+  const rawEmail =
+    (typeof payload.email === "string" ? payload.email : null) ??
+    (customer && typeof customer.email === "string" ? customer.email : null);
+  const customerEmail = rawEmail ? rawEmail.trim().toLowerCase() || null : null;
+  const first = customer && typeof customer.first_name === "string" ? customer.first_name : "";
+  const last = customer && typeof customer.last_name === "string" ? customer.last_name : "";
+  const customerName = [first, last].filter(Boolean).join(" ").trim() || null;
+  const ordersCount = customer && typeof customer.orders_count === "number" ? customer.orders_count : null;
+  return {
+    customerId,
+    customerPhone,
+    customerEmail,
+    customerName,
+    hasEmail: Boolean(customerEmail),
+    customerNumberOfOrders: ordersCount,
+  };
+}
 
 export const action=async({request}:ActionFunctionArgs)=>{
-  // Only the explicit test-store registration can capture lifecycle events.
-  // No production data or outbound message path is enabled by this route.
-  if(process.env.BOWCHIKA_LIFECYCLE_CAPTURE_ENABLED!=="true"||!process.env.BOWCHIKA_DEV_SHOP)return new Response("Not found",{status:404});
+  // Capture authenticated events with explicit store gates; no direct provider send in this request.
+  if(process.env.BOWCHIKA_LIFECYCLE_CAPTURE_ENABLED!=="true"||(!process.env.BOWCHIKA_DEV_SHOP&&!process.env.BOWCHIKA_PROD_SHOP))return new Response("Not found",{status:404});
   if(request.method!=="POST")return new Response("Method not allowed",{status:405});
   const length=request.headers.get("content-length");
   if(length&&Number(length)>1024*1024)return new Response("Payload too large",{status:413});
   const {shop,topic,payload}=await authenticate.webhook(request);
-  if(!devAutomationTestAllowed(shop))return new Response("Not found",{status:404});
+  const test=devAutomationTestAllowed(shop);
+  if(!test&&!productionLifecycleAllowed(shop))return new Response("Not found",{status:404});
   let receipt;
   try{receipt=normalizeLifecycleReceipt(topic,payload,request.headers);}catch{return new Response("Invalid lifecycle event",{status:400});}
-  try{await captureAndPlanTestEvent(prisma,shop,receipt);return new Response(null,{status:200});}
+  const hints=extractHints(topic,payload);
+  try{
+    if(test)await captureAndPlanTestEvent(prisma,shop,receipt,hints);
+    else if(liveAutomationAllowed(shop))await captureAndPlanLiveEvent(prisma,shop,receipt,hints);
+    else await captureLifecycleReceipt(prisma,shop,receipt);
+    return new Response(null,{status:200});
+  }
   catch{console.error("Lifecycle receipt persistence failed");return new Response("Try again",{status:503});}
 };

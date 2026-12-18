@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { validateWorkflow, buildDraftPreview, planDraftTimes } from "./automation-draft.ts";
+import { validateWorkflow, buildDraftPreview, planDraftTimes, automationPresets } from "./automation-draft.ts";
+assert.equal(automationPresets.find(p=>p.key==="review-request")?.delays[0],7*86400,"Product review defaults to 7 days");
 const template={id:"t",name:"order",language:"en",category:"UTILITY",components:JSON.stringify([{type:"BODY",text:"Order {{1}} for {{2}}"}])};
 const step={templateId:"t",delaySeconds:30*3600,mapping:{"body.1":"order.number","body.2":"customer.firstName"}};
 const workflow=validateWorkflow("Order follow-up","ORDER_CREATED",[step,{...step,delaySeconds:60}],[template]);
@@ -52,6 +53,41 @@ assert.equal(indiaTime("2026-12-16T18:35:00Z"),"17/12/2026 · 00:05 IST");
 assert.equal(parseSchedule(""),null);
 assert.ok(Number.isNaN(parseSchedule("2026-02-30T00:00").getTime()));
 assert.match(messageCost("SIMULATED"),/0.00/);
+
+assert.doesNotThrow(()=>validateWorkflow("Payment confirmed","ORDER_PAID",[step],[template]));
+assert.throws(()=>validateWorkflow("Payment confirmed","ORDER_PAID",[{...step,mapping:{"body.1":"shipment.trackingNumber","body.2":"customer.firstName"}}],[template]),/Map/);
+
+const {verifiedOrderContext,verifiedAbandonedCheckoutContext}=await import("./automation-context.ts");
+const order={id:"gid://shopify/Order/1",name:"#1001",email:null,cancelledAt:null,displayFinancialStatus:"PARTIALLY_PAID",phone:"+919000000000",currentTotalPriceSet:{shopMoney:{amount:"1199",currencyCode:"INR"}},shippingAddress:{address1:"Example",city:"Delhi",country:"India",phone:"+919000000000"},customer:{id:"gid://shopify/Customer/1",firstName:"Alex",lastName:"Shah",numberOfOrders:1,amountSpent:{amount:"1199",currencyCode:"INR"},defaultEmailAddress:null,defaultPhoneNumber:{phoneNumber:"+919000000000",whatsAppMarketingConsent:{state:"SUBSCRIBED",updatedAt:null}}},lineItems:{pageInfo:{hasNextPage:false},nodes:[{name:"Gaming Tee",quantity:1}]}};
+assert.equal(verifiedOrderContext(order,"ORDER_PAID"),null);
+assert.equal(verifiedOrderContext({...order,displayFinancialStatus:"PAID"},"ORDER_PAID").values["order.total"],"1199.00");
+assert.equal(verifiedOrderContext(order,"MISSING_CUSTOMER_EMAIL").values["order.number"],"1001");
+assert.equal(verifiedOrderContext({...order,email:"alex@example.com"},"MISSING_CUSTOMER_EMAIL"),null);
+assert.equal(verifiedOrderContext(order,"FIRST_PURCHASE").values["order.number"],"1001");
+assert.equal(verifiedOrderContext(order,"FIRST_PURCHASE",{requirePaid:true}),null);
+assert.equal(verifiedOrderContext({...order,customer:{...order.customer,numberOfOrders:2}},"FIRST_PURCHASE"),null);
+const withFulfillment={...order,lineItems:{pageInfo:{hasNextPage:false},nodes:[{name:"Gaming Tee",quantity:1,product:{id:"gid://shopify/Product/1",handle:"gaming-tee",onlineStoreUrl:"https://bowchika.in/products/gaming-tee"}}]},fulfillments:[{id:"gid://shopify/Fulfillment/9",status:"SUCCESS",displayStatus:"IN_TRANSIT",trackingInfo:[{company:"Delhivery",number:"DLV123",url:"https://track.example/DLV123"}]}]};
+assert.equal(verifiedOrderContext(withFulfillment,"TRACKING_ASSIGNED").values["shipment.trackingNumber"],"DLV123");
+assert.equal(verifiedOrderContext(withFulfillment,"TRACKING_ASSIGNED").values["product.url"],"https://bowchika.in/products/gaming-tee");
+assert.equal(verifiedOrderContext(withFulfillment,"TRACKING_ASSIGNED").values["product.handle"],"gaming-tee");
+assert.equal(verifiedOrderContext(withFulfillment,"DELIVERED"),null,"FULFILLED/IN_TRANSIT is not DELIVERED");
+const deliveredOrder={...withFulfillment,fulfillments:[{...withFulfillment.fulfillments[0],displayStatus:"DELIVERED"}]};
+assert.equal(verifiedOrderContext(deliveredOrder,"DELIVERED").values["shipment.status"],"Delivered");
+assert.equal(verifiedOrderContext(deliveredOrder,"IN_TRANSIT"),null,"Obsolete IN_TRANSIT blocked after DELIVERED");
+assert.equal(verifiedOrderContext(deliveredOrder,"OUT_FOR_DELIVERY"),null,"Obsolete OUT_FOR_DELIVERY blocked after DELIVERED");
+assert.equal(verifiedOrderContext(deliveredOrder,"TRACKING_ASSIGNED"),null,"Obsolete TRACKING_ASSIGNED blocked after DELIVERED");
+assert.equal(verifiedOrderContext(deliveredOrder,"DELIVERY_ATTEMPT_FAILED"),null,"Obsolete DELIVERY_ATTEMPT_FAILED blocked after DELIVERED");
+assert.equal(verifiedOrderContext({...withFulfillment,fulfillments:[{...withFulfillment.fulfillments[0],status:"CANCELLED",displayStatus:"CANCELED"}]},"SHIPMENT_CREATED"),null,"Cancelled fulfillment blocked");
+assert.equal(verifiedOrderContext({...order,cancelledAt:"2026-12-17T00:00:00Z"},"ORDER_CREATED"),null);
+assert.equal(verifiedOrderContext({...order,phone:"+919000000001"},"ORDER_CREATED"),null);
+assert.equal(verifiedOrderContext({...order,customer:{...order.customer,defaultPhoneNumber:{...order.customer.defaultPhoneNumber,whatsAppMarketingConsent:{state:"UNSUBSCRIBED"}}}},"ORDER_CREATED"),null);
+assert.equal(verifiedOrderContext({...order,lineItems:{...order.lineItems,pageInfo:{hasNextPage:true}}},"ORDER_CREATED").values["order.products"],"");
+const checkoutCtx=verifiedAbandonedCheckoutContext({completedAt:null,abandonedCheckoutUrl:"https://bowchika.in/checkouts/cn/tok99",checkoutToken:"tok99",checkoutPhone:"+919000000000",totalPrice:1199,currencyCode:"INR",lineItemsJson:JSON.stringify([{title:"Gaming Tee",quantity:1}]),consentState:"SUBSCRIBED",customer:{firstName:"Alex",lastName:"Shah",email:null,phone:"+919000000000",numberOfOrders:0,amountSpent:0,currencyCode:"INR"}});
+assert.equal(checkoutCtx.values["checkout.recoveryToken"],"tok99");
+assert.equal(checkoutCtx.values["checkout.items"],"Gaming Tee × 1");
+assert.equal(verifiedAbandonedCheckoutContext({completedAt:null,abandonedCheckoutUrl:null,checkoutToken:"tok99",checkoutPhone:"+919999999999",totalPrice:1199,currencyCode:"INR",lineItemsJson:JSON.stringify([{title:"Gaming Tee",quantity:1}]),consentState:"SUBSCRIBED",customer:{firstName:"Alex",lastName:"Shah",email:null,phone:"+919000000000",numberOfOrders:0,amountSpent:0,currencyCode:"INR"}}),null,"Checkout phone mismatch fails closed");
+assert.equal(verifiedAbandonedCheckoutContext({completedAt:new Date(),abandonedCheckoutUrl:null,checkoutToken:"tok99",totalPrice:1199,currencyCode:"INR",lineItemsJson:"[]",consentState:"SUBSCRIBED",customer:{firstName:"Alex",lastName:"Shah",email:null,phone:"+919000000000",numberOfOrders:0,amountSpent:0,currencyCode:"INR"}}),null);
+console.log("Verified send-time order, payment, fulfillment, missing-email, abandoned-checkout, recipient and consent safeguards.");
 
 // A conversation draft reuses the shared template renderer without the large preview header.
 const {createElement}=await import("react");

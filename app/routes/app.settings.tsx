@@ -3,6 +3,7 @@ import {indiaTime} from "../india-time";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { useFetcher, useLoaderData } from "react-router";
 import { authenticate } from "../shopify.server";
+import {productionLifecycleAllowed} from "../automation-test-engine.server";
 import prisma from "../db.server";
 import { getWhatsAppDeliverySettings } from "../whatsapp.server";
 import { usePreferences } from "../theme-provider";
@@ -13,7 +14,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const probe = process.env.BOWCHIKA_SCHEDULER_MODE === "probe" &&
     session.shop === "bowchika-connect-dev.myshopify.com" && delivery.emergencyStopped;
   const heartbeat = probe ? await prisma.$queryRaw<Array<{received_at: Date}>>`SELECT received_at FROM connect_dev_probe.heartbeat WHERE id='scheduler'` : [];
-  return {delivery, ownerCheck:releaseWindow(session.shop), probe, lastProbe: heartbeat[0]?.received_at ?? null,
+  return {delivery, ownerCheck:releaseWindow(session.shop), probe,liveCapture:productionLifecycleAllowed(session.shop), lastProbe: heartbeat[0]?.received_at ?? null,
     until: probe ? Number(process.env.BOWCHIKA_DEV_PROBE_UNTIL || 0) : 0};
 };
 
@@ -24,14 +25,15 @@ export const action = async ({request}: ActionFunctionArgs) => {
     try { return Response.json(await checkRelease(session.shop)); }
     catch { return Response.json({error:"Check the owner message log. No automatic retry."},{status:409}); }
   }
-  if (form.get("intent") === "register-dev-events") {
-    const origin = "https://bowchika-connect-dev.bowchika-global.workers.dev";
-    if (session.shop !== "bowchika-connect-dev.myshopify.com" || session.shop !== process.env.BOWCHIKA_DEV_SHOP ||
+  if (form.get("intent") === "register-dev-events"||form.get("intent")==="register-live-events") {
+    const live=form.get("intent")==="register-live-events";
+    const origin = live?"https://bowchika-connect-live.bowchika-global.workers.dev":"https://bowchika-connect-dev.bowchika-global.workers.dev";
+    if (live?!productionLifecycleAllowed(session.shop):(session.shop !== "bowchika-connect-dev.myshopify.com" || session.shop !== process.env.BOWCHIKA_DEV_SHOP ||
       process.env.SHOPIFY_APP_URL !== origin || process.env.BOWCHIKA_LIFECYCLE_CAPTURE_ENABLED !== "true" ||
-      process.env.WHATSAPP_EMERGENCY_STOP !== "true" || process.env.BOWCHIKA_SCHEDULER_MODE !== "probe")
-      return Response.json({error:"Disabled outside isolated Dev."},{status:403});
+      process.env.WHATSAPP_EMERGENCY_STOP !== "true" || process.env.BOWCHIKA_SCHEDULER_MODE !== "probe"))
+      return Response.json({error:"Wrong store or capture disabled."},{status:403});
     const uri = origin + "/webhooks/shopify/lifecycle";
-    const topics = ["ORDERS_CREATE","ORDERS_CANCELLED","FULFILLMENTS_CREATE","FULFILLMENTS_UPDATE","FULFILLMENT_EVENTS_CREATE"];
+    const topics=["ORDERS_CREATE","ORDERS_PAID","ORDERS_CANCELLED","FULFILLMENTS_CREATE","FULFILLMENTS_UPDATE","FULFILLMENT_EVENTS_CREATE","CHECKOUTS_CREATE","CHECKOUTS_UPDATE"];
     const existing = await admin.graphql(`#graphql
       query DevSubscriptions($uri:String!) { webhookSubscriptions(first: 50, uri:$uri) { nodes { topic uri } } }`,
       {variables:{uri}});
@@ -51,8 +53,8 @@ export const action = async ({request}: ActionFunctionArgs) => {
         if (!result.data?.webhookSubscriptionCreate?.webhookSubscription?.id) failed.push(topic);
       } catch { failed.push(topic); }
     }
-    return Response.json(failed.length ? {error:"Check Dev subscriptions for " + failed.join(", ")} :
-      {success:"Five Dev store webhook topics registered. No customer sending."});
+    return Response.json(failed.length ? {error:"Check subscriptions for " + failed.join(", ")} :
+      {success:"Order event subscriptions registered. Registration does not enable any workflow."});
   }
   const current=await getWhatsAppDeliverySettings(prisma,session.shop);
   if(!current.configured) return Response.json({error:"WhatsApp is not configured for this shop."},{status:403});
@@ -66,7 +68,7 @@ export const action = async ({request}: ActionFunctionArgs) => {
 
 export default function SettingsPage() {
   const { theme, density, setTheme, setDensity } = usePreferences();
-  const {delivery,ownerCheck,probe,lastProbe,until}=useLoaderData<typeof loader>();
+  const {delivery,ownerCheck,probe,liveCapture,lastProbe,until}=useLoaderData<typeof loader>();
   const fetcher=useFetcher<{success?:string;error?:string}>();
   const switches=[
     {key:"masterEnabled",label:"All WhatsApp sending",enabled:delivery.masterPreference,description:"Emergency pause for campaigns, inbox and test sends. Inbound webhooks remain active."},
@@ -95,6 +97,7 @@ export default function SettingsPage() {
           {fetcher.data?.error && <p style={{color:"var(--bc-text)"}} role="alert">{fetcher.data.error}</p>}
           {ownerCheck && delivery.master && !delivery.campaignPreference && !delivery.inboxPreference &&
             <fetcher.Form method="post"><button className="bc-button" name="intent" value="owner-check" disabled={fetcher.state!=="idle"}>Send one utility test to verified owner</button></fetcher.Form>}
+          {liveCapture && <fetcher.Form method="post"><button className="bc-button" name="intent" value="register-live-events" disabled={fetcher.state!=="idle"}>Register Shopify order webhooks</button></fetcher.Form>}
           {probe && <fetcher.Form method="post"><button className="bc-button" name="intent" value="register-dev-events" disabled={fetcher.state!=="idle"}>Register Dev order and fulfilment webhooks</button></fetcher.Form>}
           <p style={{fontSize:12,color:"var(--bc-muted)"}}>{probe ? <span>Cloudflare Dev scheduler · Simulation only · Last check-in {lastProbe ? indiaTime(lastProbe) : "pending"} · Test window ends {indiaTime(new Date(until))}. No messages are sent.</span> : <span>Last worker contact: {delivery.lastWorkerAt ? indiaTime(delivery.lastWorkerAt) : "Not recorded yet"}. The scheduler must be running to process campaigns when the browser is closed.</span>}</p>
         </section>

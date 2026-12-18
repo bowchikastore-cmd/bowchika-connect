@@ -7,6 +7,7 @@ import { isbot } from "isbot";
 import { addDocumentResponseHeaders } from "./shopify.server";
 import { getRequestPrisma, withRequestPrisma } from "./db.server";
 import { processDueTestJobs } from "./automation-test-engine.server";
+import { planRetentionJobsForShop } from "./retention-automation.server";
 
 export const streamTimeout = 5000;
 
@@ -75,6 +76,10 @@ export async function recordDevSchedulerProbe(connectionString: string, schedule
       });
       stage = "owner-utility";
       await runOwnerUtilityCheck(client);
+      if (process.env.BOWCHIKA_AUTOMATION_TEST_ENABLED === "true") {
+        stage = "retention-test";
+        await planRetentionJobsForShop(client, "bowchika-connect-dev.myshopify.com", "TEST", new Date());
+      }
     });
   } catch (error) {
     const code = typeof error === "object" && error !== null && "code" in error
@@ -100,3 +105,6 @@ export async function verifyProductionDatabase(connectionString:string){
 }
 
 export { runScheduledShopifySync } from "./shopify-sync.server";
+
+import {runScheduledLiveAutomation as runScheduledLive} from "./automation-delivery.server";
+export async function runScheduledLiveAutomation(shop:string,options?:{evaluateRetention?:boolean}){return runScheduledLive(getRequestPrisma(),shop,options);}
