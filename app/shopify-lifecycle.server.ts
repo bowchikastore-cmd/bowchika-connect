@@ -109,6 +109,36 @@ export function extractCheckoutSnapshotFromWebhook(payload: unknown): Normalized
   };
 }
 
+export type TrackingSignatureInput = {
+  number?: string | null;
+  company?: string | null;
+  url?: string | null;
+};
+
+export function computeTrackingSignature(entries: TrackingSignatureInput[] | null | undefined): string | null {
+  if (!Array.isArray(entries) || entries.length === 0) return null;
+  const normalized = entries
+    .map((entry) => {
+      const number = typeof entry.number === "string" ? entry.number.trim() : "";
+      const company = typeof entry.company === "string" ? entry.company.trim().toLowerCase() : "";
+      const url = typeof entry.url === "string" ? entry.url.trim() : "";
+      if (!number && !url) return null;
+      return `${number}\u0001${company}\u0001${url}`;
+    })
+    .filter((v): v is string => v !== null);
+  if (normalized.length === 0) return null;
+  const canonical = [...new Set(normalized)].sort().join("\u0002");
+  // Two independent 32-bit FNV-1a passes produce a compact, deterministic 16-char digest without Node crypto.
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < canonical.length; i++) {
+    const c = canonical.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`;
+}
+
 export function normalizeLifecycleReceipt(topic:string,payload:unknown,headers:Headers){
   if(!topics.has(topic)||!record(payload))throw new Error("Unsupported event");
   const deliveryId=boundedId(headers.get("X-Shopify-Webhook-Id"));
@@ -121,7 +151,7 @@ export function normalizeLifecycleReceipt(topic:string,payload:unknown,headers:H
   const reportedStatus=statuses.has(rawStatus)?rawStatus:null;
   const rawShipmentStatus=typeof payload.shipment_status==="string"?payload.shipment_status.toUpperCase():"";
   const shipmentStatus=statuses.has(rawShipmentStatus)?rawShipmentStatus:null;
-  let orderId:string|null=null,fulfillmentId:string|null=null,checkoutId:string|null=null,trigger:string|null=null,hasTracking=false;
+  let orderId:string|null=null,fulfillmentId:string|null=null,checkoutId:string|null=null,trigger:string|null=null,hasTracking=false,trackingSignature:string|null=null;
   if(["ORDERS_CREATE","ORDERS_PAID","ORDERS_CANCELLED"].includes(topic)){
     orderId=id(payload.admin_graphql_api_id,"Order")??id(payload.id,"Order");
     if(!orderId)throw new Error("Missing order identifier");
@@ -136,11 +166,26 @@ export function normalizeLifecycleReceipt(topic:string,payload:unknown,headers:H
     orderId=id(payload.order_id,"Order");
     fulfillmentId=id(payload.admin_graphql_api_id,"Fulfillment")??id(payload.id,"Fulfillment");
     if(!fulfillmentId)throw new Error("Missing fulfillment identifier");
-    hasTracking=(typeof payload.tracking_number==="string"&&!!payload.tracking_number.trim())||(Array.isArray(payload.tracking_numbers)&&payload.tracking_numbers.some(n=>typeof n==="string"&&!!n.trim()));
+    const company = typeof payload.tracking_company === "string" ? payload.tracking_company : null;
+    const numbers = Array.isArray(payload.tracking_numbers)
+      ? payload.tracking_numbers.filter((n): n is string => typeof n === "string" && !!n.trim())
+      : typeof payload.tracking_number === "string" && payload.tracking_number.trim()
+        ? [payload.tracking_number]
+        : [];
+    const urls = Array.isArray(payload.tracking_urls)
+      ? payload.tracking_urls.filter((u): u is string => typeof u === "string" && !!u.trim())
+      : typeof payload.tracking_url === "string" && payload.tracking_url.trim()
+        ? [payload.tracking_url]
+        : [];
+    hasTracking = numbers.length > 0;
+    trackingSignature = computeTrackingSignature(
+      numbers.map((number, index) => ({ number, company, url: urls[index] ?? urls[0] ?? null })),
+    );
     const cancelled=["CANCELED","CANCELLED","FAILURE","ERROR"].includes(rawStatus);
     if(rawShipmentStatus==="DELIVERED")trigger="DELIVERED";
     else if(rawShipmentStatus==="OUT_FOR_DELIVERY")trigger="OUT_FOR_DELIVERY";
     else if(rawShipmentStatus==="IN_TRANSIT")trigger="IN_TRANSIT";
+    else if(rawShipmentStatus==="CARRIER_PICKED_UP"||rawShipmentStatus==="PICKED_UP")trigger="SHIPMENT_CREATED";
     else if(["ATTEMPTED_DELIVERY","FAILURE","NOT_DELIVERED"].includes(rawShipmentStatus))trigger="DELIVERY_ATTEMPT_FAILED";
     else if(hasTracking&&!cancelled)trigger="TRACKING_ASSIGNED";
     else if(topic==="FULFILLMENTS_CREATE"&&rawStatus==="SUCCESS")trigger="SHIPMENT_CREATED";
@@ -152,15 +197,24 @@ export function normalizeLifecycleReceipt(topic:string,payload:unknown,headers:H
     if(rawStatus==="DELIVERED")trigger="DELIVERED";
     else if(rawStatus==="OUT_FOR_DELIVERY")trigger="OUT_FOR_DELIVERY";
     else if(rawStatus==="IN_TRANSIT")trigger="IN_TRANSIT";
+    else if(rawStatus==="CARRIER_PICKED_UP"||rawStatus==="PICKED_UP")trigger="SHIPMENT_CREATED";
     else if(["ATTEMPTED_DELIVERY","FAILURE","NOT_DELIVERED"].includes(rawStatus))trigger="DELIVERY_ATTEMPT_FAILED";
   }
-  return {deliveryId,eventId,topic,orderId,fulfillmentId,checkoutId,trigger,reportedStatus,shipmentStatus,hasTracking,triggeredAt};
+  return {deliveryId,eventId,topic,orderId,fulfillmentId,checkoutId,trigger,reportedStatus,shipmentStatus,hasTracking,trackingSignature,triggeredAt};
 }
 
-export function matchedLifecycleTriggers(receipt: Pick<ReturnType<typeof normalizeLifecycleReceipt>, "topic" | "trigger" | "hasTracking" | "reportedStatus">): string[] {
+export function matchedLifecycleTriggers(receipt: Pick<ReturnType<typeof normalizeLifecycleReceipt>, "topic" | "trigger" | "hasTracking" | "reportedStatus" | "shipmentStatus">): string[] {
   const out = new Set<string>();
   // A fulfillment creation without physical carrier movement is not dispatch.
   if (receipt.trigger && receipt.trigger !== "SHIPMENT_CREATED") out.add(receipt.trigger);
+  if (
+    receipt.shipmentStatus === "CARRIER_PICKED_UP" ||
+    receipt.shipmentStatus === "PICKED_UP" ||
+    (receipt.topic === "FULFILLMENT_EVENTS_CREATE" &&
+      (receipt.reportedStatus === "CARRIER_PICKED_UP" || receipt.reportedStatus === "PICKED_UP"))
+  ) {
+    out.add("SHIPMENT_CREATED");
+  }
   if (receipt.topic === "ORDERS_CREATE") {
     out.add("MISSING_CUSTOMER_EMAIL");
     out.add("FIRST_PURCHASE");
@@ -168,8 +222,19 @@ export function matchedLifecycleTriggers(receipt: Pick<ReturnType<typeof normali
   if (receipt.topic === "ORDERS_PAID") {
     out.add("FIRST_PURCHASE");
   }
-  if (receipt.topic === "FULFILLMENTS_CREATE" && receipt.reportedStatus === "SUCCESS") {
-    if (receipt.hasTracking) out.add("TRACKING_ASSIGNED");
+  if (
+    (receipt.topic === "FULFILLMENTS_CREATE" || receipt.topic === "FULFILLMENTS_UPDATE") &&
+    receipt.hasTracking &&
+    receipt.reportedStatus !== "CANCELED" &&
+    receipt.reportedStatus !== "CANCELLED" &&
+    receipt.reportedStatus !== "FAILURE" &&
+    receipt.reportedStatus !== "ERROR" &&
+    receipt.shipmentStatus !== "DELIVERED" &&
+    receipt.shipmentStatus !== "ATTEMPTED_DELIVERY" &&
+    receipt.shipmentStatus !== "FAILURE" &&
+    receipt.shipmentStatus !== "NOT_DELIVERED"
+  ) {
+    out.add("TRACKING_ASSIGNED");
   }
   // A created fulfillment may only have a label. A later carrier event can
   // schedule dispatch once there is evidence of physical shipment.

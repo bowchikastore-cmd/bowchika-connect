@@ -36,7 +36,9 @@ export const action = async ({request}: ActionFunctionArgs) => {
       process.env.WHATSAPP_EMERGENCY_STOP !== "true" || process.env.BOWCHIKA_SCHEDULER_MODE !== "probe"))
       return Response.json({error:"Wrong store or capture disabled."},{status:403});
     const uri = origin + "/webhooks/shopify/lifecycle";
-    const topics=["ORDERS_CREATE","ORDERS_PAID","ORDERS_CANCELLED","FULFILLMENTS_CREATE","FULFILLMENTS_UPDATE","FULFILLMENT_EVENTS_CREATE","CHECKOUTS_CREATE","CHECKOUTS_UPDATE"];
+    const topics = live
+      ? ["ORDERS_CREATE","ORDERS_PAID","ORDERS_CANCELLED","FULFILLMENTS_CREATE","FULFILLMENTS_UPDATE","FULFILLMENT_EVENTS_CREATE"]
+      : ["ORDERS_CREATE","ORDERS_PAID","ORDERS_CANCELLED","FULFILLMENTS_CREATE","FULFILLMENTS_UPDATE","FULFILLMENT_EVENTS_CREATE","CHECKOUTS_CREATE","CHECKOUTS_UPDATE"];
     const existing = await admin.graphql(`#graphql
       query DevSubscriptions($uri:String!) { webhookSubscriptions(first: 50, uri:$uri) { nodes { topic uri } } }`,
       {variables:{uri}});
@@ -56,8 +58,8 @@ export const action = async ({request}: ActionFunctionArgs) => {
         if (!result.data?.webhookSubscriptionCreate?.webhookSubscription?.id) failed.push(topic);
       } catch { failed.push(topic); }
     }
-    return Response.json(failed.length ? {error:"Check subscriptions for " + failed.join(", ")} :
-      {success:"Order event subscriptions registered. Registration does not enable any workflow."});
+    return Response.json(failed.length ? {error:"Check subscriptions for " + failed.join(", ") + (failed.some(t => t.startsWith("FULFILLMENT")) ? " (ensure fulfillment access is granted above)." : "")} :
+      {success:"Order and fulfillment event subscriptions registered. Registration does not enable any workflow."});
   }
   const current=await getWhatsAppDeliverySettings(prisma,session.shop);
   if(!current.configured) return Response.json({error:"WhatsApp is not configured for this shop."},{status:403});

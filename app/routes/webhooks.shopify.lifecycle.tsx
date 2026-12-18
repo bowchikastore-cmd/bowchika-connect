@@ -31,10 +31,16 @@ function extractHints(topic: string, payload: unknown): LifecycleEventHints | un
       : customer && typeof customer.admin_graphql_api_id === "string"
         ? customer.admin_graphql_api_id
         : null;
+  const destination = isRecord(payload.destination) ? payload.destination : null;
+  const shipping = isRecord(payload.shipping_address) ? payload.shipping_address : null;
+  const destinationPhone =
+    destination && typeof destination.phone === "string" ? normalizeE164Phone(destination.phone) : null;
+  const shippingPhone =
+    shipping && typeof shipping.phone === "string" ? normalizeE164Phone(shipping.phone) : null;
   const rawPhone =
     (typeof payload.phone === "string" ? payload.phone : null) ??
     (customer && typeof customer.phone === "string" ? customer.phone : null);
-  const customerPhone = rawPhone ? normalizeE164Phone(rawPhone) : null;
+  const customerPhone = (rawPhone ? normalizeE164Phone(rawPhone) : null) ?? shippingPhone;
   const rawEmail =
     (typeof payload.email === "string" ? payload.email : null) ??
     (customer && typeof customer.email === "string" ? customer.email : null);
@@ -45,6 +51,7 @@ function extractHints(topic: string, payload: unknown): LifecycleEventHints | un
   const ordersCount = customer && typeof customer.orders_count === "number" ? customer.orders_count : null;
   return {
     customerId,
+    destinationPhone,
     customerPhone,
     customerEmail,
     customerName,

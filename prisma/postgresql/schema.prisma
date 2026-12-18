@@ -316,6 +316,7 @@ model ShopifyLifecycleReceipt {
   reportedStatus String?
   shipmentStatus String?
   hasTracking Boolean @default(false)
+  trackingSignature String?
   triggeredAt DateTime?
   receivedAt DateTime @default(now())
   @@unique([shop, deliveryId])
@@ -418,4 +419,17 @@ model WhatsAppDeliveryPrice {
 
   @@id([shop, whatsappMessageId])
   @@index([shop, deliveredAt])
+}
+
+model ShopifyShipmentSyncState {
+  shop              String    @id
+  cursor            String?
+  windowSince       DateTime?
+  leaseToken        String?
+  leaseExpiresAt    DateTime?
+  consecutiveErrors Int       @default(0)
+  nextAttemptAt     DateTime?
+  lastError         String?
+  lastRunAt         DateTime?
+  lastCompletedAt   DateTime?
 }

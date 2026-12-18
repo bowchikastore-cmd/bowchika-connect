@@ -37,7 +37,7 @@ query ConnectAutomationOrder($id:ID!){
         variant{product{id handle onlineStoreUrl}}
       }
     }
-    fulfillments{id status displayStatus deliveredAt trackingInfo{company number url}}
+    fulfillments{id status displayStatus deliveredAt inTransitAt updatedAt trackingInfo{company number url} events(first:10){nodes{id status happenedAt message}}}
   }
 }`;
 
@@ -437,6 +437,7 @@ export async function processDueLiveAutomation(
     const context = order
       ? verifiedOrderContext(order, job.trigger, {
           fulfillmentId: job.fulfillmentId,
+          destinationPhone: job.recipientPhone,
           requirePaid: valid.conditions.requirePaid,
         })
       : null;

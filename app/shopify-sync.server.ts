@@ -4,6 +4,7 @@ import {upsertMirrorRows} from "./mirror-sync.server";
 import {normalizeE164Phone} from "./whatsapp-shared";
 import {buildUpdatedAtSearchQuery,getIncrementalSyncSince} from "./shopify-sync.shared";
 import {shouldPollAbandonedCheckouts,syncAbandonedCheckoutsBatch} from "./abandoned-checkout.server";
+import {isShipmentReconciliationDue,reconcileActiveShipmentsBatch,shouldReconcileShipments} from "./shipment-reconciliation.server";
 type Admin=Awaited<ReturnType<typeof unauthenticated.admin>>["admin"];
 type SyncIntent="sync"|"sync-incremental"|"sync-next";
 const json=(body:object,status=200)=>Response.json(body,{status});
@@ -475,27 +476,52 @@ export async function runShopifySyncBatch(shop:string,admin:Admin,intent:SyncInt
 // One bounded batch per invocation; the existing durable lease prevents overlap.
 export async function runScheduledShopifySync(shop:string,now=new Date()) {
   const job=await prisma.shopifySyncJob.findUnique({where:{id:shop}});
-  if(!job||job.shop!==shop)return {processed:0,dueCount:0,disabled:true};
-  if(job.leaseExpiresAt&&job.leaseExpiresAt>now)return {processed:0,dueCount:0};
-  if(job.status==="RUNNING"&&job.mode!=="INCREMENTAL")return {processed:0,dueCount:0,disabled:true};
-  if(job.status==="COMPLETED"&&(!job.completedAt||now.getTime()-job.completedAt.getTime()<60*60*1000)) {
-    // Poll native Shopify abandonedCheckouts only when an abandoned-checkout workflow is active and unpaused.
+  if(job&&job.shop!==shop)return {processed:0,dueCount:0,disabled:true};
+  if(job?.leaseExpiresAt&&job.leaseExpiresAt>now)return {processed:0,dueCount:0};
+  if(job?.status==="RUNNING"&&job.mode!=="INCREMENTAL")return {processed:0,dueCount:0,disabled:true};
+
+  const runPeriodicPollers = async () => {
+    let processed = 0;
+    let dueCount = 0;
+    const shipmentMode = await shouldReconcileShipments(prisma, shop);
+    if (shipmentMode) {
+      const shipmentState = await prisma.shopifyShipmentSyncState.findUnique({ where: { shop } });
+      if (isShipmentReconciliationDue(shipmentState, now)) {
+        const { admin } = await unauthenticated.admin(shop);
+        const res = await reconcileActiveShipmentsBatch(prisma, shop, admin, { mode: shipmentMode, maxPages: 2, now });
+        if (res.scanned > 0 || res.events > 0 || res.hasMore) processed = 1;
+        if (res.hasMore) dueCount = 1;
+      }
+    }
     const checkoutMode = await shouldPollAbandonedCheckouts(prisma, shop);
-    if (!checkoutMode) return {processed:0,dueCount:0};
-    const state = await prisma.shopifyAbandonedCheckoutSyncState.findUnique({where:{shop}});
-    const resumingSweep = Boolean(state?.cursor && state.windowSince);
-    const intervalElapsed = !state?.lastCompletedAt || now.getTime() - state.lastCompletedAt.getTime() >= 15 * 60_000;
-    const backoffBlocked = Boolean(state?.nextAttemptAt && state.nextAttemptAt > now);
-    if (backoffBlocked || (!resumingSweep && !intervalElapsed)) return {processed:0,dueCount:0};
-    const {admin}=await unauthenticated.admin(shop);
-    const checkoutSync = await syncAbandonedCheckoutsBatch(prisma, shop, admin, { mode: checkoutMode, maxPages: 1, now });
-    return {processed:checkoutSync.synced > 0 || checkoutSync.hasMore ? 1 : 0, dueCount:checkoutSync.hasMore ? 1 : 0};
+    if (checkoutMode) {
+      const state = await prisma.shopifyAbandonedCheckoutSyncState.findUnique({where:{shop}});
+      const resumingSweep = Boolean(state?.cursor && state.windowSince);
+      const intervalElapsed = !state?.lastCompletedAt || now.getTime() - state.lastCompletedAt.getTime() >= 15 * 60_000;
+      const backoffBlocked = Boolean(state?.nextAttemptAt && state.nextAttemptAt > now);
+      if (!backoffBlocked && (resumingSweep || intervalElapsed)) {
+        const {admin}=await unauthenticated.admin(shop);
+        const checkoutSync = await syncAbandonedCheckoutsBatch(prisma, shop, admin, { mode: checkoutMode, maxPages: 1, now });
+        if (checkoutSync.synced > 0 || checkoutSync.hasMore) processed = 1;
+        if (checkoutSync.hasMore) dueCount = 1;
+      }
+    }
+    return { processed, dueCount };
+  };
+
+  if(!job){
+    const polled = await runPeriodicPollers();
+    return polled.processed > 0 || polled.dueCount > 0 ? polled : {processed:0,dueCount:0,disabled:true};
+  }
+  if(job.status==="COMPLETED"&&(!job.completedAt||now.getTime()-job.completedAt.getTime()<60*60*1000)) {
+    return runPeriodicPollers();
   }
   if(job.status!=="RUNNING"&&job.status!=="COMPLETED")return {processed:0,dueCount:0,disabled:true};
+  const polled = await runPeriodicPollers();
   const {admin}=await unauthenticated.admin(shop);
   const response=await runShopifySyncBatch(shop,admin,job.status==="COMPLETED"?"sync-incremental":"sync-next",shop,true);
-  if(response.status===409)return {processed:0,dueCount:0};
+  if(response.status===409)return polled;
   if(!response.ok)throw new Error("Shopify reconciliation batch failed");
   const data=await response.json() as {hasMore?:boolean};
-  return {processed:1,dueCount:data.hasMore?1:0};
+  return {processed:1,dueCount:data.hasMore||polled.dueCount>0?1:0};
 }

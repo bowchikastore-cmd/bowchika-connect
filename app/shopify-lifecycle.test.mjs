@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {randomUUID} from "node:crypto";
 import prisma from "./db.server.ts";
-import {normalizeLifecycleReceipt,captureLifecycleReceipt,matchedLifecycleTriggers,extractCheckoutSnapshotFromWebhook} from "./shopify-lifecycle.server.ts";
+import {normalizeLifecycleReceipt,captureLifecycleReceipt,matchedLifecycleTriggers,extractCheckoutSnapshotFromWebhook,computeTrackingSignature} from "./shopify-lifecycle.server.ts";
 const shop="lifecycle-ci-"+randomUUID()+".myshopify.com";
 const headers=new Headers({"X-Shopify-Webhook-Id":randomUUID(),"X-Shopify-Event-Id":randomUUID(),"X-Shopify-Triggered-At":"2026-12-14T00:00:00Z"});
 const order=normalizeLifecycleReceipt("ORDERS_CREATE",{id:123,customer:{email:"not-stored@example.test"}},headers);
@@ -15,6 +15,13 @@ const createdWithTracking=normalizeLifecycleReceipt("FULFILLMENTS_CREATE",{id:45
 assert.deepEqual(matchedLifecycleTriggers(createdWithTracking).sort(),["TRACKING_ASSIGNED"],"Creating a shipping label is not dispatch");
 const transitReceipt=normalizeLifecycleReceipt("FULFILLMENTS_UPDATE",{id:458,order_id:123,status:"success",shipment_status:"in_transit"},headers);
 assert.deepEqual(matchedLifecycleTriggers(transitReceipt).sort(),["IN_TRANSIT","SHIPMENT_CREATED"]);
+const pickedUpUpdate=normalizeLifecycleReceipt("FULFILLMENTS_UPDATE",{id:458,order_id:123,status:"success",shipment_status:"carrier_picked_up",tracking_number:"TRK1",tracking_company:"Delhivery"},headers);
+assert.deepEqual(matchedLifecycleTriggers(pickedUpUpdate).sort(),["SHIPMENT_CREATED","TRACKING_ASSIGNED"]);
+const pickedUpEvent=normalizeLifecycleReceipt("FULFILLMENT_EVENTS_CREATE",{fulfillment_id:458,order_id:123,status:"picked_up"},headers);
+assert.deepEqual(matchedLifecycleTriggers(pickedUpEvent),["SHIPMENT_CREATED"]);
+assert.equal(pickedUpUpdate.trackingSignature,computeTrackingSignature([{number:"TRK1",company:"Delhivery",url:null}]));
+const updatedTracking=normalizeLifecycleReceipt("FULFILLMENTS_UPDATE",{id:458,order_id:123,status:"success",tracking_number:"TRK2",tracking_company:"Delhivery"},headers);
+assert.notEqual(updatedTracking.trackingSignature,pickedUpUpdate.trackingSignature,"Genuine tracking change produces distinct signature");
 assert.equal(normalizeLifecycleReceipt("FULFILLMENTS_UPDATE",{id:459,order_id:123,status:"success",shipment_status:"in_transit"},headers).trigger,"IN_TRANSIT");
 assert.equal(normalizeLifecycleReceipt("FULFILLMENTS_UPDATE",{id:460,order_id:123,status:"success",shipment_status:"delivered"},headers).trigger,"DELIVERED");
 const deliveredEvent=normalizeLifecycleReceipt("FULFILLMENT_EVENTS_CREATE",{fulfillment_id:456,order_id:123,status:"delivered"},headers);

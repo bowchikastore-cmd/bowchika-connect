@@ -26,6 +26,7 @@ const devStore = "bowchika-connect-dev.myshopify.com";
 export type LifecycleEventHints = {
   checkoutSnapshot?: NormalizedCheckoutSnapshot | null;
   customerId?: string | null;
+  destinationPhone?: string | null;
   customerPhone?: string | null;
   customerEmail?: string | null;
   customerName?: string | null;
@@ -69,6 +70,12 @@ function eventKey(receipt: Receipt, trigger: string) {
     return receipt.checkoutId ? "ABANDONED_CHECKOUT:" + receipt.checkoutId : null;
   }
   if (!receipt.orderId) return null;
+  if (trigger === "TRACKING_ASSIGNED") {
+    if (!receipt.fulfillmentId) return null;
+    return receipt.trackingSignature
+      ? `TRACKING_ASSIGNED:${receipt.fulfillmentId}:${receipt.trackingSignature}`
+      : `TRACKING_ASSIGNED:${receipt.fulfillmentId}`;
+  }
   const orderEvent = [
     "ORDER_CREATED",
     "ORDER_PAID",
@@ -199,6 +206,7 @@ async function captureAndPlanEvent(db:PrismaClient,shop:string,receipt:Receipt,m
       reportedStatus:saved.reportedStatus,
       shipmentStatus:saved.shipmentStatus,
       hasTracking:saved.hasTracking,
+      trackingSignature:saved.trackingSignature,
       triggeredAt:saved.triggeredAt,
     };
 
@@ -275,7 +283,7 @@ async function captureAndPlanEvent(db:PrismaClient,shop:string,receipt:Receipt,m
             subjectId:event.orderId??event.checkoutId,
             checkoutId:event.checkoutId,
             customerId:hints?.customerId??null,
-            recipientPhone:hints?.customerPhone??null,
+            recipientPhone:hints?.destinationPhone??hints?.customerPhone??null,
             recipientName:hints?.customerName??null,
             workflowId:workflow.id,
             workflowRevision:workflow.revision,

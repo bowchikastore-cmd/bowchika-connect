@@ -7,6 +7,7 @@ import {captureAndPlanTestEvent,processDueTestJobs,setWorkflowTestMode,pauseWork
 import {planRetentionJobsForShop} from "./retention-automation.server.ts";
 import {shouldPollAbandonedCheckouts,syncAbandonedCheckoutsBatch,upsertAbandonedCheckoutAndPlan} from "./abandoned-checkout.server.ts";
 import {processDueLiveAutomation} from "./automation-delivery.server.ts";
+import {reconcileActiveShipmentsBatch,shouldReconcileShipments} from "./shipment-reconciliation.server.ts";
 import {WhatsAppApiError} from "./whatsapp.server.ts";
 
 const shop="automation-ci-"+randomUUID()+".myshopify.com";
@@ -99,6 +100,45 @@ try {
   await captureAndPlanTestEvent(prisma,shop,normalizeLifecycleReceipt("FULFILLMENT_EVENTS_CREATE",{fulfillment_id:701,order_id:700,status:"delivered"},new Headers({"X-Shopify-Webhook-Id":randomUUID(),"X-Shopify-Triggered-At":at(10).toISOString()})));
   await captureAndPlanTestEvent(prisma,shop,normalizeLifecycleReceipt("FULFILLMENT_EVENTS_CREATE",{fulfillment_id:702,order_id:700,status:"delivered"},new Headers({"X-Shopify-Webhook-Id":randomUUID(),"X-Shopify-Triggered-At":at(15).toISOString()})));
   assert.equal(await prisma.automationTestJob.count({where:{shop,workflowId:reviewDraft.id}}),1,"Split shipments schedule one review request per order");
+
+  // Genuine tracking updates on same fulfillment reschedule TRACKING_ASSIGNED, while duplicates stay idempotent.
+  const trkDraft=await prisma.automationWorkflowDraft.create({data:{shop,name:"Tracking Notify",category:"TRANSACTIONAL",trigger:"TRACKING_ASSIGNED",conditionsJson:"{}",stepsJson:JSON.stringify([step])}});
+  assert.equal(await setWorkflowTestMode(prisma,shop,trkDraft.id,1,true,time),true);
+  await captureAndPlanTestEvent(prisma,shop,normalizeLifecycleReceipt("FULFILLMENTS_UPDATE",{id:801,order_id:800,status:"success",tracking_number:"AWB111",tracking_company:"Delhivery",destination:{phone:"+919000000811"}},new Headers({"X-Shopify-Webhook-Id":randomUUID(),"X-Shopify-Triggered-At":at(20).toISOString()})),{destinationPhone:"+919000000811"});
+  await captureAndPlanTestEvent(prisma,shop,normalizeLifecycleReceipt("FULFILLMENTS_UPDATE",{id:801,order_id:800,status:"success",tracking_number:"AWB111",tracking_company:"Delhivery"},new Headers({"X-Shopify-Webhook-Id":randomUUID(),"X-Shopify-Triggered-At":at(25).toISOString()})));
+  assert.equal(await prisma.automationTestJob.count({where:{shop,workflowId:trkDraft.id}}),1,"Identical tracking notification deduplicates");
+  await captureAndPlanTestEvent(prisma,shop,normalizeLifecycleReceipt("FULFILLMENTS_UPDATE",{id:801,order_id:800,status:"success",tracking_number:"AWB222",tracking_company:"BlueDart"},new Headers({"X-Shopify-Webhook-Id":randomUUID(),"X-Shopify-Triggered-At":at(30).toISOString()})));
+  assert.equal(await prisma.automationTestJob.count({where:{shop,workflowId:trkDraft.id}}),2,"Genuine tracking number/carrier change schedules updated alert");
+  const trkFirstJob=await prisma.automationTestJob.findFirstOrThrow({where:{shop,workflowId:trkDraft.id,eventKey:{startsWith:"TRACKING_ASSIGNED:gid://shopify/Fulfillment/801:"}},orderBy:{createdAt:"asc"}});
+  assert.equal(trkFirstJob.recipientPhone,"+919000000811","Fulfillment destination phone persisted on job");
+
+  // Periodic active shipment reconciliation: disabled when no dev/live match, bounded pagination, historical safety, manual delivery catchup & backoff.
+  let shipPageCalls=0;
+  const mockShipmentAdmin={graphql:async(_q,{variables})=>{
+    shipPageCalls++;
+    if(shipPageCalls===1){
+      assert.equal(variables.after,null);
+      return Response.json({data:{orders:{pageInfo:{hasNextPage:true,endCursor:"ship_cur_1"},nodes:[{id:"gid://shopify/Order/850",name:"#850",cancelledAt:null,updatedAt:at(-30).toISOString(),displayFulfillmentStatus:"FULFILLED",phone:"+919000000850",shippingAddress:{phone:"+919000000850"},customer:{id:"gid://shopify/Customer/850",firstName:"Old",lastName:"Buyer",numberOfOrders:1,defaultEmailAddress:null,defaultPhoneNumber:{phoneNumber:"+919000000850"}},fulfillments:[{id:"gid://shopify/Fulfillment/8501",status:"SUCCESS",displayStatus:"FULFILLED",createdAt:at(-60).toISOString(),updatedAt:at(-30).toISOString(),deliveredAt:at(-30).toISOString(),trackingInfo:[{company:"Delhivery",number:"HIST1",url:null}],events:{nodes:[]}}]}]}}});
+    }
+    if(shipPageCalls===2){
+      assert.equal(variables.after,"ship_cur_1");
+      return Response.json({data:{orders:{pageInfo:{hasNextPage:false,endCursor:null},nodes:[{id:"gid://shopify/Order/851",name:"#851",cancelledAt:null,updatedAt:at(40).toISOString(),displayFulfillmentStatus:"FULFILLED",phone:"+919000000851",shippingAddress:{phone:"+919000000851"},customer:{id:"gid://shopify/Customer/851",firstName:"New",lastName:"Buyer",numberOfOrders:1,defaultEmailAddress:null,defaultPhoneNumber:{phoneNumber:"+919000000851"}},fulfillments:[{id:"gid://shopify/Fulfillment/8511",status:"SUCCESS",displayStatus:"FULFILLED",createdAt:at(35).toISOString(),updatedAt:at(40).toISOString(),deliveredAt:at(40).toISOString(),trackingInfo:[{company:"Delhivery",number:"LIVE1",url:null}],events:{nodes:[{id:"ev851",status:"DELIVERED",happenedAt:at(40).toISOString()}]}}]}]}}});
+    }
+    return Response.json({errors:[{message:"Rate limited"}]});
+  }};
+  const delivDraft=await prisma.automationWorkflowDraft.create({data:{shop,name:"Delivery Notify",category:"TRANSACTIONAL",trigger:"DELIVERED",conditionsJson:"{}",stepsJson:JSON.stringify([step])}});
+  assert.equal(await setWorkflowTestMode(prisma,shop,delivDraft.id,1,true,time),true);
+  assert.equal(await shouldReconcileShipments(prisma,shop),null,"Reconciliation stays gated off when shop is not active dev/prod");
+  const sp1=await reconcileActiveShipmentsBatch(prisma,shop,mockShipmentAdmin,{mode:"TEST",maxPages:1,now:at(50)});
+  assert.equal(sp1.scanned,1);assert.equal(sp1.hasMore,true);
+  assert.equal(await prisma.automationTestJob.count({where:{shop,workflowId:delivDraft.id}}),0,"Historical delivery before workflow enablement never schedules");
+  const sp2=await reconcileActiveShipmentsBatch(prisma,shop,mockShipmentAdmin,{mode:"TEST",maxPages:1,now:at(51)});
+  assert.equal(sp2.scanned,1);assert.equal(sp2.hasMore,false);
+  assert.equal(await prisma.automationTestJob.count({where:{shop,workflowId:delivDraft.id,orderId:"gid://shopify/Order/851"}}),1,"Manual deliveredAt catchup schedules once");
+  const spErr=await reconcileActiveShipmentsBatch(prisma,shop,mockShipmentAdmin,{mode:"TEST",force:true,maxPages:1,now:at(52)});
+  assert.ok(spErr.error);
+  const spBackoff=await reconcileActiveShipmentsBatch(prisma,shop,mockShipmentAdmin,{mode:"TEST",maxPages:1,now:at(53)});
+  assert.equal(spBackoff.skippedBackoff,true,"Shipment reconciliation honors error backoff");
 
   // Disabled abandoned checkout polling stays off; canonical identity + out-of-order + pagination + backoff work.
   assert.equal(await shouldPollAbandonedCheckouts(prisma,shop),null,"Polling disabled when no abandoned checkout workflow active");
@@ -229,6 +269,7 @@ try {
 
   console.log("Passed durable workflow scheduling, event deduplication, pause/resume/delete, split-shipment review dedupe, resumable checkout/retention pagination, fail-closed consent, retry sequencing, and zero-message safety.");
 } finally {
+  await prisma.shopifyShipmentSyncState.deleteMany({where:{shop}});
   await prisma.automationRetentionState.deleteMany({where:{shop}});
   await prisma.shopifyAbandonedCheckoutSyncState.deleteMany({where:{shop}});
   await prisma.shopifyOrderMirror.deleteMany({where:{shop}});

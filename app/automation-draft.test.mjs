@@ -129,3 +129,18 @@ const completed={...deliveredOrder,displayFulfillmentStatus:"FULFILLED",fulfillm
 assert.equal(latestConfirmedDelivery(completed)?.toISOString(),"2026-12-16T00:00:00.000Z");
 assert.equal(latestConfirmedDelivery({...completed,displayFulfillmentStatus:"PARTIALLY_FULFILLED"}),null);
 assert.equal(latestConfirmedDelivery({...completed,fulfillments:[{...completed.fulfillments[0],deliveredAt:null}]}),null);
+
+// Manual mark-as-delivered (deliveredAt/DELIVERED event), inTransitAt, multi-tracking, and destination phone precedence.
+const manuallyDeliveredOrder={...withFulfillment,fulfillments:[{...withFulfillment.fulfillments[0],displayStatus:"FULFILLED",deliveredAt:"2026-12-17T12:00:00Z",events:{nodes:[{id:"ev1",status:"DELIVERED",happenedAt:"2026-12-17T12:00:00Z"}]}}]};
+assert.equal(verifiedOrderContext(manuallyDeliveredOrder,"DELIVERED",{fulfillmentId:fid})?.values["shipment.status"],"Delivered");
+assert.equal(verifiedOrderContext(manuallyDeliveredOrder,"IN_TRANSIT",{fulfillmentId:fid}),null,"Manual deliveredAt blocks obsolete IN_TRANSIT");
+assert.equal(verifiedOrderContext({...withFulfillment,fulfillments:[{...withFulfillment.fulfillments[0],displayStatus:"FULFILLED",deliveredAt:null}]},"DELIVERED",{fulfillmentId:fid}),null,"Plain FULFILLED without deliveredAt/event is not DELIVERED");
+const inTransitAtOrder={...withFulfillment,fulfillments:[{...withFulfillment.fulfillments[0],displayStatus:"CONFIRMED",inTransitAt:"2026-12-17T10:00:00Z",trackingInfo:[{company:"Delhivery",number:"DLV1",url:"https://track.example/1"},{company:"BlueDart",number:"BD2",url:"https://track.example/2"}]}]};
+const transitCtx=verifiedOrderContext(inTransitAtOrder,"SHIPMENT_CREATED",{fulfillmentId:fid});
+assert.equal(transitCtx?.values["shipment.trackingNumber"],"DLV1, BD2");
+assert.equal(transitCtx?.values["shipment.carrier"],"Delhivery, BlueDart");
+assert.ok(verifiedOrderContext({...withFulfillment,fulfillments:[{...withFulfillment.fulfillments[0],displayStatus:"LABEL_PURCHASED"}]},"TRACKING_ASSIGNED",{fulfillmentId:fid}));
+assert.equal(verifiedOrderContext(order,"SHIPMENT_CREATED"),null);
+const destResolved=verifiedOrderContext({...withFulfillment,phone:null,shippingAddress:{address1:"A",address2:null,city:"Delhi",province:null,zip:null,country:"India",phone:null},customer:{...order.customer,defaultPhoneNumber:{phoneNumber:"",whatsAppMarketingConsent:{state:"SUBSCRIBED",updatedAt:null}}}},"TRACKING_ASSIGNED",{fulfillmentId:fid,destinationPhone:"+919000000777"});
+assert.equal(destResolved?.phone,"+919000000777");
+assert.equal(verifiedOrderContext(withFulfillment,"TRACKING_ASSIGNED",{fulfillmentId:fid,destinationPhone:"+919000000777"}),null,"Conflicting destination phone fails closed");
