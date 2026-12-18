@@ -1,8 +1,8 @@
 -- AlterTable
-ALTER TABLE "ShopifyLifecycleReceipt" ADD COLUMN "trackingSignature" TEXT;
+ALTER TABLE "ShopifyLifecycleReceipt" ADD COLUMN IF NOT EXISTS "trackingSignature" TEXT;
 
 -- CreateTable
-CREATE TABLE "ShopifyShipmentSyncState" (
+CREATE TABLE IF NOT EXISTS "ShopifyShipmentSyncState" (
     "shop" TEXT NOT NULL,
     "cursor" TEXT,
     "windowSince" TIMESTAMP(3),

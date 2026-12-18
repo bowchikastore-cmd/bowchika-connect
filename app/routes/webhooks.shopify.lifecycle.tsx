@@ -14,7 +14,12 @@ import {
   productionLifecycleAllowed,
   type LifecycleEventHints,
 } from "../automation-test-engine.server";
-import { normalizeOrderPhoneCandidate } from "../automation-context";
+import {
+  extractOrderPermissionSignal,
+  normalizeOrderPhoneCandidate,
+  type OrderPermissionSignal,
+} from "../automation-context";
+import { syncOrderPermissionFromSignals } from "../automation-permission.server";
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
@@ -57,8 +62,20 @@ function extractHints(topic: string, payload: unknown): LifecycleEventHints | un
   const customerEmail = rawEmail ? rawEmail.trim().toLowerCase() || null : null;
   const first = customer && typeof customer.first_name === "string" ? customer.first_name : "";
   const last = customer && typeof customer.last_name === "string" ? customer.last_name : "";
-  const customerName = [first, last].filter(Boolean).join(" ").trim() || null;
+  const shippingName = shipping && typeof shipping.name === "string" ? shipping.name.trim() : "";
+  const customerName = [first, last].filter(Boolean).join(" ").trim() || shippingName || null;
   const ordersCount = customer && typeof customer.orders_count === "number" ? customer.orders_count : null;
+  const noteAttributes = Array.isArray(payload.note_attributes)
+    ? payload.note_attributes.filter(isRecord).map((a) => ({
+        name: typeof a.name === "string" ? a.name : typeof a.key === "string" ? a.key : "",
+        value: a.value,
+      }))
+    : null;
+  const tags = typeof payload.tags === "string" || Array.isArray(payload.tags) ? (payload.tags as string | string[]) : null;
+  const permissionSignal: OrderPermissionSignal | null =
+    ["ORDERS_CREATE", "ORDERS_PAID", "ORDERS_CANCELLED"].includes(topic)
+      ? extractOrderPermissionSignal({ customAttributes: noteAttributes, tags })
+      : null;
   return {
     customerId,
     destinationPhone,
@@ -67,6 +84,7 @@ function extractHints(topic: string, payload: unknown): LifecycleEventHints | un
     customerName,
     hasEmail: Boolean(customerEmail),
     customerNumberOfOrders: ordersCount,
+    permissionSignal,
   };
 }
 
@@ -85,7 +103,19 @@ export const action=async({request}:ActionFunctionArgs)=>{
   try{
     if(test)await captureAndPlanTestEvent(prisma,shop,receipt,hints);
     else if(liveAutomationAllowed(shop))await captureAndPlanLiveEvent(prisma,shop,receipt,hints);
-    else await captureLifecycleReceipt(prisma,shop,receipt);
+    else {
+      await captureLifecycleReceipt(prisma,shop,receipt);
+      if (hints?.permissionSignal && hints.permissionSignal.status !== "NONE" && hints.customerPhone) {
+        await syncOrderPermissionFromSignals(prisma, {
+          shop,
+          phoneNumber: hints.customerPhone,
+          customerId: hints.customerId,
+          orderId: receipt.orderId,
+          signal: hints.permissionSignal,
+          eventAt: receipt.triggeredAt,
+        });
+      }
+    }
     return new Response(null,{status:200});
   }
   catch{console.error("Lifecycle receipt persistence failed");return new Response("Try again",{status:503});}

@@ -1,4 +1,6 @@
 import { Prisma, type PrismaClient } from "@prisma/client";
+import type { OrderPermissionSignal } from "./automation-context";
+import { syncOrderPermissionFromSignals } from "./automation-permission.server";
 import { readAutomationControl } from "./automation-control.server";
 import {
   TRANSACTIONAL_TRIGGERS,
@@ -32,6 +34,7 @@ export type LifecycleEventHints = {
   customerName?: string | null;
   hasEmail?: boolean | null;
   customerNumberOfOrders?: number | null;
+  permissionSignal?: OrderPermissionSignal | null;
 };
 
 // The test engine cannot access providers or real recipient fields. It never
@@ -227,6 +230,22 @@ async function captureAndPlanEvent(db:PrismaClient,shop:string,receipt:Receipt,m
         phone: hints?.customerPhone,
         email: hints?.customerEmail,
         now,
+      });
+    }
+
+    if (
+      ["ORDERS_CREATE", "ORDERS_PAID", "ORDERS_CANCELLED"].includes(event.topic) &&
+      hints?.permissionSignal &&
+      hints.permissionSignal.status !== "NONE" &&
+      hints.customerPhone
+    ) {
+      await syncOrderPermissionFromSignals(tx, {
+        shop,
+        phoneNumber: hints.customerPhone,
+        customerId: hints.customerId,
+        orderId: event.orderId,
+        signal: hints.permissionSignal,
+        eventAt: event.triggeredAt ?? now,
       });
     }
 
