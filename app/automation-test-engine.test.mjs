@@ -4,6 +4,9 @@ import prisma from "./db.server.ts";
 import {normalizeLifecycleReceipt} from "./shopify-lifecycle.server.ts";
 import {captureAndPlanTestEvent,processDueTestJobs,setWorkflowTestMode,pauseWorkflowMode,reviseWorkflow,deleteWorkflow,validateLiveWorkflow,liveAutomationAllowed} from "./automation-test-engine.server.ts";
 import {planRetentionJobsForShop} from "./retention-automation.server.ts";
+import {shouldPollAbandonedCheckouts,syncAbandonedCheckoutsBatch,upsertAbandonedCheckoutAndPlan} from "./abandoned-checkout.server.ts";
+import {processDueLiveAutomation} from "./automation-delivery.server.ts";
+import {WhatsAppApiError} from "./whatsapp.server.ts";
 
 const shop="automation-ci-"+randomUUID()+".myshopify.com";
 const other=shop.replace("automation-ci","other-ci");
@@ -71,18 +74,150 @@ try {
   assert.equal(await deleteWorkflow(prisma,shop,abandonDraft.id,at(105)),true);
   assert.equal(await prisma.automationWorkflowDraft.count({where:{shop,id:abandonDraft.id}}),0);
 
-  // Retention workflow evaluation (Win-back) respects consent, suppression and deduplication.
+  // Retention workflow evaluation (VIP) respects consent, suppression, early filtering, and resumable keyset pagination.
   const vipCust=await prisma.shopifyCustomerMirror.create({data:{id:"gid://shopify/Customer/vip1",shop,firstName:"Maya",phone:"+919000000902",numberOfOrders:4,amountSpent:8000,whatsappOptIn:true,whatsappConsentState:"SUBSCRIBED",syncedAt:time}});
   await prisma.shopifyOrderMirror.create({data:{id:"gid://shopify/Order/vipord1",shop,customerId:vipCust.id,orderName:"#902",processedAt:at(-5),createdAtShopify:at(-5),totalPrice:2000,syncedAt:time}});
+  const vipCust2=await prisma.shopifyCustomerMirror.create({data:{id:"gid://shopify/Customer/vip2",shop,firstName:"Riya",phone:"+919000000903",numberOfOrders:5,amountSpent:9000,whatsappOptIn:true,whatsappConsentState:"SUBSCRIBED",syncedAt:time}});
+  await prisma.shopifyOrderMirror.create({data:{id:"gid://shopify/Order/vipord2",shop,customerId:vipCust2.id,orderName:"#903",processedAt:at(-5),createdAtShopify:at(-5),totalPrice:3000,syncedAt:time}});
   const vipStep={templateId:mktTemplate.id,delaySeconds:0,mapping:{"body.1":"customer.firstName"}};
   const vipDraft=await prisma.automationWorkflowDraft.create({data:{shop,name:"VIP Thanks",category:"RETENTION",trigger:"VIP_APPRECIATION",conditionsJson:JSON.stringify({vipMinOrders:3,vipMinSpend:5000}),stepsJson:JSON.stringify([vipStep])}});
   assert.equal(await setWorkflowTestMode(prisma,shop,vipDraft.id,1,true,time),true);
-  assert.equal(await planRetentionJobsForShop(prisma,shop,"TEST",at(120)),1);
-  assert.equal(await planRetentionJobsForShop(prisma,shop,"TEST",at(125)),0,"Retention deduplicates per customer");
-  assert.equal(await processDueTestJobs(prisma,shop,at(130)),1);
+  const retPage1=await planRetentionJobsForShop(prisma,shop,"TEST",at(120),{batchSize:1});
+  assert.equal(retPage1.planned,1);assert.equal(retPage1.hasMore,true,"Keyset cursor advances past batch 1");
+  const retPage2=await planRetentionJobsForShop(prisma,shop,"TEST",at(121),{batchSize:1});
+  assert.equal(retPage2.planned,1);assert.equal(retPage2.hasMore,true);
+  const retPage3=await planRetentionJobsForShop(prisma,shop,"TEST",at(122),{batchSize:1});
+  assert.equal(retPage3.planned,0);assert.equal(retPage3.hasMore,false,"Sweep finished");
+  const retCooldown=await planRetentionJobsForShop(prisma,shop,"TEST",at(125),{batchSize:1});
+  assert.equal(retCooldown.planned,0,"Cooldown skips immediate re-scan");
+  assert.equal(await processDueTestJobs(prisma,shop,at(130)),2);
 
-  console.log("Passed durable test workflow scheduling, event deduplication, pause/resume/delete, abandoned-checkout purchase stop, retention planning, and zero-message safety.");
+  // Split shipments do not duplicate PRODUCT_REVIEW_REQUEST for the same order.
+  const reviewDraft=await prisma.automationWorkflowDraft.create({data:{shop,name:"Review 7d",category:"RETENTION",trigger:"PRODUCT_REVIEW_REQUEST",conditionsJson:"{}",stepsJson:JSON.stringify([{templateId:mktTemplate.id,delaySeconds:604800,mapping:{"body.1":"order.number"}}])}});
+  assert.equal(await setWorkflowTestMode(prisma,shop,reviewDraft.id,1,true,time),true);
+  await captureAndPlanTestEvent(prisma,shop,normalizeLifecycleReceipt("FULFILLMENT_EVENTS_CREATE",{fulfillment_id:701,order_id:700,status:"delivered"},new Headers({"X-Shopify-Webhook-Id":randomUUID(),"X-Shopify-Triggered-At":at(10).toISOString()})));
+  await captureAndPlanTestEvent(prisma,shop,normalizeLifecycleReceipt("FULFILLMENT_EVENTS_CREATE",{fulfillment_id:702,order_id:700,status:"delivered"},new Headers({"X-Shopify-Webhook-Id":randomUUID(),"X-Shopify-Triggered-At":at(15).toISOString()})));
+  assert.equal(await prisma.automationTestJob.count({where:{shop,workflowId:reviewDraft.id}}),1,"Split shipments schedule one review request per order");
+
+  // Disabled abandoned checkout polling stays off; canonical identity + out-of-order + pagination + backoff work.
+  assert.equal(await shouldPollAbandonedCheckouts(prisma,shop),null,"Polling disabled when no abandoned checkout workflow active");
+  await prisma.$transaction(async tx=>{
+    await upsertAbandonedCheckoutAndPlan(tx,shop,{id:"gid://shopify/Checkout/tok_canon",checkoutToken:"tok_canon",customerId:"gid://shopify/Customer/c1",customerEmail:"c1@test.invalid",customerPhone:"+919000000904",customerName:"Sam",abandonedCheckoutUrl:null,totalPrice:1500,currencyCode:"INR",lineItemsJson:JSON.stringify([{title:"Hoodie",quantity:1}]),completedAt:null,createdAtShopify:at(10),updatedAtShopify:at(50)},null,at(50));
+    // Older snapshot must not overwrite newer totalPrice 1500, and GraphQL ID must merge into canonical checkout row.
+    await upsertAbandonedCheckoutAndPlan(tx,shop,{id:"gid://shopify/AbandonedCheckout/9988",checkoutToken:null,customerId:"gid://shopify/Customer/c1",customerEmail:"c1@test.invalid",customerPhone:"+919000000904",customerName:"Old Sam",abandonedCheckoutUrl:"https://bowchika.in/checkouts/cn/tok_canon",totalPrice:999,currencyCode:"INR",lineItemsJson:JSON.stringify([{title:"Tee",quantity:1}]),completedAt:null,createdAtShopify:at(10),updatedAtShopify:at(20)},null,at(55));
+  });
+  assert.equal(await prisma.shopifyAbandonedCheckoutMirror.count({where:{shop,customerId:"gid://shopify/Customer/c1"}}),1,"Canonical checkout identity merges webhook & GraphQL");
+  const canonRow=await prisma.shopifyAbandonedCheckoutMirror.findFirstOrThrow({where:{shop,customerId:"gid://shopify/Customer/c1"}});
+  assert.equal(canonRow.totalPrice,1500,"Older snapshot did not overwrite newer totalPrice");
+  assert.equal(canonRow.abandonedCheckoutUrl,"https://bowchika.in/checkouts/cn/tok_canon");
+
+  let pageCalls=0;
+  const mockAdmin={graphql:async(_q,{variables})=>{
+    pageCalls++;
+    if(pageCalls===1){
+      assert.equal(variables.after,null);
+      return Response.json({data:{abandonedCheckouts:{pageInfo:{hasNextPage:true,endCursor:"cur_1"},nodes:[{id:"gid://shopify/AbandonedCheckout/501",createdAt:at(10).toISOString(),updatedAt:at(10).toISOString(),completedAt:null,abandonedCheckoutUrl:null,totalPriceSet:{shopMoney:{amount:"500",currencyCode:"INR"}},shippingAddress:null,customer:{id:"gid://shopify/Customer/501",firstName:"A",lastName:"B",numberOfOrders:0,amountSpent:{amount:"0",currencyCode:"INR"},defaultEmailAddress:null,defaultPhoneNumber:{phoneNumber:"+919000000501",whatsAppMarketingConsent:{state:"SUBSCRIBED",updatedAt:null}}},lineItems:{nodes:[{title:"Cap",quantity:1}]}}]}}});
+    }
+    if(pageCalls===2){
+      assert.equal(variables.after,"cur_1");
+      return Response.json({data:{abandonedCheckouts:{pageInfo:{hasNextPage:false,endCursor:null},nodes:[{id:"gid://shopify/AbandonedCheckout/502",createdAt:at(11).toISOString(),updatedAt:at(11).toISOString(),completedAt:null,abandonedCheckoutUrl:null,totalPriceSet:{shopMoney:{amount:"600",currencyCode:"INR"}},shippingAddress:null,customer:{id:"gid://shopify/Customer/502",firstName:"C",lastName:"D",numberOfOrders:0,amountSpent:{amount:"0",currencyCode:"INR"},defaultEmailAddress:null,defaultPhoneNumber:{phoneNumber:"+919000000502",whatsAppMarketingConsent:{state:"SUBSCRIBED",updatedAt:null}}},lineItems:{nodes:[{title:"Socks",quantity:1}]}}]}}});
+    }
+    return Response.json({errors:[{message:"Transient error"}]});
+  }};
+  const p1=await syncAbandonedCheckoutsBatch(prisma,shop,mockAdmin,{maxPages:1,now:at(60)});
+  assert.equal(p1.synced,1);assert.equal(p1.hasMore,true);
+  const p2=await syncAbandonedCheckoutsBatch(prisma,shop,mockAdmin,{maxPages:1,now:at(61)});
+  assert.equal(p2.synced,1);assert.equal(p2.hasMore,false);
+  const pErr=await syncAbandonedCheckoutsBatch(prisma,shop,mockAdmin,{maxPages:1,now:at(62)});
+  assert.ok(pErr.error);
+  const pBackoff=await syncAbandonedCheckoutsBatch(prisma,shop,mockAdmin,{maxPages:1,now:at(63)});
+  assert.equal(pBackoff.skippedBackoff,true,"Error backoff blocks immediate retry");
+
+  // Live delivery: consent fail-closed, retry sequencing (deferral + backoff), and post-sent progression.
+  const prodShop="2dcdue-dq.myshopify.com";
+  const prevEnv={
+    BOWCHIKA_PROD_SHOP:process.env.BOWCHIKA_PROD_SHOP,
+    BOWCHIKA_DEV_SHOP:process.env.BOWCHIKA_DEV_SHOP,
+    SHOPIFY_APP_URL:process.env.SHOPIFY_APP_URL,
+    BOWCHIKA_SENDER_ENGINE:process.env.BOWCHIKA_SENDER_ENGINE,
+    BOWCHIKA_LIFECYCLE_CAPTURE_ENABLED:process.env.BOWCHIKA_LIFECYCLE_CAPTURE_ENABLED,
+    BOWCHIKA_AUTOMATIONS_ENABLED:process.env.BOWCHIKA_AUTOMATIONS_ENABLED,
+    WHATSAPP_EMERGENCY_STOP:process.env.WHATSAPP_EMERGENCY_STOP,
+    WHATSAPP_SHOP_DOMAIN:process.env.WHATSAPP_SHOP_DOMAIN,
+    WHATSAPP_PHONE_NUMBER_ID:process.env.WHATSAPP_PHONE_NUMBER_ID,
+    WHATSAPP_ACCESS_TOKEN:process.env.WHATSAPP_ACCESS_TOKEN,
+  };
+  try {
+    Object.assign(process.env,{
+      BOWCHIKA_PROD_SHOP:prodShop,
+      BOWCHIKA_DEV_SHOP:"",
+      SHOPIFY_APP_URL:"https://bowchika-connect-live.bowchika-global.workers.dev",
+      BOWCHIKA_SENDER_ENGINE:"cloudflare",
+      BOWCHIKA_LIFECYCLE_CAPTURE_ENABLED:"true",
+      BOWCHIKA_AUTOMATIONS_ENABLED:"true",
+      WHATSAPP_EMERGENCY_STOP:"false",
+      WHATSAPP_SHOP_DOMAIN:prodShop,
+      WHATSAPP_PHONE_NUMBER_ID:"1234567890",
+      WHATSAPP_ACCESS_TOKEN:"ci-fake-token",
+    });
+    await prisma.whatsAppDeliverySettings.upsert({where:{shop:prodShop},create:{shop:prodShop,masterEnabled:true,senderEngine:"cloudflare"},update:{masterEnabled:true,senderEngine:"cloudflare"}});
+    const liveTpl=await prisma.approvedWhatsAppTemplate.create({data:{shop:prodShop,metaTemplateId:randomUUID(),name:"ci_live_abandon",language:"en",category:"MARKETING",components:JSON.stringify([{type:"BODY",text:"Hi {{1}}"}])}});
+    const liveDraft=await prisma.automationWorkflowDraft.create({data:{shop:prodShop,name:"Live Abandon",category:"ABANDONED_CHECKOUT",trigger:"ABANDONED_CHECKOUT",conditionsJson:"{}",stepsJson:JSON.stringify([{templateId:liveTpl.id,delaySeconds:0,mapping:{"body.1":"customer.firstName"}},{templateId:liveTpl.id,delaySeconds:0,mapping:{"body.1":"customer.firstName"}}]),liveEnabledAt:at(0),revision:1}});
+    // 1. Checkout without verified customerId fails closed (even if mirror customer exists with SUBSCRIBED!).
+    await prisma.shopifyAbandonedCheckoutMirror.create({data:{id:"gid://shopify/Checkout/no_cust",shop:prodShop,customerId:null,customerPhone:"+919000000801",customerName:"Guest",totalPrice:500,currencyCode:"INR",lineItemsJson:JSON.stringify([{title:"Tee",quantity:1}]),abandonedAt:at(5)}});
+    await prisma.automationTestJob.create({data:{shop:prodShop,mode:"LIVE",workflowId:liveDraft.id,workflowRevision:1,workflowName:liveDraft.name,eventKey:"ABANDONED_CHECKOUT:gid://shopify/Checkout/no_cust",orderId:"",checkoutId:"gid://shopify/Checkout/no_cust",trigger:"ABANDONED_CHECKOUT",templateId:liveTpl.id,templateName:liveTpl.name,stepIndex:0,dueAt:at(10)}});
+    await processDueLiveAutomation(prisma,prodShop,at(10),{readCustomer:async()=>null,hasLiveOrderSince:async()=>false});
+    const noCustJob=await prisma.automationTestJob.findFirstOrThrow({where:{shop:prodShop,checkoutId:"gid://shopify/Checkout/no_cust"}});
+    assert.equal(noCustJob.status,"SKIPPED","Missing Shopify customer fails closed");
+
+    // 2. Step 0 throttles -> retries; step 1 defers while step 0 is QUEUED -> sends after step 0 is SENT!
+    await prisma.shopifyAbandonedCheckoutMirror.create({data:{id:"gid://shopify/Checkout/seq_1",shop:prodShop,customerId:"gid://shopify/Customer/seq1",customerPhone:"+919000000802",customerName:"Neha",totalPrice:800,currencyCode:"INR",lineItemsJson:JSON.stringify([{title:"Cap",quantity:1}]),abandonedAt:at(5)}});
+    await prisma.automationTestJob.createMany({data:[
+      {shop:prodShop,mode:"LIVE",workflowId:liveDraft.id,workflowRevision:1,workflowName:liveDraft.name,eventKey:"ABANDONED_CHECKOUT:gid://shopify/Checkout/seq_1",orderId:"",checkoutId:"gid://shopify/Checkout/seq_1",customerId:"gid://shopify/Customer/seq1",trigger:"ABANDONED_CHECKOUT",templateId:liveTpl.id,templateName:liveTpl.name,stepIndex:0,dueAt:at(10)},
+      {shop:prodShop,mode:"LIVE",workflowId:liveDraft.id,workflowRevision:1,workflowName:liveDraft.name,eventKey:"ABANDONED_CHECKOUT:gid://shopify/Checkout/seq_1",orderId:"",checkoutId:"gid://shopify/Checkout/seq_1",customerId:"gid://shopify/Customer/seq1",trigger:"ABANDONED_CHECKOUT",templateId:liveTpl.id,templateName:liveTpl.name,stepIndex:1,dueAt:at(10)},
+    ]});
+    let attemptNum=0;
+    const mockDeps={
+      hasLiveOrderSince:async()=>false,
+      readCustomer:async()=>({id:"gid://shopify/Customer/seq1",firstName:"Neha",lastName:"K",numberOfOrders:1,amountSpent:{amount:"800",currencyCode:"INR"},defaultEmailAddress:null,defaultPhoneNumber:{phoneNumber:"+919000000802",whatsAppMarketingConsent:{state:"SUBSCRIBED",updatedAt:null}}}),
+      sendMessage:async(db,_cfg,_payload,input)=>{
+        attemptNum++;
+        const conv=await db.whatsAppConversation.upsert({where:{shop_phoneNumber:{shop:prodShop,phoneNumber:input.phoneNumber}},create:{shop:prodShop,phoneNumber:input.phoneNumber},update:{}});
+        const msg=await db.whatsAppMessage.create({data:{shop:prodShop,conversationId:conv.id,direction:"OUTBOUND",type:"TEMPLATE",text:input.text,status:attemptNum===1?"FAILED":"SENT",clientRequestId:input.clientRequestId,whatsappMessageId:attemptNum===1?null:"wamid.seq."+attemptNum}});
+        return attemptNum===1
+          ? {pendingMessage:{conversationId:conv.id,messageId:msg.id},whatsappMessageId:null,error:new WhatsAppApiError(429,130429,"Throttle",true)}
+          : {pendingMessage:{conversationId:conv.id,messageId:msg.id},whatsappMessageId:"wamid.seq."+attemptNum,error:null};
+      },
+    };
+    await processDueLiveAutomation(prisma,prodShop,at(10),mockDeps);
+    const step0AfterThrottle=await prisma.automationTestJob.findUniqueOrThrow({where:{shop_workflowId_eventKey_stepIndex:{shop:prodShop,workflowId:liveDraft.id,eventKey:"ABANDONED_CHECKOUT:gid://shopify/Checkout/seq_1",stepIndex:0}}});
+    assert.equal(step0AfterThrottle.status,"QUEUED","Throttled step 0 stays QUEUED for retry");
+    // Now step 1 runs at at(11) while step 0 is waiting for retry at at(130): step 1 must DEFER, not SKIP!
+    await processDueLiveAutomation(prisma,prodShop,at(11),mockDeps);
+    const step1Deferred=await prisma.automationTestJob.findUniqueOrThrow({where:{shop_workflowId_eventKey_stepIndex:{shop:prodShop,workflowId:liveDraft.id,eventKey:"ABANDONED_CHECKOUT:gid://shopify/Checkout/seq_1",stepIndex:1}}});
+    assert.equal(step1Deferred.status,"QUEUED","Step 1 defers while step 0 is still queued for retry");
+    // Fast-forward past retry backoff: step 0 succeeds, then step 1 succeeds!
+    await processDueLiveAutomation(prisma,prodShop,at(200),mockDeps);
+    const step0Sent=await prisma.automationTestJob.findUniqueOrThrow({where:{shop_workflowId_eventKey_stepIndex:{shop:prodShop,workflowId:liveDraft.id,eventKey:"ABANDONED_CHECKOUT:gid://shopify/Checkout/seq_1",stepIndex:0}}});
+    assert.equal(step0Sent.status,"SENT");
+    await processDueLiveAutomation(prisma,prodShop,at(300),mockDeps);
+    const step1Sent=await prisma.automationTestJob.findUniqueOrThrow({where:{shop_workflowId_eventKey_stepIndex:{shop:prodShop,workflowId:liveDraft.id,eventKey:"ABANDONED_CHECKOUT:gid://shopify/Checkout/seq_1",stepIndex:1}}});
+    assert.equal(step1Sent.status,"SENT");
+  } finally {
+    for(const [k,v] of Object.entries(prevEnv)){if(v===undefined)delete process.env[k];else process.env[k]=v;}
+    await prisma.whatsAppMessage.deleteMany({where:{shop:prodShop}});
+    await prisma.whatsAppConversation.deleteMany({where:{shop:prodShop}});
+    await prisma.automationTestJob.deleteMany({where:{shop:prodShop}});
+    await prisma.shopifyAbandonedCheckoutMirror.deleteMany({where:{shop:prodShop}});
+    await prisma.automationWorkflowDraft.deleteMany({where:{shop:prodShop}});
+    await prisma.approvedWhatsAppTemplate.deleteMany({where:{shop:prodShop}});
+    await prisma.whatsAppDeliverySettings.deleteMany({where:{shop:prodShop}});
+  }
+
+  console.log("Passed durable workflow scheduling, event deduplication, pause/resume/delete, split-shipment review dedupe, resumable checkout/retention pagination, fail-closed consent, retry sequencing, and zero-message safety.");
 } finally {
+  await prisma.automationRetentionState.deleteMany({where:{shop}});
+  await prisma.shopifyAbandonedCheckoutSyncState.deleteMany({where:{shop}});
   await prisma.shopifyOrderMirror.deleteMany({where:{shop}});
   await prisma.shopifyCustomerMirror.deleteMany({where:{shop}});
   await prisma.shopifyAbandonedCheckoutMirror.deleteMany({where:{shop}});

@@ -353,6 +353,31 @@ model AutomationTestJob {
   @@index([shop, workflowId, status])
   @@index([shop, customerId, status])
   @@index([shop, checkoutId, status])
+  @@index([shop, createdAt, id])
+}
+
+model ShopifyAbandonedCheckoutSyncState {
+  shop              String    @id
+  cursor            String?
+  windowSince       DateTime?
+  leaseToken        String?
+  leaseExpiresAt    DateTime?
+  consecutiveErrors Int       @default(0)
+  nextAttemptAt     DateTime?
+  lastError         String?
+  lastRunAt         DateTime?
+  lastCompletedAt   DateTime?
+}
+
+model AutomationRetentionState {
+  shop             String
+  workflowId       String
+  mode             String
+  cursorCustomerId String?
+  lastEvaluatedAt  DateTime?
+  lastCompletedAt  DateTime?
+
+  @@id([shop, workflowId, mode])
 }
 
 model ShopifyAbandonedCheckoutMirror {

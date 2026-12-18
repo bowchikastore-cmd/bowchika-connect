@@ -1,9 +1,11 @@
 import type { PrismaClient } from "@prisma/client";
 import { compose, customerValue } from "./composer";
 import {
+  resolveProductLink,
   verifiedAbandonedCheckoutContext,
   verifiedOrderContext,
   type CommerceOrder,
+  type CommerceProductLink,
 } from "./automation-context";
 import { parseConditions } from "./automation-draft";
 import { liveAutomationAllowed, validateLiveWorkflow } from "./automation-test-engine.server";
@@ -25,7 +27,14 @@ query ConnectAutomationOrder($id:ID!){
     currentTotalPriceSet{shopMoney{amount currencyCode}}
     shippingAddress{address1 address2 city province zip country phone}
     customer{id firstName lastName numberOfOrders amountSpent{amount currencyCode} defaultEmailAddress{emailAddress} defaultPhoneNumber{phoneNumber whatsAppMarketingConsent{state updatedAt}}}
-    lineItems(first:20){pageInfo{hasNextPage} nodes{name quantity}}
+    lineItems(first:20){
+      pageInfo{hasNextPage}
+      nodes{
+        name quantity
+        product{id handle onlineStoreUrl}
+        variant{product{id handle onlineStoreUrl}}
+      }
+    }
     fulfillments{id status displayStatus trackingInfo{company number url}}
   }
 }`;
@@ -41,7 +50,14 @@ query ConnectAutomationCustomer($id:ID!){
       nodes{
         id name processedAt createdAt cancelledAt displayFinancialStatus
         currentTotalPriceSet{shopMoney{amount currencyCode}}
-        lineItems(first:20){pageInfo{hasNextPage} nodes{name quantity}}
+        lineItems(first:20){
+          pageInfo{hasNextPage}
+          nodes{
+            name quantity
+            product{id handle onlineStoreUrl}
+            variant{product{id handle onlineStoreUrl}}
+          }
+        }
       }
     }
   }
@@ -54,7 +70,7 @@ query ConnectAutomationRecentOrders($query:String!){
   }
 }`;
 
-type CustomerLookupNode = {
+export type CustomerLookupNode = {
   id: string;
   firstName: string | null;
   lastName: string | null;
@@ -74,12 +90,27 @@ type CustomerLookupNode = {
       cancelledAt: string | null;
       displayFinancialStatus: string | null;
       currentTotalPriceSet: { shopMoney: { amount: string; currencyCode: string } };
-      lineItems: { pageInfo: { hasNextPage: boolean }; nodes: Array<{ name: string; quantity: number }> };
+      lineItems: {
+        pageInfo: { hasNextPage: boolean };
+        nodes: Array<{
+          name: string;
+          quantity: number;
+          product?: CommerceProductLink | null;
+          variant?: { product?: CommerceProductLink | null } | null;
+        }>;
+      };
     }>;
   };
 };
 
-async function readOrder(shop: string, id: string) {
+export type AutomationDeliveryDeps = {
+  readOrder?: (shop: string, id: string) => Promise<CommerceOrder | null>;
+  readCustomer?: (shop: string, id: string) => Promise<CustomerLookupNode | null>;
+  hasLiveOrderSince?: (shop: string, customerId: string | null, phone: string | null, since: Date) => Promise<boolean>;
+  sendMessage?: typeof sendAndPersistWhatsAppMessage;
+};
+
+async function readOrderFromShopify(shop: string, id: string) {
   const { admin } = await unauthenticated.admin(shop);
   const response = await admin.graphql(orderQuery, { variables: { id } });
   const body = (await response.json()) as { data?: { order: CommerceOrder | null }; errors?: unknown[] };
@@ -87,7 +118,7 @@ async function readOrder(shop: string, id: string) {
   return body.data?.order ?? null;
 }
 
-async function readCustomer(shop: string, id: string) {
+async function readCustomerFromShopify(shop: string, id: string) {
   const { admin } = await unauthenticated.admin(shop);
   const response = await admin.graphql(customerQuery, { variables: { id } });
   const body = (await response.json()) as { data?: { customer: CustomerLookupNode | null }; errors?: unknown[] };
@@ -95,7 +126,7 @@ async function readCustomer(shop: string, id: string) {
   return body.data?.customer ?? null;
 }
 
-async function hasLiveOrderSince(shop: string, customerId: string | null, phone: string | null, since: Date) {
+async function hasLiveOrderSinceFromShopify(shop: string, customerId: string | null, phone: string | null, since: Date) {
   const terms: string[] = [`created_at:>='${since.toISOString()}'`];
   if (customerId) {
     const numericId = customerId.split("/").pop();
@@ -119,14 +150,37 @@ async function hasLiveOrderSince(shop: string, customerId: string | null, phone:
 
 const successStates = ["SENT", "DELIVERED", "READ"];
 
-export async function processDueLiveAutomation(db: PrismaClient, shop: string, now = new Date()) {
+export async function runScheduledLiveAutomation(
+  db: PrismaClient,
+  shop: string,
+  options?: { now?: Date; evaluateRetention?: boolean },
+) {
+  const now = options?.now ?? new Date();
   if (!liveAutomationAllowed(shop)) return { processed: 0, dueCount: 0, disabled: true };
   if (!(await getWhatsAppDeliverySettings(db, shop)).master) return { processed: 0, dueCount: 0, disabled: true };
 
-  // Evaluate periodic retention workflows (repeat purchase, win-back, VIP) in bounded batches.
-  await planRetentionJobsForShop(db, shop, "LIVE", now).catch((err) => {
-    console.warn("Retention planning skipped", err instanceof Error ? err.message : "unknown");
-  });
+  if (options?.evaluateRetention) {
+    await planRetentionJobsForShop(db, shop, "LIVE", now).catch((err) => {
+      console.warn("Retention planning skipped", err instanceof Error ? err.message : "unknown");
+    });
+  }
+
+  return processDueLiveAutomation(db, shop, now);
+}
+
+export async function processDueLiveAutomation(
+  db: PrismaClient,
+  shop: string,
+  now = new Date(),
+  deps?: AutomationDeliveryDeps,
+) {
+  if (!liveAutomationAllowed(shop)) return { processed: 0, dueCount: 0, disabled: true };
+  if (!(await getWhatsAppDeliverySettings(db, shop)).master) return { processed: 0, dueCount: 0, disabled: true };
+
+  const readOrder = deps?.readOrder ?? readOrderFromShopify;
+  const readCustomer = deps?.readCustomer ?? readCustomerFromShopify;
+  const hasLiveOrderSince = deps?.hasLiveOrderSince ?? hasLiveOrderSinceFromShopify;
+  const sendMessage = deps?.sendMessage ?? sendAndPersistWhatsAppMessage;
 
   // Interrupted claims are never blindly resent. Reconcile the existing
   // message record, or expose an uncertain result for manual review.
@@ -174,7 +228,7 @@ export async function processDueLiveAutomation(db: PrismaClient, shop: string, n
   const finish = async (
     status: string,
     reason: string,
-    extra?: { messageId?: string; recipientPhone?: string; recipientName?: string | null; nextAttemptAt?: Date | null },
+    extra?: { messageId?: string; recipientPhone?: string; recipientName?: string | null; nextAttemptAt?: Date | null; dueCount?: number },
   ) => {
     await db.automationTestJob.updateMany({
       where: { shop, id: job.id, mode: "LIVE", status: claimed ? "PROCESSING" : "QUEUED" },
@@ -188,7 +242,7 @@ export async function processDueLiveAutomation(db: PrismaClient, shop: string, n
         ...(extra?.recipientName !== undefined ? { recipientName: extra.recipientName } : {}),
       },
     });
-    return { processed: 1, dueCount: 1 };
+    return { processed: 1, dueCount: extra?.dueCount ?? 1 };
   };
 
   if (now.getTime() - job.dueAt.getTime() > 48 * 3600_000) return finish("SKIPPED", "Stale event; not sent");
@@ -216,13 +270,28 @@ export async function processDueLiveAutomation(db: PrismaClient, shop: string, n
   const template = templates.find((t) => t.id === job.templateId);
   if (!step || step.templateId !== job.templateId || !template) return finish("SKIPPED", "Template mapping changed");
 
-  // Later steps must not send after a prior failed/skipped/unresolved step.
+  // Later steps defer while a prior step is still queued/processing/retrying,
+  // and skip only after a prior step reaches a non-sent terminal state.
   if (job.stepIndex > 0) {
     const prior = await db.automationTestJob.findFirst({
       where: { shop, mode: "LIVE", workflowId: job.workflowId, eventKey: job.eventKey, stepIndex: job.stepIndex - 1 },
-      select: { status: true },
+      select: { status: true, nextAttemptAt: true, messageId: true },
     });
-    if (!prior || prior.status !== "SENT") return finish("SKIPPED", "Previous step was not accepted");
+    if (!prior) return finish("SKIPPED", "Previous step record missing");
+    if (prior.status === "QUEUED" || prior.status === "PROCESSING") {
+      const deferUntil = new Date(Math.max(now.getTime() + 60_000, prior.nextAttemptAt?.getTime() ?? 0));
+      return finish("QUEUED", "Waiting for previous step to complete", { nextAttemptAt: deferUntil, dueCount: 0 });
+    }
+    if (prior.status !== "SENT") return finish("SKIPPED", "Previous step was not accepted");
+    if (prior.messageId) {
+      const priorMessage = await db.whatsAppMessage.findUnique({
+        where: { id: prior.messageId },
+        select: { status: true },
+      });
+      if (priorMessage?.status === "FAILED") {
+        return finish("SKIPPED", "Previous step failed delivery");
+      }
+    }
   }
 
   let phone = "";
@@ -252,15 +321,22 @@ export async function processDueLiveAutomation(db: PrismaClient, shop: string, n
     });
     if (mirrorOrder) return finish("CANCELLED", "Customer completed purchase");
 
-    const liveCustomer = checkout.customerId ? await readCustomer(shop, checkout.customerId) : null;
-    const mirrorCustomer = checkout.customerId
-      ? await db.shopifyCustomerMirror.findUnique({ where: { shop_id: { shop, id: checkout.customerId } } })
-      : null;
-    const livePhone = liveCustomer?.defaultPhoneNumber?.phoneNumber ?? checkout.customerPhone ?? "";
-    const consentState = liveCustomer?.defaultPhoneNumber?.whatsAppMarketingConsent?.state
-      ?? (mirrorCustomer?.whatsappOptIn ? mirrorCustomer.whatsappConsentState : "NEVER_SUBSCRIBED");
+    // Fail closed: require live Shopify Customer verification for consent and phone.
+    // Never fall back to stale mirror consent or unverified checkout phone.
+    if (!checkout.customerId) {
+      return finish("SKIPPED", "Abandoned checkout lacks a verified Shopify customer record");
+    }
+    const liveCustomer = await readCustomer(shop, checkout.customerId);
+    const livePhone = normalizeE164Phone(liveCustomer?.defaultPhoneNumber?.phoneNumber ?? "");
+    const liveConsent = liveCustomer?.defaultPhoneNumber?.whatsAppMarketingConsent?.state ?? "NEVER_SUBSCRIBED";
+    if (!liveCustomer || !livePhone || liveConsent !== "SUBSCRIBED") {
+      return finish("SKIPPED", "Current Shopify customer or WhatsApp consent not eligible", {
+        recipientPhone: livePhone ?? undefined,
+        recipientName,
+      });
+    }
 
-    if (await hasLiveOrderSince(shop, checkout.customerId, normalizeE164Phone(livePhone), checkout.abandonedAt)) {
+    if (await hasLiveOrderSince(shop, checkout.customerId, livePhone, checkout.abandonedAt)) {
       return finish("CANCELLED", "Customer completed purchase in Shopify");
     }
 
@@ -268,21 +344,27 @@ export async function processDueLiveAutomation(db: PrismaClient, shop: string, n
       completedAt: checkout.completedAt,
       abandonedCheckoutUrl: checkout.abandonedCheckoutUrl,
       checkoutToken: checkout.checkoutToken,
+      checkoutPhone: checkout.customerPhone,
       totalPrice: checkout.totalPrice,
       currencyCode: checkout.currencyCode,
       lineItemsJson: checkout.lineItemsJson,
-      consentState,
+      consentState: liveConsent,
       customer: {
-        firstName: liveCustomer?.firstName ?? mirrorCustomer?.firstName ?? checkout.customerName?.split(" ")[0] ?? null,
-        lastName: liveCustomer?.lastName ?? mirrorCustomer?.lastName ?? null,
-        email: liveCustomer?.defaultEmailAddress?.emailAddress ?? mirrorCustomer?.email ?? checkout.customerEmail ?? null,
+        firstName: liveCustomer.firstName,
+        lastName: liveCustomer.lastName,
+        email: liveCustomer.defaultEmailAddress?.emailAddress ?? checkout.customerEmail ?? null,
         phone: livePhone,
-        numberOfOrders: liveCustomer?.numberOfOrders ?? mirrorCustomer?.numberOfOrders ?? 0,
-        amountSpent: liveCustomer?.amountSpent?.amount ?? mirrorCustomer?.amountSpent ?? 0,
-        currencyCode: liveCustomer?.amountSpent?.currencyCode ?? mirrorCustomer?.currencyCode ?? checkout.currencyCode,
+        numberOfOrders: liveCustomer.numberOfOrders,
+        amountSpent: liveCustomer.amountSpent.amount,
+        currencyCode: liveCustomer.amountSpent.currencyCode,
       },
     });
-    if (!checkoutContext) return finish("SKIPPED", "Checkout ineligible or WhatsApp marketing consent missing", { recipientPhone: normalizeE164Phone(livePhone) ?? undefined, recipientName });
+    if (!checkoutContext) {
+      return finish("SKIPPED", "Checkout phone mismatch or ineligible checkout", {
+        recipientPhone: livePhone,
+        recipientName,
+      });
+    }
     phone = checkoutContext.phone;
     customerObj = checkoutContext.customer;
     values = checkoutContext.values;
@@ -302,6 +384,7 @@ export async function processDueLiveAutomation(db: PrismaClient, shop: string, n
     phone = livePhone;
     recipientName = [liveCustomer.firstName, liveCustomer.lastName].filter(Boolean).join(" ") || recipientName;
     const latestTotal = latest?.currentTotalPriceSet?.shopMoney;
+    const productLink = resolveProductLink(latest?.lineItems.nodes);
     customerObj = {
       firstName: liveCustomer.firstName,
       lastName: liveCustomer.lastName,
@@ -327,6 +410,8 @@ export async function processDueLiveAutomation(db: PrismaClient, shop: string, n
           "order.total": Number.isFinite(Number(latestTotal?.amount)) ? Number(latestTotal?.amount).toFixed(2) : "",
           "order.currency": latestTotal?.currencyCode ?? "INR",
           "order.shippingAddress": "",
+          "product.url": productLink.url,
+          "product.handle": productLink.handle,
         }
       : {};
     currencyCode = latestTotal?.currencyCode ?? liveCustomer.amountSpent.currencyCode ?? "INR";
@@ -338,7 +423,7 @@ export async function processDueLiveAutomation(db: PrismaClient, shop: string, n
           requirePaid: valid.conditions.requirePaid,
         })
       : null;
-    if (!context) return finish("SKIPPED", "Current order or WhatsApp consent not eligible");
+    if (!context) return finish("SKIPPED", "Current order, fulfillment status, or WhatsApp consent not eligible");
     phone = context.phone;
     customerObj = context.customer;
     values = context.values;
@@ -401,7 +486,7 @@ export async function processDueLiveAutomation(db: PrismaClient, shop: string, n
     }
 
     const clientRequestId = "automation:" + job.id + (nextAttempts > 1 ? ":attempt-" + nextAttempts : "");
-    const sent = await sendAndPersistWhatsAppMessage(
+    const sent = await sendMessage(
       db,
       config,
       buildWhatsAppTemplatePayload(phone, template.name, template.language, composed.components),

@@ -39,9 +39,12 @@ console.log("Scheduler incremental sync is separately gated and never invokes th
 const before=sent.length;await enqueueScheduled({...env,BOWCHIKA_SYNC_ENABLED:"true"},syncTime,false);assert.equal(sent.length,before+1);assert.equal(sent.at(-1).kind,"sync");
 
 const automationEnv={...live,BOWCHIKA_AUTOMATIONS_ENABLED:"true"};
-await enqueueScheduled(automationEnv,now);const autoJob=sent.at(-1);assert.equal(autoJob.kind,"automation");let autoRuns=0;
-await consumeScheduled(automationEnv,[message(autoJob)],run,()=>{},now,undefined,undefined,async()=>{autoRuns++;return{processed:1,dueCount:0}});assert.equal(autoRuns,1);assert.equal(runs,1);
-await consumeScheduled({...automationEnv,WHATSAPP_EMERGENCY_STOP:"true"},[message(autoJob)],run,()=>{},now,undefined,undefined,async()=>{autoRuns++;return{processed:1,dueCount:0}});assert.equal(autoRuns,1);
+await enqueueScheduled(automationEnv,now);const autoJob=sent.at(-1);assert.equal(autoJob.kind,"automation");let autoRuns=0;let hopsSeen=[];
+await consumeScheduled(automationEnv,[message(autoJob)],run,()=>{},now,undefined,undefined,async(job)=>{autoRuns++;hopsSeen.push(job.hop);return{processed:1,dueCount:1}});
+assert.equal(autoRuns,1);assert.equal(hopsSeen[0],0);assert.equal(sent.at(-1).hop,1);
+await consumeScheduled(automationEnv,[message(sent.at(-1))],run,()=>{},now,undefined,undefined,async(job)=>{autoRuns++;hopsSeen.push(job.hop);return{processed:1,dueCount:0}});
+assert.equal(autoRuns,2);assert.equal(hopsSeen[1],1);assert.equal(runs,1);
+await consumeScheduled({...automationEnv,WHATSAPP_EMERGENCY_STOP:"true"},[message(autoJob)],run,()=>{},now,undefined,undefined,async()=>{autoRuns++;return{processed:1,dueCount:0}});assert.equal(autoRuns,2);
 
 const testEnv={...env,BOWCHIKA_AUTOMATION_TEST_ENABLED:"true"};const n=sent.length;await enqueueScheduled(testEnv,now,false);assert.equal(sent.length,n+1);const testJob=sent.at(-1);assert.equal(testJob.kind,"automation-test");let testRuns=0;
 await consumeScheduled(testEnv,[message(testJob)],run,()=>{},now,undefined,undefined,undefined,async()=>{testRuns++;return{processed:1,dueCount:0}});assert.equal(testRuns,1);assert.equal(runs,1);

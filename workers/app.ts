@@ -12,7 +12,7 @@ const runtime = serverBuild.entry.module as ServerBuild["entry"]["module"] & {
   recordDevSchedulerProbe: typeof recordDevSchedulerProbe;
   verifyProductionDatabase: typeof verifyProductionDatabase;
   runScheduledShopifySync: (shop:string)=>Promise<{processed:number;dueCount:number;disabled?:boolean}>;
-  runScheduledLiveAutomation: (shop:string)=>Promise<{processed:number;dueCount:number;disabled?:boolean}>;
+  runScheduledLiveAutomation: (shop:string,options?:{evaluateRetention?:boolean})=>Promise<{processed:number;dueCount:number;disabled?:boolean}>;
 };
 
 type Bindings = SchedulerEnv & { OWNER_FEED?: { connectionString: string }; WHATSAPP_TEST_SENDING_ENABLED?:string; WHATSAPP_CAMPAIGN_SENDING_ENABLED?:string; WHATSAPP_INBOX_SENDING_ENABLED?:string; HYPERDRIVE?: { connectionString: string }; SHOPIFY_APP_URL?:string; BOWCHIKA_DEV_SHOP?:string; BOWCHIKA_DEV_PROBE_UNTIL?:string; BOWCHIKA_DEV_RELEASE?:string; BOWCHIKA_PROD_SHOP?:string; BOWCHIKA_PROD_RELEASE?:string; BOWCHIKA_PROD_PREFLIGHT_UNTIL?:string; SHOPIFY_API_SECRET?:string; META_APP_SECRET?:string; WHATSAPP_ACCESS_TOKEN?:string; WHATSAPP_WEBHOOK_VERIFY_TOKEN?:string };
@@ -113,9 +113,9 @@ export default {
     },async()=>{
       if(!isProduction(env)||!credentialsReady(env)||!env.HYPERDRIVE||!env.BOWCHIKA_PROD_SHOP)throw new Error("Unsafe scheduled sync environment");
       return runtime.withRequestPrisma(env.HYPERDRIVE.connectionString,()=>runtime.runScheduledShopifySync(env.BOWCHIKA_PROD_SHOP!));
-    },async()=>{
+    },async(job)=>{
       if(!isProduction(env)||!credentialsReady(env)||!env.HYPERDRIVE||!env.BOWCHIKA_PROD_SHOP||env.BOWCHIKA_AUTOMATIONS_ENABLED!=="true")throw new Error("Unsafe live automation environment");
-      return runtime.withRequestPrisma(env.HYPERDRIVE.connectionString,()=>runtime.runScheduledLiveAutomation(env.BOWCHIKA_PROD_SHOP!));
+      return runtime.withRequestPrisma(env.HYPERDRIVE.connectionString,()=>runtime.runScheduledLiveAutomation(env.BOWCHIKA_PROD_SHOP!,{evaluateRetention:job.hop===0}));
     });
   },
 };

@@ -74,6 +74,7 @@ function eventKey(receipt: Receipt, trigger: string) {
     "ORDER_CANCELLED",
     "MISSING_CUSTOMER_EMAIL",
     "FIRST_PURCHASE",
+    "PRODUCT_REVIEW_REQUEST",
   ].includes(trigger);
   const subject = orderEvent ? receipt.orderId : receipt.fulfillmentId;
   return subject ? trigger + ":" + subject : null;

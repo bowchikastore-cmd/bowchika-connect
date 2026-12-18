@@ -94,6 +94,8 @@ export const sampleValues = {
   "checkout.currency":"INR",
   "checkout.recoveryUrl":"https://bowchika.in/checkouts/cn/example",
   "checkout.recoveryToken":"example-checkout-token",
+  "product.url":"https://bowchika.in/products/gaming-t-shirt",
+  "product.handle":"gaming-t-shirt",
   "product.imageUrl":"https://example.com/product.jpg",
 } as const;
 export type VariableSource=keyof typeof sampleValues;
@@ -107,10 +109,12 @@ export const variablesFor=(components:string)=>{
 const record=(v:unknown):v is Record<string,unknown>=>typeof v==="object"&&v!==null&&!Array.isArray(v);
 export function allowedSources(key:string,trigger:string):VariableSource[]{
   if(key==="image")return ["product.imageUrl"];
-  // URL suffixes must be values like AWB or checkout token, not arbitrary external URLs.
+  // URL suffixes must be values like AWB, product handle, or checkout token, not arbitrary URLs.
   if(key.startsWith("button.")){
     if(trigger==="ABANDONED_CHECKOUT")return ["checkout.recoveryToken","custom"];
+    if(trigger==="PRODUCT_REVIEW_REQUEST")return ["product.handle","order.number"];
     if(SHIPMENT_TRIGGERS.has(trigger))return ["shipment.trackingNumber","order.number"];
+    if(["REPEAT_PURCHASE","WIN_BACK","VIP_APPRECIATION"].includes(trigger))return ["order.number","product.handle"];
     return ["order.number"];
   }
   return (Object.keys(sampleValues) as VariableSource[]).filter(v=>{
@@ -118,6 +122,7 @@ export function allowedSources(key:string,trigger:string):VariableSource[]{
     if(v.startsWith("shipment.")&&!SHIPMENT_TRIGGERS.has(trigger))return false;
     if(v.startsWith("checkout.")&&trigger!=="ABANDONED_CHECKOUT")return false;
     if(v.startsWith("order.")&&trigger==="ABANDONED_CHECKOUT")return false;
+    if((v==="product.url"||v==="product.handle")&&trigger==="ABANDONED_CHECKOUT")return false;
     return true;
   });
 }
@@ -175,7 +180,7 @@ export const automationPresets: Array<{
   { key: "missing-email", name: "Missing customer email request", trigger: "MISSING_CUSTOMER_EMAIL", delays: [60] },
   { key: "abandoned-checkout-3", name: "Abandoned checkout recovery (3 steps)", trigger: "ABANDONED_CHECKOUT", delays: [1800, 21600, 64800] },
   { key: "first-purchase", name: "First purchase thank-you", trigger: "FIRST_PURCHASE", delays: [300] },
-  { key: "review-request", name: "Product review & photo request", trigger: "PRODUCT_REVIEW_REQUEST", delays: [259200] },
+  { key: "review-request", name: "Product review & photo request", trigger: "PRODUCT_REVIEW_REQUEST", delays: [604800] },
   { key: "repeat-purchase", name: "Repeat purchase recommendations", trigger: "REPEAT_PURCHASE", delays: [0], conditions: { repeatDays: 30 } },
   { key: "win-back", name: "Win-back campaign", trigger: "WIN_BACK", delays: [0], conditions: { winbackDays: 60 } },
   { key: "vip-appreciation", name: "VIP customer appreciation", trigger: "VIP_APPRECIATION", delays: [0], conditions: { vipMinOrders: 3, vipMinSpend: 5000 } },

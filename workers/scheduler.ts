@@ -28,7 +28,7 @@ export async function enqueueScheduled(env:SchedulerEnv,scheduledAt:number,probe
   if(env.BOWCHIKA_AUTOMATIONS_ENABLED==="true"&&dispatchAllowed(env))await env.BOWCHIKA_JOB_QUEUE.send({v:1,kind:"automation",scheduledAt,hop:0});
   if(env.BOWCHIKA_SYNC_ENABLED==="true"&&["probe","dispatch"].includes(env.BOWCHIKA_SCHEDULER_MODE??"")&&new Date(scheduledAt).getUTCMinutes()%5===0)await env.BOWCHIKA_JOB_QUEUE.send({v:1,kind:"sync",scheduledAt,hop:0});
 }
-export async function consumeScheduled(env:SchedulerEnv,messages:JobMessage[],run:()=>Promise<RunResult>,log:(event:object)=>void,now=Date.now(),verifyProbe?:(job:SchedulerJob)=>Promise<void>,runSync?:()=>Promise<RunResult>,runAutomation?:()=>Promise<RunResult>,runAutomationTest?:()=>Promise<RunResult>){
+export async function consumeScheduled(env:SchedulerEnv,messages:JobMessage[],run:()=>Promise<RunResult>,log:(event:object)=>void,now=Date.now(),verifyProbe?:(job:SchedulerJob)=>Promise<void>,runSync?:()=>Promise<RunResult>,runAutomation?:(job:SchedulerJob)=>Promise<RunResult>,runAutomationTest?:()=>Promise<RunResult>){
   for(const message of messages){
     const j=message.body;
     if(!valid(j)||j.scheduledAt>now+60_000||now-j.scheduledAt>30*60_000){message.ack();continue;}
@@ -49,7 +49,7 @@ export async function consumeScheduled(env:SchedulerEnv,messages:JobMessage[],ru
     }
     if(j.kind==="automation"){
       if(env.BOWCHIKA_AUTOMATIONS_ENABLED!=="true"||!dispatchAllowed(env)||!runAutomation){message.ack();continue;}
-      try{const result=await runAutomation();log({event:"connect.scheduler.automation",processed:result.processed,dueCount:result.dueCount});
+      try{const result=await runAutomation(j);log({event:"connect.scheduler.automation",processed:result.processed,dueCount:result.dueCount});
         if(!result.disabled&&result.processed>0&&result.dueCount>0&&j.hop<6&&env.BOWCHIKA_JOB_QUEUE)await env.BOWCHIKA_JOB_QUEUE.send({...j,hop:j.hop+1});message.ack();
       }catch{log({event:"connect.scheduler.automation.error"});message.retry({delaySeconds:60});}continue;
     }

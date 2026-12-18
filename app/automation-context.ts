@@ -11,12 +11,18 @@ export type CommerceFulfillment = {
   }>;
 };
 
+export type CommerceProductLink = {
+  id?: string;
+  handle: string | null;
+  onlineStoreUrl: string | null;
+};
+
 export type CommerceOrder={
   id:string;name:string;email?:string|null;cancelledAt:string|null;displayFinancialStatus:string;phone:string|null;
   currentTotalPriceSet:{shopMoney:{amount:string;currencyCode:string}};
   shippingAddress:{address1:string|null;address2:string|null;city:string|null;province:string|null;zip:string|null;country:string|null;phone:string|null}|null;
   customer:{id:string;firstName:string|null;lastName:string|null;numberOfOrders:string|number;amountSpent:{amount:string;currencyCode:string};defaultEmailAddress:{emailAddress:string}|null;defaultPhoneNumber:{phoneNumber:string;whatsAppMarketingConsent:{state:string;updatedAt:string|null}|null}|null}|null;
-  lineItems:{pageInfo:{hasNextPage:boolean};nodes:{name:string;quantity:number}[]};
+  lineItems:{pageInfo:{hasNextPage:boolean};nodes:{name:string;quantity:number;product?:CommerceProductLink|null;variant?:{product?:CommerceProductLink|null}|null}[]};
   fulfillments?: CommerceFulfillment[];
 };
 
@@ -48,13 +54,74 @@ const SHIPMENT_TRIGGER_SET = new Set([
   "PRODUCT_REVIEW_REQUEST",
 ]);
 
-function selectFulfillment(fulfillments: CommerceFulfillment[] | undefined, fulfillmentId?: string | null) {
+function isCancelledFulfillment(f: CommerceFulfillment) {
+  const status = f.status?.toUpperCase() ?? "";
+  const display = f.displayStatus?.toUpperCase() ?? "";
+  return status === "CANCELLED" || status === "CANCELED" || status === "ERROR" || display === "CANCELED" || display === "LABEL_VOIDED";
+}
+
+function selectFulfillment(
+  fulfillments: CommerceFulfillment[] | undefined,
+  trigger: string,
+  fulfillmentId?: string | null,
+) {
   if (!fulfillments?.length) return null;
-  const active = fulfillments.filter((f) => f.status?.toUpperCase() !== "CANCELLED" && f.displayStatus?.toUpperCase() !== "CANCELED");
+  const active = fulfillments.filter((f) => !isCancelledFulfillment(f));
+  if (trigger === "PRODUCT_REVIEW_REQUEST") {
+    // Product review is order-level after confirmed delivery; allow any active delivered fulfillment.
+    if (fulfillmentId) {
+      const exact = active.find((f) => f.id === fulfillmentId && f.displayStatus?.toUpperCase() === "DELIVERED");
+      if (exact) return exact;
+    }
+    return active.find((f) => f.displayStatus?.toUpperCase() === "DELIVERED") ?? null;
+  }
   if (fulfillmentId) {
     return active.find((f) => f.id === fulfillmentId) ?? null;
   }
   return active.find((f) => f.trackingInfo.some((t) => Boolean(t.number))) ?? active[0] ?? null;
+}
+
+function isFulfillmentStatusCurrent(trigger: string, fulfillment: CommerceFulfillment): boolean {
+  const display = fulfillment.displayStatus?.toUpperCase() ?? "";
+  if (trigger === "DELIVERED" || trigger === "PRODUCT_REVIEW_REQUEST") {
+    return display === "DELIVERED";
+  }
+  if (display === "DELIVERED") {
+    // Never dispatch obsolete pre-delivery or failed-attempt notifications after delivery.
+    return false;
+  }
+  if (["FAILURE", "NOT_DELIVERED"].includes(display) && trigger !== "DELIVERY_ATTEMPT_FAILED") {
+    return false;
+  }
+  if (trigger === "TRACKING_ASSIGNED") {
+    return fulfillment.trackingInfo.some((t) => Boolean(t.number?.trim()));
+  }
+  if (trigger === "OUT_FOR_DELIVERY") {
+    return !["ATTEMPTED_DELIVERY", "FAILURE", "NOT_DELIVERED"].includes(display);
+  }
+  return true;
+}
+
+export function resolveProductLink(
+  nodes: CommerceOrder["lineItems"]["nodes"] | undefined,
+): { url: string; handle: string } {
+  if (!nodes?.length) return { url: "", handle: "" };
+  for (const node of nodes) {
+    const product = node.product ?? node.variant?.product;
+    if (!product) continue;
+    const handle = product.handle?.trim() ?? "";
+    let url = "";
+    if (product.onlineStoreUrl) {
+      try {
+        const parsed = new URL(product.onlineStoreUrl);
+        if (parsed.protocol === "https:") url = parsed.toString();
+      } catch {
+        url = "";
+      }
+    }
+    if (url || handle) return { url, handle };
+  }
+  return { url: "", handle: "" };
 }
 
 export function verifiedOrderContext(
@@ -81,20 +148,14 @@ export function verifiedOrderContext(
   if(orderPhone&&orderPhone!==phone)return null;
 
   const fulfillment = SHIPMENT_TRIGGER_SET.has(trigger)
-    ? selectFulfillment(order.fulfillments, options?.fulfillmentId)
+    ? selectFulfillment(order.fulfillments, trigger, options?.fulfillmentId)
     : null;
   if (SHIPMENT_TRIGGER_SET.has(trigger) && order.fulfillments !== undefined) {
-    if (!fulfillment) return null;
-    if (trigger === "TRACKING_ASSIGNED" && !fulfillment.trackingInfo.some((t) => Boolean(t.number?.trim()))) {
-      return null;
-    }
-    if ((trigger === "DELIVERED" || trigger === "PRODUCT_REVIEW_REQUEST") &&
-        fulfillment.displayStatus?.toUpperCase() !== "DELIVERED") {
-      return null;
-    }
+    if (!fulfillment || !isFulfillmentStatusCurrent(trigger, fulfillment)) return null;
   }
   const tracking = fulfillment?.trackingInfo.find((t) => Boolean(t.number?.trim())) ?? fulfillment?.trackingInfo[0];
   const displayStatusKey = fulfillment?.displayStatus?.toUpperCase() ?? "";
+  const productLink = resolveProductLink(order.lineItems.nodes);
 
   const total=order.currentTotalPriceSet.shopMoney;
   const address=order.shippingAddress;
@@ -109,6 +170,8 @@ export function verifiedOrderContext(
     "shipment.carrier":tracking?.company?.trim()??"",
     "shipment.trackingUrl":tracking?.url?.trim()??"",
     "shipment.status":SHIPMENT_STATUS_LABELS[displayStatusKey]??(displayStatusKey?displayStatusKey.replaceAll("_"," ").toLowerCase():""),
+    "product.url":productLink.url,
+    "product.handle":productLink.handle,
   };
   return {phone,values,customer};
 }
@@ -140,6 +203,7 @@ export function verifiedAbandonedCheckoutContext(input: {
   completedAt: Date | null;
   abandonedCheckoutUrl: string | null;
   checkoutToken: string | null;
+  checkoutPhone?: string | null;
   totalPrice: number;
   currencyCode: string;
   lineItemsJson: string;
@@ -149,6 +213,8 @@ export function verifiedAbandonedCheckoutContext(input: {
   if (input.completedAt) return null;
   const phone = normalizeE164Phone(input.customer.phone ?? "");
   if (!phone || input.consentState !== "SUBSCRIBED") return null;
+  const expectedPhone = normalizeE164Phone(input.checkoutPhone ?? "");
+  if (expectedPhone && expectedPhone !== phone) return null;
   let items: Array<{ title?: string; name?: string; quantity?: number }> = [];
   try {
     const parsed = JSON.parse(input.lineItemsJson || "[]");

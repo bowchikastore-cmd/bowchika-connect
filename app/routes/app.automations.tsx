@@ -64,11 +64,20 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const filterMode = (url.searchParams.get("mode") ?? "").trim().toUpperCase();
   const search = (url.searchParams.get("q") ?? "").trim().slice(0, 100);
   const categoryFilter = (url.searchParams.get("category") ?? "").trim().toUpperCase();
+  const beforeRaw = url.searchParams.get("before") ?? "";
+  const beforeId = (url.searchParams.get("beforeId") ?? "").slice(0, 128);
+  const before = beforeRaw ? new Date(beforeRaw) : null;
+  const cursor = before && Number.isFinite(before.getTime()) && beforeId ? before : null;
+  const pageSize = 25;
+  const textMatch = {
+    contains: search,
+    ...(process.env.DATABASE_URL?.startsWith("postgres") ? { mode: "insensitive" as const } : {}),
+  };
 
   const testAllowed = devAutomationTestAllowed(session.shop);
   const liveAllowed = liveAutomationAllowed(session.shop);
 
-  const [templates, drafts, selected, receipts, abandonedCheckouts, allJobsForStats, filteredJobs] = await Promise.all([
+  const [templates, drafts, selected, receipts, abandonedCheckouts, jobStatusGroups, sentDeliveryGroups, rawFilteredJobs] = await Promise.all([
     prisma.approvedWhatsAppTemplate.findMany({ where: { shop: session.shop }, orderBy: { name: "asc" }, select }),
     prisma.automationWorkflowDraft.findMany({
       where: { shop: session.shop },
@@ -119,32 +128,41 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         abandonedAt: true,
       },
     }),
-    prisma.automationTestJob.findMany({
+    prisma.automationTestJob.groupBy({
+      by: ["workflowId", "status"],
       where: { shop: session.shop },
-      select: { workflowId: true, status: true, messageId: true },
-      orderBy: { createdAt: "desc" },
-      take: 2000,
+      _count: { _all: true },
     }),
+    prisma.$queryRaw<Array<{ workflowId: string; msgStatus: string; n: number | bigint }>>`
+      SELECT j."workflowId" AS "workflowId", m."status" AS "msgStatus", COUNT(*) AS n
+      FROM "AutomationTestJob" j
+      JOIN "WhatsAppMessage" m ON m."id" = j."messageId" AND m."shop" = j."shop"
+      WHERE j."shop" = ${session.shop} AND j."status" = 'SENT' AND j."messageId" IS NOT NULL
+      GROUP BY j."workflowId", m."status"
+    `,
     prisma.automationTestJob.findMany({
       where: {
         shop: session.shop,
         ...(filterWorkflowId ? { workflowId: filterWorkflowId } : {}),
         ...(filterStatus ? { status: filterStatus } : {}),
         ...(filterMode === "LIVE" || filterMode === "TEST" ? { mode: filterMode } : {}),
-        ...(search
-          ? {
-              OR: [
-                { workflowName: { contains: search } },
-                { recipientPhone: { contains: search } },
-                { recipientName: { contains: search } },
-                { orderId: { contains: search } },
-                { templateName: { contains: search } },
-              ],
-            }
-          : {}),
+        AND: [
+          ...(cursor ? [{ OR: [{ createdAt: { lt: cursor } }, { createdAt: cursor, id: { lt: beforeId } }] }] : []),
+          ...(search
+            ? [{
+                OR: [
+                  { workflowName: textMatch },
+                  { recipientPhone: textMatch },
+                  { recipientName: textMatch },
+                  { orderId: textMatch },
+                  { templateName: textMatch },
+                ],
+              }]
+            : []),
+        ],
       },
-      orderBy: { createdAt: "desc" },
-      take: 100,
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: pageSize + 1,
       select: {
         id: true,
         mode: true,
@@ -169,7 +187,26 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     }),
   ]);
 
-  const msgIds = [...new Set([...allJobsForStats, ...filteredJobs].map((j) => j.messageId).filter((v): v is string => Boolean(v)))];
+  const hasMoreJobs = rawFilteredJobs.length > pageSize;
+  const filteredJobs = rawFilteredJobs.slice(0, pageSize);
+  const lastJob = filteredJobs[filteredJobs.length - 1];
+  const baseLogParams = new URLSearchParams({
+    tab: "logs",
+    ...(filterWorkflowId ? { workflowId: filterWorkflowId } : {}),
+    ...(filterStatus ? { status: filterStatus } : {}),
+    ...(filterMode ? { mode: filterMode } : {}),
+    ...(search ? { q: search } : {}),
+  });
+  const latestLogsUrl = "/app/automations?" + baseLogParams.toString();
+  let nextLogsUrl: string | null = null;
+  if (hasMoreJobs && lastJob) {
+    const nextParams = new URLSearchParams(baseLogParams);
+    nextParams.set("before", lastJob.createdAt.toISOString());
+    nextParams.set("beforeId", lastJob.id);
+    nextLogsUrl = "/app/automations?" + nextParams.toString();
+  }
+
+  const msgIds = [...new Set(filteredJobs.map((j) => j.messageId).filter((v): v is string => Boolean(v)))];
   const messages = msgIds.length
     ? await prisma.whatsAppMessage.findMany({
         where: { shop: session.shop, id: { in: msgIds } },
@@ -181,31 +218,41 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const statsByWorkflow: Record<string, WorkflowStat> = {};
   const globalStats = emptyStat();
 
-  for (const j of allJobsForStats) {
-    const stat = (statsByWorkflow[j.workflowId] ??= emptyStat());
-    const msgStatus = j.messageId ? msgMap.get(j.messageId)?.status : undefined;
-    if (j.status === "QUEUED" || j.status === "PROCESSING") {
-      stat.queued++;
-      globalStats.queued++;
-    } else if (j.status === "SIMULATED") {
-      stat.simulated++;
-      globalStats.simulated++;
-    } else if (j.status === "SKIPPED" || j.status === "CANCELLED") {
-      stat.skipped++;
-      globalStats.skipped++;
-    } else if (j.status === "FAILED" || j.status === "NEEDS_REVIEW" || msgStatus === "FAILED") {
-      stat.failed++;
-      globalStats.failed++;
-    } else if (j.status === "SENT") {
-      stat.sent++;
-      globalStats.sent++;
-      if (msgStatus === "DELIVERED" || msgStatus === "READ") {
-        stat.delivered++;
-        globalStats.delivered++;
-      }
-      if (msgStatus === "READ") {
-        stat.read++;
-        globalStats.read++;
+  for (const row of jobStatusGroups) {
+    const n = row._count._all;
+    const stat = (statsByWorkflow[row.workflowId] ??= emptyStat());
+    if (row.status === "QUEUED" || row.status === "PROCESSING") {
+      stat.queued += n;
+      globalStats.queued += n;
+    } else if (row.status === "SIMULATED") {
+      stat.simulated += n;
+      globalStats.simulated += n;
+    } else if (row.status === "SKIPPED" || row.status === "CANCELLED") {
+      stat.skipped += n;
+      globalStats.skipped += n;
+    } else if (row.status === "FAILED" || row.status === "NEEDS_REVIEW") {
+      stat.failed += n;
+      globalStats.failed += n;
+    } else if (row.status === "SENT") {
+      stat.sent += n;
+      globalStats.sent += n;
+    }
+  }
+
+  for (const row of sentDeliveryGroups) {
+    const n = Number(row.n);
+    const stat = (statsByWorkflow[row.workflowId] ??= emptyStat());
+    if (row.msgStatus === "FAILED") {
+      stat.sent = Math.max(0, stat.sent - n);
+      globalStats.sent = Math.max(0, globalStats.sent - n);
+      stat.failed += n;
+      globalStats.failed += n;
+    } else if (row.msgStatus === "DELIVERED" || row.msgStatus === "READ") {
+      stat.delivered += n;
+      globalStats.delivered += n;
+      if (row.msgStatus === "READ") {
+        stat.read += n;
+        globalStats.read += n;
       }
     }
   }
@@ -245,6 +292,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       q: search,
       category: categoryFilter,
     },
+    olderJobsPage: Boolean(cursor),
+    latestLogsUrl,
+    nextLogsUrl,
     testAllowed,
     liveAllowed,
     testWindowOpen,
@@ -271,13 +321,14 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         ? "TEST"
         : null;
     try {
-      const res = await syncAbandonedCheckoutsBatch(prisma, session.shop, admin, { mode });
+      const res = await syncAbandonedCheckoutsBatch(prisma, session.shop, admin, { mode, force: true, maxPages: 4 });
       if (res.error) return Response.json({ error: res.error }, { status: res.accessDenied ? 403 : 502 });
       const restrictionNote = res.restrictedRecoveryUrl
         ? " Note: Shopify omitted abandonedCheckoutUrl because Level 2 Protected Customer Data access for all 4 customer fields is not enabled."
         : "";
+      const moreNote = res.hasMore ? " Additional pages remain and will continue in the background." : "";
       return Response.json({
-        success: `Synced ${res.synced} Shopify abandoned checkout(s); ${res.planned} step(s) scheduled.${restrictionNote}`,
+        success: `Synced ${res.synced} Shopify abandoned checkout(s); ${res.planned} step(s) scheduled.${moreNote}${restrictionNote}`,
       });
     } catch {
       return Response.json({ error: "Unable to query Shopify abandonedCheckouts." }, { status: 502 });
@@ -383,6 +434,8 @@ const labels: Record<string, string> = {
   "checkout.currency": "Cart currency",
   "checkout.recoveryUrl": "Shopify checkout URL",
   "checkout.recoveryToken": "Checkout recovery token",
+  "product.url": "Product storefront link",
+  "product.handle": "Product handle",
   "product.imageUrl": "Product image",
 };
 
@@ -1203,6 +1256,12 @@ export default function Automations() {
                     </tbody>
                   </table>
                 </div>
+                {(data.olderJobsPage || data.nextLogsUrl) && (
+                  <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
+                    {data.olderJobsPage && <Link className="bc-button" to={data.latestLogsUrl}>Latest records</Link>}
+                    {data.nextLogsUrl && <Link className="bc-button" to={data.nextLogsUrl}>Older records</Link>}
+                  </div>
+                )}
               </>
             )}
 

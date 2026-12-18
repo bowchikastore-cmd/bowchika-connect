@@ -106,5 +106,5 @@ export async function verifyProductionDatabase(connectionString:string){
 
 export { runScheduledShopifySync } from "./shopify-sync.server";
 
-import {processDueLiveAutomation} from "./automation-delivery.server";
-export async function runScheduledLiveAutomation(shop:string){return processDueLiveAutomation(getRequestPrisma(),shop);}
+import {runScheduledLiveAutomation as runScheduledLive} from "./automation-delivery.server";
+export async function runScheduledLiveAutomation(shop:string,options?:{evaluateRetention?:boolean}){return runScheduledLive(getRequestPrisma(),shop,options);}
