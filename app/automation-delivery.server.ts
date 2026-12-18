@@ -2,6 +2,7 @@ import type { PrismaClient } from "@prisma/client";
 import { compose, customerValue } from "./composer";
 import {
   resolveProductLink,
+  latestConfirmedDelivery,
   verifiedAbandonedCheckoutContext,
   verifiedOrderContext,
   type CommerceOrder,
@@ -23,7 +24,7 @@ import {
 const orderQuery = `#graphql
 query ConnectAutomationOrder($id:ID!){
   order(id:$id){
-    id name email cancelledAt displayFinancialStatus phone
+    id name email cancelledAt displayFinancialStatus displayFulfillmentStatus phone
     currentTotalPriceSet{shopMoney{amount currencyCode}}
     shippingAddress{address1 address2 city province zip country phone}
     customer{id firstName lastName numberOfOrders amountSpent{amount currencyCode} defaultEmailAddress{emailAddress} defaultPhoneNumber{phoneNumber whatsAppMarketingConsent{state updatedAt}}}
@@ -35,7 +36,7 @@ query ConnectAutomationOrder($id:ID!){
         variant{product{id handle onlineStoreUrl}}
       }
     }
-    fulfillments{id status displayStatus trackingInfo{company number url}}
+    fulfillments{id status displayStatus deliveredAt trackingInfo{company number url}}
   }
 }`;
 
@@ -228,7 +229,7 @@ export async function processDueLiveAutomation(
   const finish = async (
     status: string,
     reason: string,
-    extra?: { messageId?: string; recipientPhone?: string; recipientName?: string | null; nextAttemptAt?: Date | null; dueCount?: number },
+    extra?: { messageId?: string; recipientPhone?: string; recipientName?: string | null; nextAttemptAt?: Date | null; dueAt?:Date; dueCount?: number },
   ) => {
     await db.automationTestJob.updateMany({
       where: { shop, id: job.id, mode: "LIVE", status: claimed ? "PROCESSING" : "QUEUED" },
@@ -237,6 +238,7 @@ export async function processDueLiveAutomation(
         reason,
         finishedAt: status === "QUEUED" ? null : new Date(),
         nextAttemptAt: extra?.nextAttemptAt ?? null,
+        ...(extra?.dueAt ? {dueAt:extra.dueAt} : {}),
         ...(extra?.messageId ? { messageId: extra.messageId } : {}),
         ...(extra?.recipientPhone ? { recipientPhone: extra.recipientPhone } : {}),
         ...(extra?.recipientName !== undefined ? { recipientName: extra.recipientName } : {}),
@@ -417,6 +419,16 @@ export async function processDueLiveAutomation(
     currencyCode = latestTotal?.currencyCode ?? liveCustomer.amountSpent.currencyCode ?? "INR";
   } else {
     const order = await readOrder(shop, job.orderId);
+    if(job.trigger==="PRODUCT_REVIEW_REQUEST" && order && !order.cancelledAt){
+      const delivered=latestConfirmedDelivery(order);
+      const eligibleAt=delivered?new Date(delivered.getTime()+step.delaySeconds*1000):null;
+      if(!eligibleAt || eligibleAt>now){
+        // Wait for the last parcel; never request an order-level review before confirmed delivery.
+        if(now.getTime()-job.createdAt.getTime()>30*86400_000)return finish("SKIPPED","Full delivery could not be verified within 30 days");
+        const next=eligibleAt && eligibleAt>now?eligibleAt:new Date(now.getTime()+24*3600_000);
+        return finish("QUEUED","Waiting for full delivery and review delay",{dueAt:next,nextAttemptAt:next,dueCount:0});
+      }
+    }
     const context = order
       ? verifiedOrderContext(order, job.trigger, {
           fulfillmentId: job.fulfillmentId,

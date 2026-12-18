@@ -86,6 +86,7 @@ const productionConfig=defineConfig({
       BOWCHIKA_SYNC_ENABLED:bindings.text("true"),
       BOWCHIKA_LIFECYCLE_CAPTURE_ENABLED:bindings.text("false"),
       BOWCHIKA_AUTOMATIONS_ENABLED:bindings.text("false"),
+      BOWCHIKA_PRESET_SETUP_ENABLED:bindings.text("true"),
       BOWCHIKA_PROD_PREFLIGHT_UNTIL:bindings.text(String(Date.now()+60*60*1000)),
       SHOPIFY_APP_URL:bindings.text("https://bowchika-connect-live.bowchika-global.workers.dev"),
       SHOPIFY_API_KEY:bindings.text(existingAppId),

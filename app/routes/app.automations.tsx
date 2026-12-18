@@ -28,6 +28,9 @@ import {
   type VariableSource,
   type WorkflowConditions,
 } from "../automation-draft";
+import { presetSetupAllowed, setupApprovedPresets } from "../automation-setup.server";
+import { ownerTestsAllowed, runNextOwnerUtilityTest } from "../automation-owner-test.server";
+import { resolvePresetMappings } from "../automation-preset-map";
 import { syncAbandonedCheckoutsBatch } from "../abandoned-checkout.server";
 import { getWhatsAppTemplateRequirements } from "../whatsapp-shared";
 
@@ -262,6 +265,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 
   return {
     templates,
+    presetSetupAvailable: presetSetupAllowed(session.shop),
+    ownerTestAvailable: ownerTestsAllowed(session.shop),
+    presetMappingStatus: resolvePresetMappings(templates).map(p=>({name:p.preset.name,ready:Boolean(p.valid),missing:p.missing})),
     drafts: drafts.map((d) => ({
       ...d,
       stepCount: (() => {
@@ -314,6 +320,16 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   const form = await request.formData();
   const intent = String(form.get("intent") ?? "save");
 
+  if(intent==="owner-utility-test"){
+    if(!ownerTestsAllowed(session.shop)) return Response.json({error:"Owner-only test window closed."},{status:403});
+    try{const result=await runNextOwnerUtilityTest(prisma,session.shop);return Response.json({success:`Owner-only utility test: ${result.status}${result.template?" — "+result.template:""}. Check message logs for delivery.`});}
+    catch{return Response.json({error:"Check Message Logs before retrying; no automatic resend."},{status:502});}
+  }
+  if (intent === "setup-presets") {
+    if (!presetSetupAllowed(session.shop)) return Response.json({error:"Preset setup is unavailable."},{status:403});
+    try {const result=await setupApprovedPresets(prisma, session.shop); return Response.json({success:`${result.ready}/13 approved mappings ready; ${result.created} new drafts created. Pending templates: ${result.pending.join(", ") || "none"}. Automatic sending remains unchanged.`});}
+    catch { return Response.json({error:"Could not refresh Meta approvals. No unapproved template was mapped."},{status:502}); }
+  }
   if (intent === "sync-abandoned-checkouts") {
     const mode = liveAutomationAllowed(session.shop)
       ? "LIVE"
@@ -886,6 +902,8 @@ export default function Automations() {
   const refresh = useRevalidator();
   const rowAction = useFetcher<{ error?: string; success?: string }>();
   const checkoutSync = useFetcher<{ error?: string; success?: string }>();
+  const presetSetup = useFetcher<{error?:string;success?:string}>();
+  const ownerTesting = useFetcher<{error?:string;success?:string}>();
   const editing = Boolean(data.selected || params.get("new") === "1");
   const activeTab = data.filters.tab;
 
@@ -1153,6 +1171,8 @@ export default function Automations() {
                   </table>
                 </div>
 
+                {data.ownerTestAvailable && <section className="bc-log-card" style={{display:"grid",gap:8}}><strong>Owner-only utility test window</strong><small>Uses synthetic values and the server-configured personal number only. Marketing and real customer delivery remain disabled.</small><ownerTesting.Form method="post"><button className="bc-button" name="intent" value="owner-utility-test" disabled={ownerTesting.state!=="idle"}>Send next approved utility test</button></ownerTesting.Form>{ownerTesting.data?.success && <small role="status">{ownerTesting.data.success}</small>}{ownerTesting.data?.error && <small role="alert">{ownerTesting.data.error}</small>}</section>}
+                {data.presetSetupAvailable && <section className="bc-log-card" style={{display:"grid",gap:8}}><strong>Standard workflow setup · {data.presetMappingStatus.filter(p=>p.ready).length}/13 templates ready</strong><small>Only current Meta-approved templates are mapped. Unapproved or incompatible templates remain pending. New workflows are created as drafts, never enabled automatically.</small><presetSetup.Form method="post"><button className="bc-button bc-button-primary" name="intent" value="setup-presets" disabled={presetSetup.state!=="idle"}>{presetSetup.state==="idle"?"Sync & map approved presets":"Checking Meta approvals…"}</button></presetSetup.Form>{presetSetup.data?.success && <small role="status">{presetSetup.data.success}</small>}{presetSetup.data?.error && <small role="alert">{presetSetup.data.error}</small>}{data.presetMappingStatus.filter(p=>!p.ready).map(p=><small key={p.name}>{p.name}: awaiting {p.missing.join(", ")}</small>)}</section>}
                 <section className="wa-presets" aria-label="Quick-start workflow presets">
                   <strong style={{ fontSize: 13 }}>Quick-start presets:</strong>
                   {automationPresets.map((p) => (

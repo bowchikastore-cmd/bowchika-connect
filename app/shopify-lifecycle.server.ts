@@ -143,7 +143,7 @@ export function normalizeLifecycleReceipt(topic:string,payload:unknown,headers:H
     else if(rawShipmentStatus==="IN_TRANSIT")trigger="IN_TRANSIT";
     else if(["ATTEMPTED_DELIVERY","FAILURE","NOT_DELIVERED"].includes(rawShipmentStatus))trigger="DELIVERY_ATTEMPT_FAILED";
     else if(hasTracking&&!cancelled)trigger="TRACKING_ASSIGNED";
-    else if(topic==="FULFILLMENTS_CREATE"&&!cancelled)trigger="SHIPMENT_CREATED";
+    else if(topic==="FULFILLMENTS_CREATE"&&rawStatus==="SUCCESS")trigger="SHIPMENT_CREATED";
   }else{
     orderId=id(payload.order_id,"Order");
     fulfillmentId=id(payload.fulfillment_id,"Fulfillment");
@@ -159,7 +159,8 @@ export function normalizeLifecycleReceipt(topic:string,payload:unknown,headers:H
 
 export function matchedLifecycleTriggers(receipt: Pick<ReturnType<typeof normalizeLifecycleReceipt>, "topic" | "trigger" | "hasTracking" | "reportedStatus">): string[] {
   const out = new Set<string>();
-  if (receipt.trigger) out.add(receipt.trigger);
+  // A fulfillment creation without physical carrier movement is not dispatch.
+  if (receipt.trigger && receipt.trigger !== "SHIPMENT_CREATED") out.add(receipt.trigger);
   if (receipt.topic === "ORDERS_CREATE") {
     out.add("MISSING_CUSTOMER_EMAIL");
     out.add("FIRST_PURCHASE");
@@ -167,10 +168,12 @@ export function matchedLifecycleTriggers(receipt: Pick<ReturnType<typeof normali
   if (receipt.topic === "ORDERS_PAID") {
     out.add("FIRST_PURCHASE");
   }
-  if (receipt.topic === "FULFILLMENTS_CREATE" && !["CANCELED","CANCELLED","FAILURE","ERROR"].includes(receipt.reportedStatus ?? "")) {
-    out.add("SHIPMENT_CREATED");
+  if (receipt.topic === "FULFILLMENTS_CREATE" && receipt.reportedStatus === "SUCCESS") {
     if (receipt.hasTracking) out.add("TRACKING_ASSIGNED");
   }
+  // A created fulfillment may only have a label. A later carrier event can
+  // schedule dispatch once there is evidence of physical shipment.
+  if (receipt.trigger === "IN_TRANSIT" || receipt.trigger === "OUT_FOR_DELIVERY") out.add("SHIPMENT_CREATED");
   if (receipt.trigger === "DELIVERED") {
     out.add("PRODUCT_REVIEW_REQUEST");
   }

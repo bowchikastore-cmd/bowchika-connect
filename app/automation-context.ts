@@ -4,6 +4,7 @@ export type CommerceFulfillment = {
   id: string;
   status: string;
   displayStatus: string | null;
+  deliveredAt?: string | null;
   trackingInfo: Array<{
     company: string | null;
     number: string | null;
@@ -18,7 +19,7 @@ export type CommerceProductLink = {
 };
 
 export type CommerceOrder={
-  id:string;name:string;email?:string|null;cancelledAt:string|null;displayFinancialStatus:string;phone:string|null;
+  id:string;name:string;email?:string|null;cancelledAt:string|null;displayFinancialStatus:string;displayFulfillmentStatus?:string|null;phone:string|null;
   currentTotalPriceSet:{shopMoney:{amount:string;currencyCode:string}};
   shippingAddress:{address1:string|null;address2:string|null;city:string|null;province:string|null;zip:string|null;country:string|null;phone:string|null}|null;
   customer:{id:string;firstName:string|null;lastName:string|null;numberOfOrders:string|number;amountSpent:{amount:string;currencyCode:string};defaultEmailAddress:{emailAddress:string}|null;defaultPhoneNumber:{phoneNumber:string;whatsAppMarketingConsent:{state:string;updatedAt:string|null}|null}|null}|null;
@@ -57,7 +58,7 @@ const SHIPMENT_TRIGGER_SET = new Set([
 function isCancelledFulfillment(f: CommerceFulfillment) {
   const status = f.status?.toUpperCase() ?? "";
   const display = f.displayStatus?.toUpperCase() ?? "";
-  return status === "CANCELLED" || status === "CANCELED" || status === "ERROR" || display === "CANCELED" || display === "LABEL_VOIDED";
+  return ["CANCELLED","CANCELED","ERROR","FAILURE"].includes(status) || ["CANCELED","CANCELLED","LABEL_VOIDED"].includes(display);
 }
 
 function selectFulfillment(
@@ -68,21 +69,22 @@ function selectFulfillment(
   if (!fulfillments?.length) return null;
   const active = fulfillments.filter((f) => !isCancelledFulfillment(f));
   if (trigger === "PRODUCT_REVIEW_REQUEST") {
-    // Product review is order-level after confirmed delivery; allow any active delivered fulfillment.
+    // Never ask for a review while another active parcel is still undelivered.
+    if (!active.length || active.some(f => f.displayStatus?.toUpperCase() !== "DELIVERED")) return null;
     if (fulfillmentId) {
       const exact = active.find((f) => f.id === fulfillmentId && f.displayStatus?.toUpperCase() === "DELIVERED");
       if (exact) return exact;
     }
     return active.find((f) => f.displayStatus?.toUpperCase() === "DELIVERED") ?? null;
   }
-  if (fulfillmentId) {
-    return active.find((f) => f.id === fulfillmentId) ?? null;
-  }
-  return active.find((f) => f.trackingInfo.some((t) => Boolean(t.number))) ?? active[0] ?? null;
+  // Shipment notifications must correspond to the exact fulfillment that triggered them.
+  if (!fulfillmentId) return null;
+  return active.find((f) => f.id === fulfillmentId) ?? null;
 }
 
 function isFulfillmentStatusCurrent(trigger: string, fulfillment: CommerceFulfillment): boolean {
   const display = fulfillment.displayStatus?.toUpperCase() ?? "";
+  if (fulfillment.status?.toUpperCase() !== "SUCCESS") return false;
   if (trigger === "DELIVERED" || trigger === "PRODUCT_REVIEW_REQUEST") {
     return display === "DELIVERED";
   }
@@ -94,12 +96,21 @@ function isFulfillmentStatusCurrent(trigger: string, fulfillment: CommerceFulfil
     return false;
   }
   if (trigger === "TRACKING_ASSIGNED") {
-    return fulfillment.trackingInfo.some((t) => Boolean(t.number?.trim()));
+    return fulfillment.trackingInfo.some((t) => Boolean(t.number?.trim())) && ["CONFIRMED","CARRIER_PICKED_UP","PICKED_UP","IN_TRANSIT","OUT_FOR_DELIVERY"].includes(display);
   }
-  if (trigger === "OUT_FOR_DELIVERY") {
-    return !["ATTEMPTED_DELIVERY", "FAILURE", "NOT_DELIVERED"].includes(display);
-  }
-  return true;
+  if (trigger === "OUT_FOR_DELIVERY") return display === "OUT_FOR_DELIVERY";
+  if (trigger === "IN_TRANSIT") return display === "IN_TRANSIT";
+  if (trigger === "DELIVERY_ATTEMPT_FAILED") return ["ATTEMPTED_DELIVERY","FAILURE","NOT_DELIVERED"].includes(display);
+  if (trigger === "SHIPMENT_CREATED") return ["CARRIER_PICKED_UP","PICKED_UP","IN_TRANSIT","OUT_FOR_DELIVERY"].includes(display) && fulfillment.trackingInfo.some(t => Boolean(t.number?.trim()));
+  return false;
+}
+
+export function latestConfirmedDelivery(order: CommerceOrder): Date | null {
+  if (order.displayFulfillmentStatus !== "FULFILLED") return null;
+  const active=(order.fulfillments??[]).filter(f=>!isCancelledFulfillment(f));
+  if(!active.length || active.some(f=>f.status!=="SUCCESS" || f.displayStatus!=="DELIVERED" || !f.deliveredAt))return null;
+  const times=active.map(f=>Date.parse(f.deliveredAt!));
+  return times.every(Number.isFinite)?new Date(Math.max(...times)):null;
 }
 
 export function resolveProductLink(
@@ -150,7 +161,7 @@ export function verifiedOrderContext(
   const fulfillment = SHIPMENT_TRIGGER_SET.has(trigger)
     ? selectFulfillment(order.fulfillments, trigger, options?.fulfillmentId)
     : null;
-  if (SHIPMENT_TRIGGER_SET.has(trigger) && order.fulfillments !== undefined) {
+  if (SHIPMENT_TRIGGER_SET.has(trigger)) {
     if (!fulfillment || !isFulfillmentStatusCurrent(trigger, fulfillment)) return null;
   }
   const tracking = fulfillment?.trackingInfo.find((t) => Boolean(t.number?.trim())) ?? fulfillment?.trackingInfo[0];

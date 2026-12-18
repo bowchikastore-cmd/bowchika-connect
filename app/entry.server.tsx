@@ -104,7 +104,16 @@ export async function verifyProductionDatabase(connectionString:string){
   });
 }
 
-export { runScheduledShopifySync } from "./shopify-sync.server";
+import { runScheduledShopifySync as syncShopify } from "./shopify-sync.server";
+import { checkPresetApprovals } from "./automation-setup.server";
+import { ownerTestsAllowed, runNextOwnerUtilityTest } from "./automation-owner-test.server";
+export async function runScheduledShopifySync(shop:string,now=new Date()){
+  const result=await syncShopify(shop,now);
+  // The setup check never sends WhatsApp messages. It is gated separately.
+  await checkPresetApprovals(getRequestPrisma(),shop,now).catch(()=>console.warn("connect.preset.approvals.pending"));
+  if (ownerTestsAllowed(shop,now)) await runNextOwnerUtilityTest(getRequestPrisma(),shop,now).catch(()=>console.warn("connect.owner.test.check_failed"));
+  return result;
+}
 
 import {runScheduledLiveAutomation as runScheduledLive} from "./automation-delivery.server";
 export async function runScheduledLiveAutomation(shop:string,options?:{evaluateRetention?:boolean}){return runScheduledLive(getRequestPrisma(),shop,options);}

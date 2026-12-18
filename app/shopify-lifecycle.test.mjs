@@ -12,7 +12,9 @@ assert.equal(shipment.trigger,"TRACKING_ASSIGNED");assert.equal(shipment.hasTrac
 assert.equal(normalizeLifecycleReceipt("FULFILLMENTS_UPDATE",{id:456,status:"fulfilled"},headers).trigger,null);
 assert.equal(normalizeLifecycleReceipt("FULFILLMENTS_CREATE",{id:457,order_id:123,status:"success"},headers).trigger,"SHIPMENT_CREATED");
 const createdWithTracking=normalizeLifecycleReceipt("FULFILLMENTS_CREATE",{id:458,order_id:123,status:"success",tracking_number:"TRK1"},headers);
-assert.deepEqual(matchedLifecycleTriggers(createdWithTracking).sort(),["SHIPMENT_CREATED","TRACKING_ASSIGNED"]);
+assert.deepEqual(matchedLifecycleTriggers(createdWithTracking).sort(),["TRACKING_ASSIGNED"],"Creating a shipping label is not dispatch");
+const transitReceipt=normalizeLifecycleReceipt("FULFILLMENTS_UPDATE",{id:458,order_id:123,status:"success",shipment_status:"in_transit"},headers);
+assert.deepEqual(matchedLifecycleTriggers(transitReceipt).sort(),["IN_TRANSIT","SHIPMENT_CREATED"]);
 assert.equal(normalizeLifecycleReceipt("FULFILLMENTS_UPDATE",{id:459,order_id:123,status:"success",shipment_status:"in_transit"},headers).trigger,"IN_TRANSIT");
 assert.equal(normalizeLifecycleReceipt("FULFILLMENTS_UPDATE",{id:460,order_id:123,status:"success",shipment_status:"delivered"},headers).trigger,"DELIVERED");
 const deliveredEvent=normalizeLifecycleReceipt("FULFILLMENT_EVENTS_CREATE",{fulfillment_id:456,order_id:123,status:"delivered"},headers);
