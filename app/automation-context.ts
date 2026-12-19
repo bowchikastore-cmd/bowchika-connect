@@ -243,19 +243,11 @@ const CONSENT_ATTRIBUTE_KEYS = new Set([
   "order_updates_on_whatsapp",
   "notify_on_whatsapp",
   "checkout_whatsapp_opt_in",
-  "fastrr_consent",
-  "fastrr_whatsapp_consent",
-  "fastrr_whatsapp_opt_in",
-  "fastrr_order_updates",
-  "shiprocket_whatsapp_opt_in",
-  "shiprocket_consent",
 ]);
 
 const CONSENT_TIMESTAMP_ATTRIBUTE_KEYS = new Set([
   "whatsapp_order_updates_at",
   "whatsapp_opt_in_at",
-  "fastrr_consent_at",
-  "fastrr_whatsapp_opt_in_at",
   "consent_timestamp",
 ]);
 
@@ -268,7 +260,6 @@ const CONSENT_TAGS = new Set([
   "whatsapp-order-updates",
   "wa_opt_in",
   "transactional_whatsapp",
-  "fastrr_whatsapp_opt_in",
 ]);
 
 const OPT_OUT_TAGS = new Set([
@@ -304,17 +295,22 @@ export function extractOrderPermissionSignal(input: {
 }): OrderPermissionSignal {
   const attributes = Array.isArray(input.customAttributes) ? input.customAttributes : [];
   let attrTimestamp: Date | null = null;
+  let revokedTimestamp: Date | null = null;
+  const orderTimestamp = parseTimestamp(input.orderCreatedAt);
   for (const attr of attributes) {
     const rawKey = typeof attr?.key === "string" ? attr.key : typeof attr?.name === "string" ? attr.name : "";
     const normKey = rawKey.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
     if (normKey && CONSENT_TIMESTAMP_ATTRIBUTE_KEYS.has(normKey) && typeof attr?.value === "string") {
       const parsed = parseTimestamp(attr.value);
-      if (parsed) attrTimestamp = parsed;
+      if (parsed && (!orderTimestamp || parsed.getTime() <= orderTimestamp.getTime() + 300_000)) {
+        if (!attrTimestamp || parsed < attrTimestamp) attrTimestamp = parsed;
+      }
+    } else if (normKey === "whatsapp_order_updates_revoked_at" && typeof attr?.value === "string") {
+      const parsed = parseTimestamp(attr.value);
+      if (parsed && (!orderTimestamp || parsed.getTime() <= orderTimestamp.getTime() + 300_000) && (!revokedTimestamp || parsed > revokedTimestamp)) revokedTimestamp = parsed;
     }
   }
-  const orderTimestamp = parseTimestamp(input.orderCreatedAt);
-  const resolvedAttrAt = attrTimestamp ?? orderTimestamp;
-
+  let affirmativeSignal: OrderPermissionSignal | null = null;
   for (const attr of attributes) {
     const rawKey = typeof attr?.key === "string" ? attr.key : typeof attr?.name === "string" ? attr.name : "";
     const normKey = rawKey.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
@@ -327,14 +323,15 @@ export function extractOrderPermissionSignal(input: {
           ? attr.value.trim().toLowerCase()
           : "";
     if (NEGATIVE_VALUES.has(val)) {
-      return { status: "DENIED", source: "CHECKOUT_ATTRIBUTE", evidence: `attr:${normKey}=${val}`, at: resolvedAttrAt };
+      return { status: "DENIED", source: "CHECKOUT_ATTRIBUTE", evidence: `attr:${normKey}=${val}`, at: revokedTimestamp ?? orderTimestamp };
     }
     if (AFFIRMATIVE_VALUES.has(val)) {
-      const source = normKey.startsWith("fastrr") || normKey.startsWith("shiprocket")
-        ? "FASTRR_CHECKOUT_CONSENT"
-        : "CHECKOUT_ATTRIBUTE";
-      return { status: "GRANTED", source, evidence: `attr:${normKey}=${val}`, at: resolvedAttrAt };
+      affirmativeSignal ??= { status: "GRANTED", source: "CHECKOUT_ATTRIBUTE", evidence: `attr:${normKey}=${val}`, at: attrTimestamp };
     }
+  }
+
+  if (revokedTimestamp && (!attrTimestamp || revokedTimestamp >= attrTimestamp)) {
+    return { status: "DENIED", source: "CHECKOUT_ATTRIBUTE", evidence: "attr:whatsapp_order_updates_revoked_at", at: revokedTimestamp };
   }
 
   const tagList = Array.isArray(input.tags)
@@ -349,7 +346,7 @@ export function extractOrderPermissionSignal(input: {
       return { status: "DENIED", source: "ORDER_CONSENT_TAG", evidence: `tag:${tag}`, at: orderTimestamp };
     }
     if (CONSENT_TAGS.has(tag)) {
-      return { status: "GRANTED", source: "ORDER_CONSENT_TAG", evidence: `tag:${tag}`, at: orderTimestamp };
+      affirmativeSignal ??= { status: "GRANTED", source: "ORDER_CONSENT_TAG", evidence: `tag:${tag}`, at: null };
     }
   }
 
@@ -366,6 +363,7 @@ export function extractOrderPermissionSignal(input: {
   if (consentState === "UNSUBSCRIBED") {
     return { status: "UNSUBSCRIBED", source: "SHOPIFY_WHATSAPP_UNSUBSCRIBED", evidence: "consent:UNSUBSCRIBED", at: consentAt };
   }
+  if (affirmativeSignal) return affirmativeSignal;
   if (consentState === "SUBSCRIBED") {
     return { status: "GRANTED", source: "SHOPIFY_WHATSAPP_SUBSCRIBED", evidence: "consent:SUBSCRIBED", at: consentAt };
   }

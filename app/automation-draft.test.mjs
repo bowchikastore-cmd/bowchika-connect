@@ -181,20 +181,20 @@ assert.equal(codPaidCheck.code,"PAYMENT_NOT_CONFIRMED");
 assert.match(codPaidCheck.reason,/PENDING/);
 assert.equal(evaluateOrderAutomationEligibility({...neverSubscribedFirstTime,displayFinancialStatus:"PENDING"},"ORDER_CREATED",{templateCategory:"UTILITY",transactionalPermission:permGrant}).eligible,true);
 
-// Guest checkout (customer === null) with Fastrr/checkout attribute passes transactional and formats name from shippingAddress.
+// Guest checkout (customer === null) with Shopify-native/checkout attribute passes transactional and formats name from shippingAddress.
 const guestOrder={
   ...neverSubscribedFirstTime,
   customer:null,
   phone:null,
-  customAttributes:[{key:"fastrr_whatsapp_opt_in",value:"yes"}],
+  customAttributes:[{key:"whatsapp_order_updates",value:"yes"}],
   shippingAddress:{name:"Asha Rao",address1:"MG Road",address2:null,city:"Bengaluru",province:"KA",zip:"560001",country:"India",phone:"9000000000"},
 };
 const guestRes=evaluateOrderAutomationEligibility(guestOrder,"ORDER_CREATED",{templateCategory:"UTILITY"});
-assert.equal(guestRes.eligible,true,"Guest checkout with Fastrr consent passes");
+assert.equal(guestRes.eligible,true,"Guest checkout with Shopify-native consent passes");
 if (guestRes.eligible) {
   assert.equal(guestRes.context.phone,"+919000000000");
   assert.equal(guestRes.context.customer.firstName,"Asha");
-  assert.equal(guestRes.context.permissionSource,"FASTRR_CHECKOUT_CONSENT");
+  assert.equal(guestRes.context.permissionSource,"CHECKOUT_ATTRIBUTE");
 }
 assert.equal(extractOrderPermissionSignal({customAttributes:[{key:"WhatsApp Opt-in",value:"false"}]}).status,"DENIED");
 
@@ -208,5 +208,9 @@ assert.equal(evaluateOrderAutomationEligibility({...neverSubscribedFirstTime,ful
 const revokedGrant={grantedAt:"2026-12-18T10:00:00Z",revokedAt:"2026-12-18T10:05:00Z",source:"CHECKOUT_ATTRIBUTE"};
 assert.equal(evaluateOrderAutomationEligibility({...guestOrder,createdAt:"2026-12-18T10:00:00Z"},"ORDER_CREATED",{templateCategory:"UTILITY",transactionalPermission:revokedGrant}).code,"OPTED_OUT","Stale older order attribute blocked after revocation");
 assert.equal(evaluateOrderAutomationEligibility(guestOrder,"ORDER_CREATED",{templateCategory:"UTILITY",transactionalPermission:revokedGrant}).code,"OPTED_OUT","Timeless order attribute blocked after revocation");
-assert.equal(evaluateOrderAutomationEligibility({...guestOrder,createdAt:"2026-12-18T10:20:00Z",customAttributes:[{key:"fastrr_whatsapp_opt_in",value:"yes"},{key:"fastrr_consent_at",value:"2026-12-18T10:20:00Z"}]},"ORDER_CREATED",{templateCategory:"UTILITY",transactionalPermission:revokedGrant}).eligible,true,"Newer order consent strictly after revocation passes");
-console.log("Passed shared transactional vs marketing eligibility, Fastrr/guest consent, and precise skip-reason checks.");
+assert.equal(evaluateOrderAutomationEligibility({...guestOrder,createdAt:"2026-12-18T10:20:00Z",customAttributes:[{key:"whatsapp_order_updates",value:"yes"},{key:"whatsapp_order_updates_at",value:"2026-12-18T10:20:00Z"}]},"ORDER_CREATED",{templateCategory:"UTILITY",transactionalPermission:revokedGrant}).eligible,true,"Newer order consent strictly after revocation passes");
+assert.equal(extractOrderPermissionSignal({customAttributes:[{key:"whatsapp_order_updates",value:"true"},{key:"whatsapp_order_updates",value:"false"}]}).status,"DENIED","Conflicting opt-out wins");
+assert.equal(extractOrderPermissionSignal({customAttributes:[{key:"whatsapp_order_updates",value:"true"},{key:"whatsapp_order_updates_revoked_at",value:"2026-12-18T10:30:00Z"}]}).status,"DENIED","Explicit revoked timestamp wins");
+assert.equal(extractOrderPermissionSignal({customAttributes:[{key:"whatsapp_order_updates",value:"true"}],orderCreatedAt:"2026-12-18T10:00:00Z"}).at,null,"Missing timestamp must not renew older consent");
+assert.equal(extractOrderPermissionSignal({customAttributes:[{key:"fastrr_whatsapp_opt_in",value:"yes"}]}).status,"NONE","Legacy provider attributes do not grant new permission");
+console.log("Passed shared transactional vs marketing eligibility, Shopify-native/guest consent, and precise skip-reason checks.");

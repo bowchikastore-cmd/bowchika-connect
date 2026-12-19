@@ -150,7 +150,7 @@ export async function syncOrderPermissionFromSignals(
   }
   // Never invent a current timestamp when syncing a grant that lacked a concrete event/order timestamp;
   // an epoch timestamp (1970-01-01) lets first-time grants save while never overriding newer revocations.
-  const grantedAt = effectiveAt ?? new Date(0);
+  const grantedAt = input.signal.at ?? new Date(0);
   return recordTransactionalPermission(db, {
     shop: input.shop,
     phoneNumber: input.phoneNumber,
@@ -247,7 +247,7 @@ export async function processVerifiedAppProxyConsent(
     };
   }
 
-  const source = input.body.channel === "fastrr" ? "FASTRR_CHECKOUT_CONSENT" : "STOREFRONT_CHECKOUT_OPT_IN";
+  const source = "STOREFRONT_CHECKOUT_OPT_IN";
   const orderId = typeof input.body.orderId === "string" && /^gid:\/\/shopify\/Order\/[1-9]\d{0,30}$/.test(input.body.orderId)
     ? input.body.orderId
     : null;

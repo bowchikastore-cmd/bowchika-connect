@@ -72,8 +72,6 @@ function makeElement(tagName, attrs = {}) {
         if (part.startsWith(".") && String(attributes.get("class") || "").split(/\s+/).includes(part.slice(1))) return true;
         if (part.startsWith("#") && attributes.get("id") === part.slice(1)) return true;
         if (part === 'button[name="checkout"]' && el.tagName === "BUTTON" && el.name === "checkout") return true;
-        if (part === 'button[name="sr-headless-button"]' && el.tagName === "BUTTON" && el.name === "sr-headless-button") return true;
-        if (part === "[data-fastrr]" && attributes.has("data-fastrr")) return true;
       }
       return false;
     },
@@ -196,12 +194,12 @@ function makeFetchSpy(handler) {
     "Buy Now line-item property captures exact opt-in timestamp",
   );
 
-  // Advance clock by 10 minutes and click Fastrr checkout button; timestamp MUST stay 10:00:00Z!
+  // Advance clock by 10 minutes and click Native checkout button; timestamp MUST stay 10:00:00Z!
   nowMs += 600_000;
-  const fastrrBtn = makeElement("button", { class: "sr-headless-checkout", name: "sr-headless-button" });
-  doc.dispatchClick({ target: fastrrBtn, preventDefault() {}, stopImmediatePropagation() {} });
+  const nativeBtn = makeElement("button", { name: "checkout" });
+  doc.dispatchClick({ target: nativeBtn, preventDefault() {}, stopImmediatePropagation() {} });
   assert.equal(
-    ctrl.buildCartAttributesPayload("fastrr_checkout").whatsapp_order_updates_at,
+    ctrl.buildCartAttributesPayload("shopify_checkout").whatsapp_order_updates_at,
     "2026-12-18T10:00:00.000Z",
     "Checkout button click must not regenerate consent timestamp",
   );
@@ -331,28 +329,28 @@ function makeFetchSpy(handler) {
   assert.equal(ctrl.getState().syncStatus, "error");
   assert.equal(widget.getAttribute("data-bc-sync-status"), "error");
 
-  const fastrrBtn = makeElement("button", { class: "sr-headless-checkout", name: "sr-headless-button" });
+  const nativeBtn = makeElement("button", { name: "checkout" });
   let prevented = false;
   doc.dispatchClick({
-    target: fastrrBtn,
+    target: nativeBtn,
     preventDefault() { prevented = true; },
     stopImmediatePropagation() {},
   });
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(prevented, true, "Unpersisted consent intercepts checkout click");
-  assert.equal(fastrrBtn._clickedCount, 0, "Fastrr checkout must NOT proceed while persistence fails");
+  assert.equal(nativeBtn._clickedCount, 0, "Native checkout must NOT proceed while persistence fails");
 
   // Retry succeeds -> checkout resumes cleanly!
   shouldFail = false;
   doc.dispatchClick({
-    target: fastrrBtn,
+    target: nativeBtn,
     preventDefault() {},
     stopImmediatePropagation() {},
   });
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(ctrl.getState().persisted, true);
   assert.equal(ctrl.getState().syncStatus, "synced");
-  assert.equal(fastrrBtn._clickedCount, 1, "Fastrr checkout proceeds after confirmed persistence");
+  assert.equal(nativeBtn._clickedCount, 1, "Native checkout proceeds after confirmed persistence");
 }
 
 console.log("Passed storefront WhatsApp consent controller tests: timestamp preservation, customer/cart isolation, revocation ordering, dynamic drawer sync, and persistence gating.");

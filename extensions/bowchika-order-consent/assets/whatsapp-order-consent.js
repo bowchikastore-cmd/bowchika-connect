@@ -1,7 +1,5 @@
 /* global globalThis */
 (function (global) {
-  var FASTRR_SELECTOR =
-    '.shiprocket-headless, .sr-headless-checkout, button[name="sr-headless-button"], #headless-button, .fastrr-checkout-btn, [data-fastrr]';
   var NATIVE_CHECKOUT_SELECTOR =
     'button[name="checkout"], input[name="checkout"], a[href*="/checkout"], .AOV-CDMinimal__CheckoutButton, .easc-checkoutBtn, [data-bc-checkout-trigger]';
   var BUY_NOW_SELECTOR =
@@ -231,9 +229,7 @@
         whatsapp_order_updates_at: ts || "",
         whatsapp_order_updates_revoked_at: !state.optedIn && state.revokedAt ? state.revokedAt : "",
         whatsapp_consent_channel: channel || "shopify_checkout",
-        whatsapp_consent_customer_id: state.customerId,
-        fastrr_whatsapp_opt_in: state.optedIn ? "true" : "false",
-        fastrr_consent_at: ts || ""
+        whatsapp_consent_customer_id: state.customerId
       };
     }
 
@@ -379,10 +375,9 @@
       var rawTarget = event && event.target;
       if (!rawTarget || typeof rawTarget.closest !== "function") return;
 
-      var fastrrTarget = rawTarget.closest(FASTRR_SELECTOR);
-      var nativeTarget = !fastrrTarget ? rawTarget.closest(NATIVE_CHECKOUT_SELECTOR) : null;
-      var buyNowTarget = !fastrrTarget && !nativeTarget ? rawTarget.closest(BUY_NOW_SELECTOR) : null;
-      var actionTarget = fastrrTarget || nativeTarget || buyNowTarget;
+      var nativeTarget = rawTarget.closest(NATIVE_CHECKOUT_SELECTOR);
+      var buyNowTarget = !nativeTarget ? rawTarget.closest(BUY_NOW_SELECTOR) : null;
+      var actionTarget = nativeTarget || buyNowTarget;
       if (!actionTarget) return;
 
       if (actionTarget.dataset && actionTarget.dataset.bcProceeding === "1") {
@@ -390,7 +385,7 @@
         return;
       }
 
-      var channel = fastrrTarget ? "fastrr_checkout" : "shopify_checkout";
+      var channel = "shopify_checkout";
       syncFormInputs();
 
       var mustConfirmPersistence =
@@ -472,7 +467,6 @@
     global.BowchikaOrderConsent = {
       createConsentController: createConsentController,
       selectors: {
-        fastrr: FASTRR_SELECTOR,
         nativeCheckout: NATIVE_CHECKOUT_SELECTOR,
         buyNow: BUY_NOW_SELECTOR
       }
