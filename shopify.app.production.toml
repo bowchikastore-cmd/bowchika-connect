@@ -1,8 +1,8 @@
-# Production configuration for the Render-hosted app.
+# Production configuration for the Cloudflare-hosted app.
 # Keep shopify.app.toml as the Shopify CLI-managed development configuration.
 
 client_id = "697f856bc22d1ade36e6686bdd1ef199"
-application_url = "https://bowchika-connect.onrender.com"
+application_url = "https://bowchika-connect-live.bowchika-global.workers.dev"
 embedded = true
 name = "bowchika-connect"
 
@@ -21,7 +21,7 @@ api_version = "2026-10"
   topics = [ "app/scopes_update" ]
 
 [auth]
-redirect_urls = [ "https://bowchika-connect.onrender.com/auth/callback" ]
+redirect_urls = [ "https://bowchika-connect-live.bowchika-global.workers.dev/auth/callback" ]
 
 [build]
 automatically_update_urls_on_dev = false

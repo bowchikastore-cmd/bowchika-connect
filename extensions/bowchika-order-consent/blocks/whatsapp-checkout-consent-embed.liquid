@@ -1,0 +1,35 @@
+{% if block.settings.enabled %}
+  <div
+    data-bc-consent-embed
+    data-logged-in-customer="{{ customer.id | default: '' }}"
+    data-cart-token="{{ cart.token | default: '' }}"
+    data-initial-consent="{{ cart.attributes.whatsapp_order_updates | default: '' }}"
+    data-initial-consent-at="{{ cart.attributes.whatsapp_order_updates_at | default: '' }}"
+    data-initial-revoked-at="{{ cart.attributes.whatsapp_order_updates_revoked_at | default: '' }}"
+    data-consent-customer="{{ cart.attributes.whatsapp_consent_customer_id | default: '' }}"
+    data-app-proxy-url="{{ block.settings.app_proxy_url | default: '' }}"
+    style="display:none;"
+  ></div>
+  <script src="{{ 'whatsapp-order-consent.js' | asset_url }}" defer></script>
+{% endif %}
+
+{% schema %}
+{
+  "name": "Bowchika WhatsApp Consent Sync",
+  "target": "body",
+  "settings": [
+    {
+      "type": "checkbox",
+      "id": "enabled",
+      "label": "Sync WhatsApp order-update permission for Shopify-native checkout",
+      "default": true
+    },
+    {
+      "type": "text",
+      "id": "app_proxy_url",
+      "label": "Optional signed-in App Proxy path",
+      "default": "/apps/bowchika-connect/proxy/transactional-consent"
+    }
+  ]
+}
+{% endschema %}

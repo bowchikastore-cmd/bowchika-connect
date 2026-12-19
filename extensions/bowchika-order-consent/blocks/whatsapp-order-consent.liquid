@@ -1,0 +1,64 @@
+<div
+  class="bc-whatsapp-consent-box"
+  data-bc-consent-widget
+  data-logged-in-customer="{{ customer.id | default: '' }}"
+  data-cart-token="{{ cart.token | default: '' }}"
+  data-initial-consent="{{ cart.attributes.whatsapp_order_updates | default: '' }}"
+  data-initial-consent-at="{{ cart.attributes.whatsapp_order_updates_at | default: '' }}"
+  data-initial-revoked-at="{{ cart.attributes.whatsapp_order_updates_revoked_at | default: '' }}"
+  data-consent-customer="{{ cart.attributes.whatsapp_consent_customer_id | default: '' }}"
+  data-app-proxy-url="{{ block.settings.app_proxy_url | default: '' }}"
+  data-bc-sync-status="idle"
+  style="margin:12px 0;padding:10px 12px;border:1px solid {{ block.settings.border_color }};border-radius:8px;"
+>
+  <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:13px;line-height:1.4;">
+    <input
+      type="checkbox"
+      data-bc-consent-checkbox
+      {% if cart.attributes.whatsapp_order_updates == 'true' %}checked{% endif %}
+      style="margin-top:3px;"
+    />
+    <span>
+      <strong>{{ block.settings.label }}</strong>
+      {% if block.settings.subtext != blank %}
+        <span style="display:block;font-size:12px;opacity:0.78;">{{ block.settings.subtext }}</span>
+      {% endif %}
+      <span data-bc-consent-status style="display:none;font-size:11px;margin-top:4px;color:#b91c1c;"></span>
+    </span>
+  </label>
+</div>
+
+<script src="{{ 'whatsapp-order-consent.js' | asset_url }}" defer></script>
+
+{% schema %}
+{
+  "name": "WhatsApp order updates",
+  "target": "section",
+  "settings": [
+    {
+      "type": "text",
+      "id": "label",
+      "label": "Checkbox label",
+      "default": "Send order confirmation, tracking and delivery updates on WhatsApp"
+    },
+    {
+      "type": "text",
+      "id": "subtext",
+      "label": "Helper text",
+      "default": "Transactional order notifications only. Reply STOP anytime."
+    },
+    {
+      "type": "text",
+      "id": "app_proxy_url",
+      "label": "Optional signed-in App Proxy path",
+      "default": "/apps/bowchika-connect/proxy/transactional-consent"
+    },
+    {
+      "type": "color",
+      "id": "border_color",
+      "label": "Border color",
+      "default": "#d1d5db"
+    }
+  ]
+}
+{% endschema %}

@@ -1,13 +1,21 @@
 import type { PrismaClient } from "@prisma/client";
 import { compose, customerValue } from "./composer";
 import {
-  resolveProductLink,
+  evaluateOrderAutomationEligibility,
+  extractOrderPermissionSignal,
   latestConfirmedDelivery,
+  normalizeOrderPhoneCandidate,
+  resolveOrderPhoneInfo,
+  resolveProductLink,
+  usesTransactionalEligibility,
   verifiedAbandonedCheckoutContext,
-  verifiedOrderContext,
   type CommerceOrder,
   type CommerceProductLink,
 } from "./automation-context";
+import {
+  readTransactionalPermissionState,
+  syncOrderPermissionFromSignals,
+} from "./automation-permission.server";
 import { parseConditions } from "./automation-draft";
 import { liveAutomationAllowed, validateLiveWorkflow } from "./automation-test-engine.server";
 import { readAutomationControl, automationJobPermitted } from "./automation-control.server";
@@ -26,14 +34,17 @@ import {
 const orderQuery = `#graphql
 query ConnectAutomationOrder($id:ID!){
   order(id:$id){
-    id name email cancelledAt displayFinancialStatus displayFulfillmentStatus phone
+    id name email createdAt processedAt cancelledAt displayFinancialStatus displayFulfillmentStatus phone
+    tags
+    customAttributes{key value}
     currentTotalPriceSet{shopMoney{amount currencyCode}}
-    shippingAddress{address1 address2 city province zip country phone}
-    customer{id firstName lastName numberOfOrders amountSpent{amount currencyCode} defaultEmailAddress{emailAddress} defaultPhoneNumber{phoneNumber whatsAppMarketingConsent{state updatedAt}}}
+    shippingAddress{firstName lastName name address1 address2 city province zip country phone}
+    customer{id firstName lastName numberOfOrders amountSpent{amount currencyCode} defaultEmailAddress{emailAddress} metafield(namespace:"bowchika",key:"transactional_whatsapp"){value updatedAt} defaultPhoneNumber{phoneNumber whatsAppMarketingConsent{state updatedAt}}}
     lineItems(first:20){
       pageInfo{hasNextPage}
       nodes{
         name quantity
+        customAttributes{key value}
         product{id handle onlineStoreUrl}
         variant{product{id handle onlineStoreUrl}}
       }
@@ -337,9 +348,18 @@ export async function processDueLiveAutomation(
     const liveCustomer = await readCustomer(shop, checkout.customerId);
     const livePhone = normalizeE164Phone(liveCustomer?.defaultPhoneNumber?.phoneNumber ?? "");
     const liveConsent = liveCustomer?.defaultPhoneNumber?.whatsAppMarketingConsent?.state ?? "NEVER_SUBSCRIBED";
-    if (!liveCustomer || !livePhone || liveConsent !== "SUBSCRIBED") {
-      return finish("SKIPPED", "Current Shopify customer or WhatsApp consent not eligible", {
-        recipientPhone: livePhone ?? undefined,
+    if (!liveCustomer) {
+      return finish("SKIPPED", "Current Shopify customer record not found", { recipientName });
+    }
+    if (!livePhone) {
+      return finish("SKIPPED", liveCustomer.defaultPhoneNumber?.phoneNumber ? "Invalid customer phone number" : "Missing customer phone number", { recipientName });
+    }
+    if (liveConsent === "UNSUBSCRIBED") {
+      return finish("SKIPPED", "Customer unsubscribed from Shopify WhatsApp marketing", { recipientPhone: livePhone, recipientName });
+    }
+    if (liveConsent !== "SUBSCRIBED") {
+      return finish("SKIPPED", `Missing verified Shopify WhatsApp marketing subscription (current: ${liveConsent})`, {
+        recipientPhone: livePhone,
         recipientName,
       });
     }
@@ -379,11 +399,20 @@ export async function processDueLiveAutomation(
     currencyCode = checkoutContext.values["checkout.currency"] || "INR";
     recipientName = [checkoutContext.customer.firstName, checkoutContext.customer.lastName].filter(Boolean).join(" ") || recipientName;
   } else if (["REPEAT_PURCHASE", "WIN_BACK", "VIP_APPRECIATION"].includes(job.trigger)) {
-    if (!job.customerId) return finish("SKIPPED", "Missing customer reference");
+    if (!job.customerId) return finish("SKIPPED", "Missing customer reference for retention message");
     const liveCustomer = await readCustomer(shop, job.customerId);
-    const livePhone = normalizeE164Phone(liveCustomer?.defaultPhoneNumber?.phoneNumber ?? "");
-    if (!liveCustomer || !livePhone || liveCustomer.defaultPhoneNumber?.whatsAppMarketingConsent?.state !== "SUBSCRIBED") {
-      return finish("SKIPPED", "Current customer or WhatsApp consent not eligible");
+    const livePhone = normalizeOrderPhoneCandidate(liveCustomer?.defaultPhoneNumber?.phoneNumber, "India", "INR");
+    const liveConsent = liveCustomer?.defaultPhoneNumber?.whatsAppMarketingConsent?.state ?? "NONE";
+    if (!liveCustomer) return finish("SKIPPED", "Current Shopify customer record not found");
+    if (!livePhone) return finish("SKIPPED", liveCustomer.defaultPhoneNumber?.phoneNumber ? "Invalid customer phone number" : "Missing customer phone number");
+    if (liveConsent === "UNSUBSCRIBED") {
+      return finish("SKIPPED", "Customer unsubscribed from Shopify WhatsApp marketing", { recipientPhone: livePhone, recipientName });
+    }
+    if (liveConsent !== "SUBSCRIBED") {
+      return finish("SKIPPED", `Missing verified Shopify WhatsApp marketing subscription (current: ${liveConsent})`, {
+        recipientPhone: livePhone,
+        recipientName,
+      });
     }
     const latest = liveCustomer.orders?.nodes?.[0] ?? null;
     if (latest && !latest.cancelledAt && job.orderId && latest.id !== job.orderId && (job.trigger === "REPEAT_PURCHASE" || job.trigger === "WIN_BACK")) {
@@ -443,8 +472,27 @@ export async function processDueLiveAutomation(
         return finish("SKIPPED", "Superseded by newer tracking event");
       }
     }
+    const dupSent = await db.automationTestJob.findFirst({
+      where: {
+        shop,
+        mode: "LIVE",
+        workflowId: job.workflowId,
+        eventKey: job.eventKey,
+        stepIndex: job.stepIndex,
+        status: { in: ["SENT", "DELIVERED", "READ"] },
+        id: { not: job.id },
+      },
+      select: { id: true },
+    });
+    if (dupSent) {
+      return finish("SKIPPED", "Duplicate event: notification already sent");
+    }
+
     const order = await readOrder(shop, job.orderId);
-    if(job.trigger==="PRODUCT_REVIEW_REQUEST" && order && !order.cancelledAt){
+    if (!order) {
+      return finish("SKIPPED", "Order not found in Shopify");
+    }
+    if(job.trigger==="PRODUCT_REVIEW_REQUEST" && !order.cancelledAt){
       const delivered=latestConfirmedDelivery(order);
       const eligibleAt=delivered?new Date(delivered.getTime()+step.delaySeconds*1000):null;
       if(!eligibleAt || eligibleAt>now){
@@ -455,21 +503,64 @@ export async function processDueLiveAutomation(
       }
     }
     const expectedSigMatch = /^TRACKING_ASSIGNED:.+:([0-9a-f]{16})$/.exec(job.eventKey);
-    if (expectedSigMatch && order && job.fulfillmentId) {
+    if (expectedSigMatch && job.fulfillmentId) {
       const targetFulfillment = order.fulfillments?.find((f) => f.id === job.fulfillmentId);
       const liveSig = targetFulfillment ? computeTrackingSignature(targetFulfillment.trackingInfo) : null;
       if (liveSig && liveSig !== expectedSigMatch[1]) {
         return finish("SKIPPED", "Tracking changed before send; superseded by newer tracking");
       }
     }
-    const context = order
-      ? verifiedOrderContext(order, job.trigger, {
-          fulfillmentId: job.fulfillmentId,
-          destinationPhone: job.recipientPhone,
-          requirePaid: valid.conditions.requirePaid,
-        })
-      : null;
-    if (!context) return finish("SKIPPED", "Current order, fulfillment status, or WhatsApp consent not eligible");
+
+    const phoneResolution = resolveOrderPhoneInfo(order, job.trigger, { destinationPhone: job.recipientPhone });
+    const permState = phoneResolution.ok
+      ? await readTransactionalPermissionState(db, shop, phoneResolution.phone)
+      : { transactionalPermission: null, suppression: null };
+
+    if (phoneResolution.ok && usesTransactionalEligibility(job.trigger, template.category)) {
+      const rawOrderTime = order.processedAt ?? order.createdAt ?? null;
+      const parsedOrderTime = rawOrderTime ? new Date(rawOrderTime) : null;
+      const orderTimestamp = parsedOrderTime && Number.isFinite(parsedOrderTime.getTime()) ? parsedOrderTime : null;
+      const orderSignal = extractOrderPermissionSignal({
+        customAttributes: [
+          ...(order.customAttributes ?? []),
+          ...order.lineItems.nodes.flatMap((item) => item.customAttributes ?? []),
+        ],
+        tags: order.tags,
+        whatsAppMarketingConsent: order.customer?.defaultPhoneNumber?.whatsAppMarketingConsent,
+        metafield: order.customer?.metafield,
+        orderCreatedAt: orderTimestamp,
+      });
+      if (orderSignal.status !== "NONE") {
+        await syncOrderPermissionFromSignals(db, {
+          shop,
+          phoneNumber: phoneResolution.phone,
+          customerId: order.customer?.id ?? job.customerId,
+          orderId: order.id,
+          signal: orderSignal,
+          eventAt: orderTimestamp,
+        });
+      }
+    }
+
+    const refreshedPermState = phoneResolution.ok && usesTransactionalEligibility(job.trigger, template.category)
+      ? await readTransactionalPermissionState(db, shop, phoneResolution.phone)
+      : permState;
+
+    const eligibility = evaluateOrderAutomationEligibility(order, job.trigger, {
+      fulfillmentId: job.fulfillmentId,
+      destinationPhone: job.recipientPhone,
+      requirePaid: valid.conditions.requirePaid,
+      templateCategory: template.category,
+      transactionalPermission: refreshedPermState.transactionalPermission,
+      suppression: refreshedPermState.suppression,
+    });
+    if (!eligibility.eligible) {
+      return finish("SKIPPED", eligibility.reason, {
+        recipientPhone: eligibility.phone,
+        recipientName,
+      });
+    }
+    const context = eligibility.context;
     phone = context.phone;
     customerObj = context.customer;
     values = context.values;

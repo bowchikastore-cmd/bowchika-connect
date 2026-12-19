@@ -30,11 +30,13 @@ export type CommerceProductLink = {
 };
 
 export type CommerceOrder={
-  id:string;name:string;email?:string|null;cancelledAt:string|null;displayFinancialStatus:string;displayFulfillmentStatus?:string|null;phone:string|null;
+  id:string;name:string;email?:string|null;createdAt?:string|null;processedAt?:string|null;cancelledAt:string|null;displayFinancialStatus:string;displayFulfillmentStatus?:string|null;phone:string|null;
+  tags?:string[]|null;
+  customAttributes?:Array<{key:string;value?:string|null}>|null;
   currentTotalPriceSet:{shopMoney:{amount:string;currencyCode:string}};
-  shippingAddress:{address1:string|null;address2:string|null;city:string|null;province:string|null;zip:string|null;country:string|null;phone:string|null}|null;
-  customer:{id:string;firstName:string|null;lastName:string|null;numberOfOrders:string|number;amountSpent:{amount:string;currencyCode:string};defaultEmailAddress:{emailAddress:string}|null;defaultPhoneNumber:{phoneNumber:string;whatsAppMarketingConsent:{state:string;updatedAt:string|null}|null}|null}|null;
-  lineItems:{pageInfo:{hasNextPage:boolean};nodes:{name:string;quantity:number;product?:CommerceProductLink|null;variant?:{product?:CommerceProductLink|null}|null}[]};
+  shippingAddress:{firstName?:string|null;lastName?:string|null;name?:string|null;address1:string|null;address2:string|null;city:string|null;province:string|null;zip:string|null;country:string|null;phone:string|null}|null;
+  customer:{id:string;firstName:string|null;lastName:string|null;numberOfOrders:string|number;amountSpent:{amount:string;currencyCode:string};defaultEmailAddress:{emailAddress:string}|null;metafield?:{value?:string|null;updatedAt?:string|null}|null;defaultPhoneNumber:{phoneNumber?:string|null;whatsAppMarketingConsent:{state:string;updatedAt:string|null}|null}|null}|null;
+  lineItems:{pageInfo:{hasNextPage:boolean};nodes:{name:string;quantity:number;customAttributes?:Array<{key:string;value?:string|null}>|null;product?:CommerceProductLink|null;variant?:{product?:CommerceProductLink|null}|null}[]};
   fulfillments?: CommerceFulfillment[];
 };
 
@@ -190,40 +192,457 @@ export function normalizeOrderPhoneCandidate(
   return normalizeE164Phone(raw);
 }
 
-export function verifiedOrderContext(
-  order: CommerceOrder,
+const TRANSACTIONAL_ORDER_TRIGGER_SET = new Set([
+  "ORDER_CREATED",
+  "ORDER_PAID",
+  "ORDER_CANCELLED",
+  "SHIPMENT_CREATED",
+  "TRACKING_ASSIGNED",
+  "IN_TRANSIT",
+  "OUT_FOR_DELIVERY",
+  "DELIVERY_ATTEMPT_FAILED",
+  "DELIVERED",
+  "MISSING_CUSTOMER_EMAIL",
+]);
+
+const ORDER_CONDITIONAL_TRANSACTIONAL_SET = new Set([
+  "FIRST_PURCHASE",
+  "PRODUCT_REVIEW_REQUEST",
+]);
+
+export function usesTransactionalEligibility(trigger: string, templateCategory?: string | null): boolean {
+  if (TRANSACTIONAL_ORDER_TRIGGER_SET.has(trigger)) {
+    return !templateCategory || templateCategory.toUpperCase() === "UTILITY";
+  }
+  if (ORDER_CONDITIONAL_TRANSACTIONAL_SET.has(trigger)) {
+    return (templateCategory ?? "UTILITY").toUpperCase() === "UTILITY";
+  }
+  return false;
+}
+
+const CONSENT_ATTRIBUTE_KEYS = new Set([
+  "whatsapp_opt_in",
+  "whatsapp_optin",
+  "is_whatsapp_opt_in",
+  "opt_in_whatsapp",
+  "whatsapp_consent",
+  "whatsapp_order_updates",
+  "whatsapp_updates",
+  "whatsapp_transactional_opt_in",
+  "send_whatsapp_updates",
+  "order_notifications_whatsapp",
+  "whatsapp_notification",
+  "whatsapp_notifications",
+  "wa_opt_in",
+  "wa_consent",
+  "wa_order_updates",
+  "transactional_whatsapp",
+  "transactional_whatsapp_consent",
+  "order_whatsapp_consent",
+  "order_updates_whatsapp",
+  "order_updates_on_whatsapp",
+  "notify_on_whatsapp",
+  "checkout_whatsapp_opt_in",
+]);
+
+const CONSENT_TIMESTAMP_ATTRIBUTE_KEYS = new Set([
+  "whatsapp_order_updates_at",
+  "whatsapp_opt_in_at",
+  "consent_timestamp",
+]);
+
+const CONSENT_TAGS = new Set([
+  "whatsapp_opt_in",
+  "whatsapp-opt-in",
+  "whatsapp_consent",
+  "whatsapp-consent",
+  "whatsapp_order_updates",
+  "whatsapp-order-updates",
+  "wa_opt_in",
+  "transactional_whatsapp",
+]);
+
+const OPT_OUT_TAGS = new Set([
+  "whatsapp_opt_out",
+  "whatsapp-opt-out",
+  "do_not_whatsapp",
+  "do-not-whatsapp",
+]);
+
+const AFFIRMATIVE_VALUES = new Set(["true", "yes", "1", "on", "checked", "opted_in", "opted-in", "subscribed", "granted", "accept", "accepted"]);
+const NEGATIVE_VALUES = new Set(["false", "no", "0", "off", "unchecked", "opted_out", "opted-out", "unsubscribed", "denied", "opt_out"]);
+
+export type OrderPermissionSignal = {
+  status: "GRANTED" | "DENIED" | "UNSUBSCRIBED" | "NONE";
+  source: string | null;
+  evidence: string | null;
+  at: Date | null;
+};
+
+function parseTimestamp(value: Date | string | null | undefined): Date | null {
+  if (!value) return null;
+  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value : null;
+  const parsed = new Date(value);
+  return Number.isFinite(parsed.getTime()) ? parsed : null;
+}
+
+export function extractOrderPermissionSignal(input: {
+  customAttributes?: Array<{ key?: string | null; name?: string | null; value?: unknown }> | null;
+  tags?: string[] | string | null;
+  whatsAppMarketingConsent?: { state?: string | null; updatedAt?: string | null } | null;
+  metafield?: { value?: string | null; updatedAt?: string | null } | null;
+  orderCreatedAt?: Date | string | null;
+}): OrderPermissionSignal {
+  const attributes = Array.isArray(input.customAttributes) ? input.customAttributes : [];
+  let attrTimestamp: Date | null = null;
+  let revokedTimestamp: Date | null = null;
+  const orderTimestamp = parseTimestamp(input.orderCreatedAt);
+  for (const attr of attributes) {
+    const rawKey = typeof attr?.key === "string" ? attr.key : typeof attr?.name === "string" ? attr.name : "";
+    const normKey = rawKey.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+    if (normKey && CONSENT_TIMESTAMP_ATTRIBUTE_KEYS.has(normKey) && typeof attr?.value === "string") {
+      const parsed = parseTimestamp(attr.value);
+      if (parsed && (!orderTimestamp || parsed.getTime() <= orderTimestamp.getTime() + 300_000)) {
+        if (!attrTimestamp || parsed < attrTimestamp) attrTimestamp = parsed;
+      }
+    } else if (normKey === "whatsapp_order_updates_revoked_at" && typeof attr?.value === "string") {
+      const parsed = parseTimestamp(attr.value);
+      if (parsed && (!orderTimestamp || parsed.getTime() <= orderTimestamp.getTime() + 300_000) && (!revokedTimestamp || parsed > revokedTimestamp)) revokedTimestamp = parsed;
+    }
+  }
+  let affirmativeSignal: OrderPermissionSignal | null = null;
+  for (const attr of attributes) {
+    const rawKey = typeof attr?.key === "string" ? attr.key : typeof attr?.name === "string" ? attr.name : "";
+    const normKey = rawKey.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+    if (!normKey || !CONSENT_ATTRIBUTE_KEYS.has(normKey)) continue;
+    const val = typeof attr?.value === "boolean"
+      ? String(attr.value)
+      : typeof attr?.value === "number"
+        ? String(attr.value)
+        : typeof attr?.value === "string"
+          ? attr.value.trim().toLowerCase()
+          : "";
+    if (NEGATIVE_VALUES.has(val)) {
+      return { status: "DENIED", source: "CHECKOUT_ATTRIBUTE", evidence: `attr:${normKey}=${val}`, at: revokedTimestamp ?? orderTimestamp };
+    }
+    if (AFFIRMATIVE_VALUES.has(val)) {
+      affirmativeSignal ??= { status: "GRANTED", source: "CHECKOUT_ATTRIBUTE", evidence: `attr:${normKey}=${val}`, at: attrTimestamp };
+    }
+  }
+
+  if (revokedTimestamp && (!attrTimestamp || revokedTimestamp >= attrTimestamp)) {
+    return { status: "DENIED", source: "CHECKOUT_ATTRIBUTE", evidence: "attr:whatsapp_order_updates_revoked_at", at: revokedTimestamp };
+  }
+
+  const tagList = Array.isArray(input.tags)
+    ? input.tags
+    : typeof input.tags === "string"
+      ? input.tags.split(",")
+      : [];
+  for (const rawTag of tagList) {
+    const tag = typeof rawTag === "string" ? rawTag.trim().toLowerCase() : "";
+    if (!tag) continue;
+    if (OPT_OUT_TAGS.has(tag)) {
+      return { status: "DENIED", source: "ORDER_CONSENT_TAG", evidence: `tag:${tag}`, at: orderTimestamp };
+    }
+    if (CONSENT_TAGS.has(tag)) {
+      affirmativeSignal ??= { status: "GRANTED", source: "ORDER_CONSENT_TAG", evidence: `tag:${tag}`, at: null };
+    }
+  }
+
+  const metaVal = typeof input.metafield?.value === "string" ? input.metafield.value.trim().toLowerCase() : "";
+  if (NEGATIVE_VALUES.has(metaVal)) {
+    return { status: "DENIED", source: "CUSTOMER_METAFIELD", evidence: `metafield:${metaVal}`, at: parseTimestamp(input.metafield?.updatedAt) };
+  }
+  if (AFFIRMATIVE_VALUES.has(metaVal)) {
+    return { status: "GRANTED", source: "CUSTOMER_METAFIELD", evidence: `metafield:${metaVal}`, at: parseTimestamp(input.metafield?.updatedAt) };
+  }
+
+  const consentState = input.whatsAppMarketingConsent?.state?.toUpperCase() ?? "";
+  const consentAt = parseTimestamp(input.whatsAppMarketingConsent?.updatedAt);
+  if (consentState === "UNSUBSCRIBED") {
+    return { status: "UNSUBSCRIBED", source: "SHOPIFY_WHATSAPP_UNSUBSCRIBED", evidence: "consent:UNSUBSCRIBED", at: consentAt };
+  }
+  if (affirmativeSignal) return affirmativeSignal;
+  if (consentState === "SUBSCRIBED") {
+    return { status: "GRANTED", source: "SHOPIFY_WHATSAPP_SUBSCRIBED", evidence: "consent:SUBSCRIBED", at: consentAt };
+  }
+  return { status: "NONE", source: null, evidence: null, at: null };
+}
+
+export type OrderPhoneResolutionResult =
+  | { ok: true; phone: string }
+  | { ok: false; code: "MISSING_PHONE" | "INVALID_PHONE" | "PHONE_MISMATCH"; reason: string };
+
+export function resolveOrderPhoneInfo(
+  order: Pick<CommerceOrder, "phone" | "shippingAddress" | "customer" | "currentTotalPriceSet">,
   trigger: string,
-  options?: { fulfillmentId?: string | null; destinationPhone?: string | null; requirePaid?: boolean },
-) {
-  if(trigger==="ORDER_CANCELLED"?!order.cancelledAt:!!order.cancelledAt)return null;
-  if(trigger==="ORDER_PAID"&&order.displayFinancialStatus!=="PAID")return null;
-  if(trigger==="FIRST_PURCHASE"){
-    if(Number(order.customer?.numberOfOrders??0)!==1)return null;
-    if(options?.requirePaid&&order.displayFinancialStatus!=="PAID")return null;
-  }
-  if(trigger==="MISSING_CUSTOMER_EMAIL"){
-    const hasEmail = Boolean(order.email?.trim() || order.customer?.defaultEmailAddress?.emailAddress?.trim());
-    if(hasEmail)return null;
-  }
-  const fulfillment = SHIPMENT_TRIGGER_SET.has(trigger)
-    ? selectFulfillment(order.fulfillments, trigger, options?.fulfillmentId)
-    : null;
-  if (SHIPMENT_TRIGGER_SET.has(trigger)) {
-    if (!fulfillment || !isFulfillmentStatusCurrent(trigger, fulfillment)) return null;
-  }
-  const c=order.customer,p=c?.defaultPhoneNumber;
+  options?: { destinationPhone?: string | null; fulfillment?: CommerceFulfillment | null },
+): OrderPhoneResolutionResult {
+  const c = order.customer, p = c?.defaultPhoneNumber;
   const countryHint = order.shippingAddress?.country ?? null;
   const currencyOrPrefixHint = order.currentTotalPriceSet?.shopMoney?.currencyCode ?? null;
-  const customerPhone=normalizeOrderPhoneCandidate(p?.phoneNumber,countryHint,currencyOrPrefixHint);
+  const rawCustomer = p?.phoneNumber?.trim() ?? "";
+  const rawDest = SHIPMENT_TRIGGER_SET.has(trigger)
+    ? (options?.destinationPhone ?? options?.fulfillment?.destinationPhone ?? "")?.trim() ?? ""
+    : "";
+  const rawShipping = order.shippingAddress?.phone?.trim() ?? "";
+  const rawOrder = order.phone?.trim() ?? "";
+
+  if (!rawDest && !rawShipping && !rawOrder && !rawCustomer) {
+    return { ok: false, code: "MISSING_PHONE", reason: "Missing customer or shipping phone number" };
+  }
+
+  const customerPhone = normalizeOrderPhoneCandidate(rawCustomer, countryHint, currencyOrPrefixHint);
   const phonePrefixHint = customerPhone ?? currencyOrPrefixHint;
-  const destinationPhone=SHIPMENT_TRIGGER_SET.has(trigger)?normalizeOrderPhoneCandidate(options?.destinationPhone??fulfillment?.destinationPhone,countryHint,phonePrefixHint):null;
-  const shippingPhone=normalizeOrderPhoneCandidate(order.shippingAddress?.phone,countryHint,phonePrefixHint);
-  const orderPhone=normalizeOrderPhoneCandidate(order.phone,countryHint,phonePrefixHint);
-  const phone=destinationPhone??shippingPhone??orderPhone??customerPhone;
-  // Require verified Shopify SUBSCRIBED consent and prevent routing to a phone
-  // that conflicts with the subscribed Shopify customer number.
-  if(!c||!phone||p?.whatsAppMarketingConsent?.state!=="SUBSCRIBED")return null;
-  if(customerPhone && ([destinationPhone,shippingPhone,orderPhone].some(candidate=>candidate && candidate!==customerPhone)))return null;
+  const destinationPhone = rawDest ? normalizeOrderPhoneCandidate(rawDest, countryHint, phonePrefixHint) : null;
+  const shippingPhone = rawShipping ? normalizeOrderPhoneCandidate(rawShipping, countryHint, phonePrefixHint) : null;
+  const orderPhone = rawOrder ? normalizeOrderPhoneCandidate(rawOrder, countryHint, phonePrefixHint) : null;
+
+  if ((rawDest && !destinationPhone) || (rawShipping && !shippingPhone) || (rawOrder && !orderPhone) || (rawCustomer && !customerPhone)) {
+    const fallback = destinationPhone ?? shippingPhone ?? orderPhone ?? customerPhone;
+    if (!fallback) {
+      return { ok: false, code: "INVALID_PHONE", reason: "Invalid customer or shipping phone number" };
+    }
+  }
+
+  const phone = destinationPhone ?? shippingPhone ?? orderPhone ?? customerPhone;
+  if (!phone) {
+    return { ok: false, code: "INVALID_PHONE", reason: "Invalid customer or shipping phone number" };
+  }
+
+  if (customerPhone && [destinationPhone, shippingPhone, orderPhone].some((candidate) => candidate && candidate !== customerPhone)) {
+    return {
+      ok: false,
+      code: "PHONE_MISMATCH",
+      reason: "Conflicting fulfillment destination, shipping, order, or customer phone numbers",
+    };
+  }
+  return { ok: true, phone };
+}
+
+export type StoredTransactionalPermission = {
+  grantedAt: Date | string;
+  revokedAt?: Date | string | null;
+  source?: string | null;
+  evidence?: string | null;
+};
+
+export type OrderEligibilityOptions = {
+  fulfillmentId?: string | null;
+  destinationPhone?: string | null;
+  requirePaid?: boolean;
+  templateCategory?: string | null;
+  transactionalPermission?: StoredTransactionalPermission | null;
+  suppression?: { lastOptOutAt: Date | string } | null;
+};
+
+export type VerifiedOrderContextData = {
+  phone: string;
+  permissionSource: string;
+  values: Record<string, string>;
+  customer: {
+    firstName: string | null;
+    lastName: string | null;
+    email: string | null | undefined;
+    phone: string;
+    numberOfOrders: string | number;
+    amountSpent: string;
+    currencyCode: string;
+  };
+};
+
+export type OrderEligibilityResult =
+  | { eligible: true; context: VerifiedOrderContextData }
+  | { eligible: false; code: string; reason: string; phone?: string };
+
+function fulfillmentIneligibilityReason(trigger: string, fulfillment: CommerceFulfillment): string {
+  const status = fulfillment.status?.toUpperCase() ?? "";
+  const display = fulfillment.displayStatus?.toUpperCase() ?? "";
+  if (status !== "SUCCESS") {
+    return `Incorrect fulfillment status for ${trigger} (status: ${status || "UNKNOWN"})`;
+  }
+  if ((trigger === "DELIVERED" || trigger === "PRODUCT_REVIEW_REQUEST") && !isFulfillmentDelivered(fulfillment)) {
+    return display === "FULFILLED"
+      ? "Fulfillment marked fulfilled without confirmed delivery"
+      : `Incorrect fulfillment status for ${trigger} (current: ${display || "UNKNOWN"})`;
+  }
+  if (isFulfillmentDelivered(fulfillment) && trigger !== "DELIVERED" && trigger !== "PRODUCT_REVIEW_REQUEST") {
+    return `Incorrect fulfillment status: shipment already delivered before ${trigger}`;
+  }
+  if ((trigger === "TRACKING_ASSIGNED" || trigger === "SHIPMENT_CREATED") && !fulfillment.trackingInfo.some((t) => Boolean(t.number?.trim()))) {
+    return `Incorrect fulfillment status: no tracking number assigned for ${trigger}`;
+  }
+  return `Incorrect fulfillment status for ${trigger} (current: ${display || "UNKNOWN"})`;
+}
+
+export function evaluateOrderAutomationEligibility(
+  order: CommerceOrder,
+  trigger: string,
+  options?: OrderEligibilityOptions,
+): OrderEligibilityResult {
+  if (trigger === "ORDER_CANCELLED") {
+    if (!order.cancelledAt) {
+      return { eligible: false, code: "NOT_CANCELLED", reason: "Order is not cancelled" };
+    }
+  } else if (order.cancelledAt) {
+    return { eligible: false, code: "CANCELLED_ORDER", reason: "Order is cancelled" };
+  }
+
+  if (trigger === "ORDER_PAID" && order.displayFinancialStatus !== "PAID") {
+    return {
+      eligible: false,
+      code: "PAYMENT_NOT_CONFIRMED",
+      reason: `Order payment is not confirmed (status: ${order.displayFinancialStatus || "UNKNOWN"})`,
+    };
+  }
+
+  if (trigger === "FIRST_PURCHASE") {
+    if (Number(order.customer?.numberOfOrders ?? 0) !== 1) {
+      return { eligible: false, code: "NOT_FIRST_PURCHASE", reason: "Customer order count is not 1" };
+    }
+    if (options?.requirePaid && order.displayFinancialStatus !== "PAID") {
+      return {
+        eligible: false,
+        code: "PAYMENT_NOT_CONFIRMED",
+        reason: `Order payment is not confirmed (status: ${order.displayFinancialStatus || "UNKNOWN"})`,
+      };
+    }
+  }
+
+  if (trigger === "MISSING_CUSTOMER_EMAIL") {
+    const hasEmail = Boolean(order.email?.trim() || order.customer?.defaultEmailAddress?.emailAddress?.trim());
+    if (hasEmail) {
+      return { eligible: false, code: "EMAIL_ALREADY_PRESENT", reason: "Customer email already exists on order" };
+    }
+  }
+
+  let fulfillment: CommerceFulfillment | null = null;
+  if (SHIPMENT_TRIGGER_SET.has(trigger)) {
+    const list = order.fulfillments ?? [];
+    if (trigger === "PRODUCT_REVIEW_REQUEST") {
+      const active = list.filter((f) => !isCancelledFulfillment(f));
+      if (!list.length) {
+        return { eligible: false, code: "FULFILLMENT_NOT_FOUND", reason: "Fulfillment record not found on order" };
+      }
+      if (!active.length) {
+        return { eligible: false, code: "FULFILLMENT_CANCELLED", reason: "All order fulfillments were cancelled or voided" };
+      }
+      if (active.some((f) => !isFulfillmentDelivered(f))) {
+        return { eligible: false, code: "INCORRECT_FULFILLMENT_STATUS", reason: "Partial delivery: awaiting delivery of all active shipments" };
+      }
+      fulfillment = selectFulfillment(order.fulfillments, trigger, options?.fulfillmentId);
+    } else {
+      if (!options?.fulfillmentId) {
+        return { eligible: false, code: "FULFILLMENT_NOT_FOUND", reason: "Missing fulfillment ID for shipment notification" };
+      }
+      const matched = list.find((f) => f.id === options.fulfillmentId);
+      if (!matched) {
+        return { eligible: false, code: "FULFILLMENT_NOT_FOUND", reason: "Fulfillment record not found on order" };
+      }
+      if (isCancelledFulfillment(matched)) {
+        return { eligible: false, code: "FULFILLMENT_CANCELLED", reason: "Fulfillment was cancelled or voided" };
+      }
+      fulfillment = matched;
+    }
+    if (!fulfillment || !isFulfillmentStatusCurrent(trigger, fulfillment)) {
+      return {
+        eligible: false,
+        code: "INCORRECT_FULFILLMENT_STATUS",
+        reason: fulfillment ? fulfillmentIneligibilityReason(trigger, fulfillment) : "Fulfillment record not found on order",
+      };
+    }
+  }
+
+  const phoneResult = resolveOrderPhoneInfo(order, trigger, {
+    destinationPhone: options?.destinationPhone,
+    fulfillment,
+  });
+  if (!phoneResult.ok) {
+    return { eligible: false, code: phoneResult.code, reason: phoneResult.reason };
+  }
+  const phone = phoneResult.phone;
+
+  const c = order.customer;
+  const p = c?.defaultPhoneNumber;
+  const signal = extractOrderPermissionSignal({
+    customAttributes: [
+      ...(order.customAttributes ?? []),
+      ...order.lineItems.nodes.flatMap((item) => item.customAttributes ?? []),
+    ],
+    tags: order.tags,
+    whatsAppMarketingConsent: p?.whatsAppMarketingConsent,
+    metafield: c?.metafield,
+    orderCreatedAt: order.processedAt ?? order.createdAt,
+  });
+
+  const suppressionAt = parseTimestamp(options?.suppression?.lastOptOutAt);
+  const storedPerm = options?.transactionalPermission;
+  const storedGrantAt = parseTimestamp(storedPerm?.grantedAt);
+  const storedRevokedAt = parseTimestamp(storedPerm?.revokedAt);
+  const storedGrantValid = Boolean(
+    storedGrantAt &&
+    (!storedRevokedAt || storedGrantAt > storedRevokedAt) &&
+    (!suppressionAt || storedGrantAt > suppressionAt),
+  );
+  // An inline order signal can only satisfy permission after a prior revocation/suppression if its
+  // timestamp is explicitly known and strictly newer than every revocation/suppression timestamp.
+  const latestBlockAt =
+    suppressionAt && storedRevokedAt
+      ? (suppressionAt > storedRevokedAt ? suppressionAt : storedRevokedAt)
+      : suppressionAt ?? storedRevokedAt;
+  const signalGrantFresh = Boolean(
+    signal.status === "GRANTED" &&
+    (!latestBlockAt || (signal.at && signal.at.getTime() > latestBlockAt.getTime())),
+  );
+
+  // Explicit opt-outs and suppressions fail closed for both transactional and marketing flows.
+  if (suppressionAt && !storedGrantValid && !signalGrantFresh) {
+    return { eligible: false, code: "OPTED_OUT", reason: "Recipient opted out via WhatsApp STOP", phone };
+  }
+  if (signal.status === "DENIED") {
+    return { eligible: false, code: "OPTED_OUT", reason: `Order declined WhatsApp permission (${signal.evidence ?? "denied"})`, phone };
+  }
+
+  const isTransactional = usesTransactionalEligibility(trigger, options?.templateCategory);
+  let permissionSource: string | null = null;
+
+  if (isTransactional) {
+    if (storedRevokedAt && (!storedGrantAt || storedRevokedAt >= storedGrantAt) && !signalGrantFresh) {
+      return { eligible: false, code: "OPTED_OUT", reason: "Transactional WhatsApp permission was revoked", phone };
+    }
+    if (signal.status === "UNSUBSCRIBED" && !storedGrantValid) {
+      return { eligible: false, code: "OPTED_OUT", reason: "Customer unsubscribed from Shopify WhatsApp messages", phone };
+    }
+
+    if (signalGrantFresh) {
+      permissionSource = signal.source ?? "ORDER_PERMISSION";
+    } else if (storedGrantValid) {
+      permissionSource = storedPerm?.source ?? "STORED_TRANSACTIONAL_PERMISSION";
+    } else {
+      const mktState = p?.whatsAppMarketingConsent?.state ?? "NONE";
+      return {
+        eligible: false,
+        code: "MISSING_PERMISSION",
+        reason: `Missing verified transactional WhatsApp permission for order updates (marketing consent: ${mktState})`,
+        phone,
+      };
+    }
+  } else {
+    if (signal.status === "UNSUBSCRIBED") {
+      return { eligible: false, code: "OPTED_OUT", reason: "Customer unsubscribed from Shopify WhatsApp marketing", phone };
+    }
+    if (!c || p?.whatsAppMarketingConsent?.state !== "SUBSCRIBED") {
+      const mktState = p?.whatsAppMarketingConsent?.state ?? "NONE";
+      return {
+        eligible: false,
+        code: "MISSING_MARKETING_CONSENT",
+        reason: `Missing verified Shopify WhatsApp marketing subscription (current: ${mktState})`,
+        phone,
+      };
+    }
+    permissionSource = "SHOPIFY_WHATSAPP_SUBSCRIBED";
+  }
 
   const trackingNumbers = [...new Set((fulfillment?.trackingInfo ?? []).map((t) => t.number?.trim()).filter((v): v is string => Boolean(v)))];
   const trackingCompanies = [...new Set((fulfillment?.trackingInfo ?? []).map((t) => t.company?.trim()).filter((v): v is string => Boolean(v)))];
@@ -232,23 +651,47 @@ export function verifiedOrderContext(
   const displayStatusKey = fulfillment && isFulfillmentDelivered(fulfillment) ? "DELIVERED" : rawDisplayStatus;
   const productLink = resolveProductLink(order.lineItems.nodes);
 
-  const total=order.currentTotalPriceSet.shopMoney;
-  const address=order.shippingAddress;
-  const customer={firstName:c.firstName,lastName:c.lastName,email:c.defaultEmailAddress?.emailAddress,phone,numberOfOrders:c.numberOfOrders,amountSpent:c.amountSpent.amount,currencyCode:c.amountSpent.currencyCode};
-  const values:Record<string,string>={
-    "order.number":order.name.replace(/^#/,""),
-    "order.products":order.lineItems.pageInfo.hasNextPage?"":order.lineItems.nodes.map(i=>i.name+" × "+i.quantity).join(", "),
-    "order.total":Number.isFinite(Number(total.amount))?Number(total.amount).toFixed(2):"",
-    "order.currency":total.currencyCode,
-    "order.shippingAddress":address?[address.address1,address.address2,address.city,address.province,address.zip,address.country].filter(Boolean).join(", "):"",
-    "shipment.trackingNumber":trackingNumbers.join(", "),
-    "shipment.carrier":trackingCompanies.join(", "),
-    "shipment.trackingUrl":trackingUrl,
-    "shipment.status":SHIPMENT_STATUS_LABELS[displayStatusKey]??(displayStatusKey?displayStatusKey.replaceAll("_"," ").toLowerCase():""),
-    "product.url":productLink.url,
-    "product.handle":productLink.handle,
+  const total = order.currentTotalPriceSet.shopMoney;
+  const address = order.shippingAddress;
+  const nameParts = address?.name?.trim() ? address.name.trim().split(/\s+/) : [];
+  const fallbackFirstName = address?.firstName ?? (nameParts[0] || null);
+  const fallbackLastName = address?.lastName ?? (nameParts.length > 1 ? nameParts.slice(1).join(" ") : null);
+
+  const customer = {
+    firstName: c?.firstName ?? fallbackFirstName,
+    lastName: c?.lastName ?? fallbackLastName,
+    email: c?.defaultEmailAddress?.emailAddress ?? order.email ?? null,
+    phone,
+    numberOfOrders: c?.numberOfOrders ?? 1,
+    amountSpent: c?.amountSpent?.amount ?? total.amount,
+    currencyCode: c?.amountSpent?.currencyCode ?? total.currencyCode,
   };
-  return {phone,values,customer};
+  const values: Record<string, string> = {
+    "order.number": order.name.replace(/^#/, ""),
+    "order.products": order.lineItems.pageInfo.hasNextPage ? "" : order.lineItems.nodes.map((i) => i.name + " × " + i.quantity).join(", "),
+    "order.total": Number.isFinite(Number(total.amount)) ? Number(total.amount).toFixed(2) : "",
+    "order.currency": total.currencyCode,
+    "order.shippingAddress": address ? [address.address1, address.address2, address.city, address.province, address.zip, address.country].filter(Boolean).join(", ") : "",
+    "shipment.trackingNumber": trackingNumbers.join(", "),
+    "shipment.carrier": trackingCompanies.join(", "),
+    "shipment.trackingUrl": trackingUrl,
+    "shipment.status": SHIPMENT_STATUS_LABELS[displayStatusKey] ?? (displayStatusKey ? displayStatusKey.replaceAll("_", " ").toLowerCase() : ""),
+    "product.url": productLink.url,
+    "product.handle": productLink.handle,
+  };
+  return {
+    eligible: true,
+    context: { phone, permissionSource: permissionSource!, values, customer },
+  };
+}
+
+export function verifiedOrderContext(
+  order: CommerceOrder,
+  trigger: string,
+  options?: OrderEligibilityOptions,
+) {
+  const result = evaluateOrderAutomationEligibility(order, trigger, options);
+  return result.eligible ? result.context : null;
 }
 
 export type CheckoutCustomerInfo = {

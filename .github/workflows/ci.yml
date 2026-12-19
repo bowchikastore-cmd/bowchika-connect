@@ -71,6 +71,8 @@ jobs:
         run: npx vite-node app/shopify-sync.shared.test.mjs
       - name: Shopify order CSV parser tests
         run: npx vite-node app/shopify-order-csv.test.mjs
+      - name: Storefront checkout consent extension tests
+        run: npx vite-node extensions/bowchika-order-consent/whatsapp-order-consent.test.mjs
       - name: Production build
         run: npm run build
 

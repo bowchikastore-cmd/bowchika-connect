@@ -14,7 +14,12 @@ import {
   productionLifecycleAllowed,
   type LifecycleEventHints,
 } from "../automation-test-engine.server";
-import { normalizeOrderPhoneCandidate } from "../automation-context";
+import {
+  extractOrderPermissionSignal,
+  normalizeOrderPhoneCandidate,
+  type OrderPermissionSignal,
+} from "../automation-context";
+import { syncOrderPermissionFromSignals } from "../automation-permission.server";
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
@@ -33,12 +38,15 @@ function extractHints(topic: string, payload: unknown): LifecycleEventHints | un
         : null;
   const destination = isRecord(payload.destination) ? payload.destination : null;
   const shipping = isRecord(payload.shipping_address) ? payload.shipping_address : null;
+  const billing = isRecord(payload.billing_address) ? payload.billing_address : null;
   const currencyHint = typeof payload.currency === "string" ? payload.currency : null;
   const destCountry =
     (destination && typeof destination.country_code === "string" ? destination.country_code : null) ??
     (destination && typeof destination.country === "string" ? destination.country : null) ??
     (shipping && typeof shipping.country_code === "string" ? shipping.country_code : null) ??
-    (shipping && typeof shipping.country === "string" ? shipping.country : null);
+    (shipping && typeof shipping.country === "string" ? shipping.country : null) ??
+    (billing && typeof billing.country_code === "string" ? billing.country_code : null) ??
+    (billing && typeof billing.country === "string" ? billing.country : null);
   const destinationPhone =
     destination && typeof destination.phone === "string"
       ? normalizeOrderPhoneCandidate(destination.phone, destCountry, currencyHint ?? "INR")
@@ -47,18 +55,50 @@ function extractHints(topic: string, payload: unknown): LifecycleEventHints | un
     shipping && typeof shipping.phone === "string"
       ? normalizeOrderPhoneCandidate(shipping.phone, destCountry, currencyHint ?? "INR")
       : null;
+  const billingPhone =
+    billing && typeof billing.phone === "string"
+      ? normalizeOrderPhoneCandidate(billing.phone, destCountry, currencyHint ?? "INR")
+      : null;
   const rawPhone =
     (typeof payload.phone === "string" ? payload.phone : null) ??
     (customer && typeof customer.phone === "string" ? customer.phone : null);
-  const customerPhone = normalizeOrderPhoneCandidate(rawPhone, destCountry, currencyHint ?? "INR") ?? shippingPhone;
+  const customerPhone = normalizeOrderPhoneCandidate(rawPhone, destCountry, currencyHint ?? "INR") ?? shippingPhone ?? billingPhone;
   const rawEmail =
     (typeof payload.email === "string" ? payload.email : null) ??
     (customer && typeof customer.email === "string" ? customer.email : null);
   const customerEmail = rawEmail ? rawEmail.trim().toLowerCase() || null : null;
   const first = customer && typeof customer.first_name === "string" ? customer.first_name : "";
   const last = customer && typeof customer.last_name === "string" ? customer.last_name : "";
-  const customerName = [first, last].filter(Boolean).join(" ").trim() || null;
+  const shippingName = shipping && typeof shipping.name === "string" ? shipping.name.trim() : "";
+  const customerName = [first, last].filter(Boolean).join(" ").trim() || shippingName || null;
   const ordersCount = customer && typeof customer.orders_count === "number" ? customer.orders_count : null;
+  const noteAttributes = Array.isArray(payload.note_attributes)
+    ? payload.note_attributes.filter(isRecord).map((a) => ({
+        name: typeof a.name === "string" ? a.name : typeof a.key === "string" ? a.key : "",
+        value: a.value,
+      }))
+    : [];
+  const lineItemProperties = Array.isArray(payload.line_items)
+    ? payload.line_items.filter(isRecord).flatMap((item) =>
+        Array.isArray(item.properties)
+          ? item.properties.filter(isRecord).map((p) => ({
+              name: typeof p.name === "string" ? p.name : typeof p.key === "string" ? p.key : "",
+              value: p.value,
+            }))
+          : [],
+      )
+    : [];
+  const mergedAttributes = [...noteAttributes, ...lineItemProperties];
+  const tags = typeof payload.tags === "string" || Array.isArray(payload.tags) ? (payload.tags as string | string[]) : null;
+  const orderCreatedAt = typeof payload.created_at === "string" ? payload.created_at : null;
+  const permissionSignal: OrderPermissionSignal | null =
+    ["ORDERS_CREATE", "ORDERS_PAID", "ORDERS_CANCELLED"].includes(topic)
+      ? extractOrderPermissionSignal({
+          customAttributes: mergedAttributes.length ? mergedAttributes : null,
+          tags,
+          orderCreatedAt,
+        })
+      : null;
   return {
     customerId,
     destinationPhone,
@@ -67,6 +107,7 @@ function extractHints(topic: string, payload: unknown): LifecycleEventHints | un
     customerName,
     hasEmail: Boolean(customerEmail),
     customerNumberOfOrders: ordersCount,
+    permissionSignal,
   };
 }
 
@@ -85,7 +126,19 @@ export const action=async({request}:ActionFunctionArgs)=>{
   try{
     if(test)await captureAndPlanTestEvent(prisma,shop,receipt,hints);
     else if(liveAutomationAllowed(shop))await captureAndPlanLiveEvent(prisma,shop,receipt,hints);
-    else await captureLifecycleReceipt(prisma,shop,receipt);
+    else {
+      await captureLifecycleReceipt(prisma,shop,receipt);
+      if (hints?.permissionSignal && hints.permissionSignal.status !== "NONE" && hints.customerPhone) {
+        await syncOrderPermissionFromSignals(prisma, {
+          shop,
+          phoneNumber: hints.customerPhone,
+          customerId: hints.customerId,
+          orderId: receipt.orderId,
+          signal: hints.permissionSignal,
+          eventAt: receipt.triggeredAt,
+        });
+      }
+    }
     return new Response(null,{status:200});
   }
   catch{console.error("Lifecycle receipt persistence failed");return new Response("Try again",{status:503});}

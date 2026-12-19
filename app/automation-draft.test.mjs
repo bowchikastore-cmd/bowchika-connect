@@ -149,3 +149,68 @@ assert.equal(verifiedOrderContext(withFulfillment,"TRACKING_ASSIGNED",{fulfillme
 const indianRawPhoneOrder={...withFulfillment,phone:"09000000000",shippingAddress:{...withFulfillment.shippingAddress,country:"India",phone:"9000000000"}};
 assert.equal(verifiedOrderContext(indianRawPhoneOrder,"TRACKING_ASSIGNED",{fulfillmentId:fid,destinationPhone:"9000000000"})?.phone,"+919000000000");
 assert.equal(verifiedOrderContext({...indianRawPhoneOrder,customer:{...order.customer,defaultPhoneNumber:{phoneNumber:"+919000000000",whatsAppMarketingConsent:{state:"NOT_SUBSCRIBED",updatedAt:null}}}},"ORDER_CREATED"),null,"NOT_SUBSCRIBED consent fails closed");
+
+// Transactional permission separation: first-time & guest customers with NEVER_SUBSCRIBED + explicit permission pass transactional, while marketing still fails.
+const {evaluateOrderAutomationEligibility,extractOrderPermissionSignal}=await import("./automation-context.ts");
+const neverSubscribedFirstTime={
+  ...order,
+  customer:{...order.customer,defaultPhoneNumber:{phoneNumber:"+919000000000",whatsAppMarketingConsent:{state:"NEVER_SUBSCRIBED",updatedAt:null}}},
+};
+// Phone alone NEVER grants transactional permission.
+const missingPermRes=evaluateOrderAutomationEligibility(neverSubscribedFirstTime,"ORDER_CREATED",{templateCategory:"UTILITY"});
+assert.equal(missingPermRes.eligible,false);
+assert.equal(missingPermRes.code,"MISSING_PERMISSION");
+assert.match(missingPermRes.reason,/Missing verified transactional WhatsApp permission/);
+
+// Independent stored transactional permission grants transactional triggers (Order #1595 bug fix!) without requiring marketing consent.
+const permGrant={grantedAt:"2026-12-18T00:00:00Z",revokedAt:null,source:"CHECKOUT_ATTRIBUTE"};
+for (const txTrigger of ["ORDER_CREATED","ORDER_PAID","FIRST_PURCHASE","MISSING_CUSTOMER_EMAIL"]) {
+  const ord={...neverSubscribedFirstTime,displayFinancialStatus:txTrigger==="ORDER_PAID"?"PAID":"PARTIALLY_PAID"};
+  const res=evaluateOrderAutomationEligibility(ord,txTrigger,{templateCategory:"UTILITY",transactionalPermission:permGrant});
+  assert.equal(res.eligible,true,`Transactional ${txTrigger} succeeds with independent permission even when NEVER_SUBSCRIBED`);
+}
+// Marketing template on FIRST_PURCHASE or PRODUCT_REVIEW_REQUEST still requires marketing SUBSCRIBED.
+const mktFirstRes=evaluateOrderAutomationEligibility(neverSubscribedFirstTime,"FIRST_PURCHASE",{templateCategory:"MARKETING",transactionalPermission:permGrant});
+assert.equal(mktFirstRes.eligible,false);
+assert.equal(mktFirstRes.code,"MISSING_MARKETING_CONSENT");
+
+// COD vs Prepaid order financial check & precise skip reasons.
+const codPaidCheck=evaluateOrderAutomationEligibility({...neverSubscribedFirstTime,displayFinancialStatus:"PENDING"},"ORDER_PAID",{templateCategory:"UTILITY",transactionalPermission:permGrant});
+assert.equal(codPaidCheck.eligible,false);
+assert.equal(codPaidCheck.code,"PAYMENT_NOT_CONFIRMED");
+assert.match(codPaidCheck.reason,/PENDING/);
+assert.equal(evaluateOrderAutomationEligibility({...neverSubscribedFirstTime,displayFinancialStatus:"PENDING"},"ORDER_CREATED",{templateCategory:"UTILITY",transactionalPermission:permGrant}).eligible,true);
+
+// Guest checkout (customer === null) with Shopify-native/checkout attribute passes transactional and formats name from shippingAddress.
+const guestOrder={
+  ...neverSubscribedFirstTime,
+  customer:null,
+  phone:null,
+  customAttributes:[{key:"whatsapp_order_updates",value:"yes"}],
+  shippingAddress:{name:"Asha Rao",address1:"MG Road",address2:null,city:"Bengaluru",province:"KA",zip:"560001",country:"India",phone:"9000000000"},
+};
+const guestRes=evaluateOrderAutomationEligibility(guestOrder,"ORDER_CREATED",{templateCategory:"UTILITY"});
+assert.equal(guestRes.eligible,true,"Guest checkout with Shopify-native consent passes");
+if (guestRes.eligible) {
+  assert.equal(guestRes.context.phone,"+919000000000");
+  assert.equal(guestRes.context.customer.firstName,"Asha");
+  assert.equal(guestRes.context.permissionSource,"CHECKOUT_ATTRIBUTE");
+}
+assert.equal(extractOrderPermissionSignal({customAttributes:[{key:"WhatsApp Opt-in",value:"false"}]}).status,"DENIED");
+
+// Precise skip reasons for invalid phone, suppression opt-out, cancelled order, and incorrect fulfillment status.
+assert.equal(evaluateOrderAutomationEligibility({...guestOrder,phone:"123",shippingAddress:{...guestOrder.shippingAddress,phone:"123"}},"ORDER_CREATED",{templateCategory:"UTILITY"}).code,"INVALID_PHONE");
+assert.equal(evaluateOrderAutomationEligibility({...neverSubscribedFirstTime,cancelledAt:"2026-12-18T00:00:00Z"},"ORDER_CREATED",{templateCategory:"UTILITY",transactionalPermission:permGrant}).code,"CANCELLED_ORDER");
+assert.equal(evaluateOrderAutomationEligibility(neverSubscribedFirstTime,"ORDER_CREATED",{templateCategory:"UTILITY",transactionalPermission:permGrant,suppression:{lastOptOutAt:"2026-12-18T05:00:00Z"}}).code,"OPTED_OUT");
+assert.equal(evaluateOrderAutomationEligibility({...neverSubscribedFirstTime,fulfillments:[{...withFulfillment.fulfillments[0],displayStatus:"FULFILLED"}]},"DELIVERED",{fulfillmentId:fid,templateCategory:"UTILITY",transactionalPermission:permGrant}).code,"INCORRECT_FULFILLMENT_STATUS");
+
+// Stale order attributes (older than or equal to revocation, or without timestamp) must NEVER override STOP/revocation.
+const revokedGrant={grantedAt:"2026-12-18T10:00:00Z",revokedAt:"2026-12-18T10:05:00Z",source:"CHECKOUT_ATTRIBUTE"};
+assert.equal(evaluateOrderAutomationEligibility({...guestOrder,createdAt:"2026-12-18T10:00:00Z"},"ORDER_CREATED",{templateCategory:"UTILITY",transactionalPermission:revokedGrant}).code,"OPTED_OUT","Stale older order attribute blocked after revocation");
+assert.equal(evaluateOrderAutomationEligibility(guestOrder,"ORDER_CREATED",{templateCategory:"UTILITY",transactionalPermission:revokedGrant}).code,"OPTED_OUT","Timeless order attribute blocked after revocation");
+assert.equal(evaluateOrderAutomationEligibility({...guestOrder,createdAt:"2026-12-18T10:20:00Z",customAttributes:[{key:"whatsapp_order_updates",value:"yes"},{key:"whatsapp_order_updates_at",value:"2026-12-18T10:20:00Z"}]},"ORDER_CREATED",{templateCategory:"UTILITY",transactionalPermission:revokedGrant}).eligible,true,"Newer order consent strictly after revocation passes");
+assert.equal(extractOrderPermissionSignal({customAttributes:[{key:"whatsapp_order_updates",value:"true"},{key:"whatsapp_order_updates",value:"false"}]}).status,"DENIED","Conflicting opt-out wins");
+assert.equal(extractOrderPermissionSignal({customAttributes:[{key:"whatsapp_order_updates",value:"true"},{key:"whatsapp_order_updates_revoked_at",value:"2026-12-18T10:30:00Z"}]}).status,"DENIED","Explicit revoked timestamp wins");
+assert.equal(extractOrderPermissionSignal({customAttributes:[{key:"whatsapp_order_updates",value:"true"}],orderCreatedAt:"2026-12-18T10:00:00Z"}).at,null,"Missing timestamp must not renew older consent");
+assert.equal(extractOrderPermissionSignal({customAttributes:[{key:"fastrr_whatsapp_opt_in",value:"yes"}]}).status,"NONE","Legacy provider attributes do not grant new permission");
+console.log("Passed shared transactional vs marketing eligibility, Shopify-native/guest consent, and precise skip-reason checks.");

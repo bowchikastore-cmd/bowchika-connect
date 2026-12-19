@@ -437,3 +437,22 @@ model ShopifyShipmentSyncState {
   lastRunAt         DateTime?
   lastCompletedAt   DateTime?
 }
+
+model WhatsAppTransactionalPermission {
+  id          String    @id @default(cuid())
+  shop        String
+  phoneNumber String
+  customerId  String?
+  orderId     String?
+  scope       String    @default("ORDER_UPDATES")
+  source      String
+  evidence    String?
+  grantedAt   DateTime
+  revokedAt   DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@unique([shop, phoneNumber])
+  @@index([shop, customerId])
+  @@index([shop, orderId])
+}

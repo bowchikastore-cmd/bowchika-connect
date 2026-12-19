@@ -17,6 +17,10 @@ import {
   getWhatsAppStatusTransition,
   normalizeE164Phone,
 } from "../whatsapp-shared";
+import {
+  recordTransactionalPermission,
+  revokeTransactionalPermission,
+} from "../automation-permission.server";
 
 const MAX_WEBHOOK_BODY_BYTES = 1_000_000;
 
@@ -168,6 +172,13 @@ const processIncomingMessage = async (
             lastOptOutAt: receivedAt,
           },
         });
+        await revokeTransactionalPermission(transaction, {
+          shop,
+          phoneNumber,
+          source: "WHATSAPP_OPT_OUT",
+          evidence: `inbound:${inboundText.toLowerCase()}`,
+          revokedAt: receivedAt,
+        });
         const mirroredCustomers = await transaction.shopifyCustomerMirror.findMany({
           where: { shop },
           select: { id: true, phone: true },
@@ -202,6 +213,17 @@ const processIncomingMessage = async (
             reason: "Customer opted out via WhatsApp.",
             finishedAt: receivedAt,
           },
+        });
+      } else if (/^(start|unstop|opt\s*in|subscribe|yes\s*updates)$/i.test(inboundText)) {
+        await transaction.whatsAppContactSuppression.deleteMany({
+          where: { shop, phoneNumber, lastOptOutAt: { lt: receivedAt } },
+        });
+        await recordTransactionalPermission(transaction, {
+          shop,
+          phoneNumber,
+          source: "INBOUND_WHATSAPP_OPT_IN",
+          evidence: `inbound:${inboundText.toLowerCase()}`,
+          grantedAt: receivedAt,
         });
       }
     });
