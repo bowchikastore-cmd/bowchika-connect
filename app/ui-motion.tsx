@@ -32,6 +32,16 @@ type ConfirmProps = Pick<ButtonHTMLAttributes<HTMLButtonElement>, "className" | 
 
 // Adds friction to the existing confirmation dialog, not authorization.
 // Keyboard and assistive-technology activation remain native.
+export const MOTION_PROPS = {
+  onPointerMove: velocityTilt,
+  onPointerLeave: resetMotion,
+} as const;
+
+export const MAGNETIC_PROPS = {
+  onPointerMove: magneticMove,
+  onPointerLeave: resetMotion,
+} as const;
+
 export function HoldConfirmButton({ className = "", disabled, children }: ConfirmProps) {
   const hold = useRef<{ id: number; start: number } | null>(null);
   const accepted = useRef(false);

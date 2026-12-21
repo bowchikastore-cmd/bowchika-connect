@@ -12,6 +12,7 @@ import { changeAutomationControl } from "../automation-control.server";
 import prisma from "../db.server";
 import { getWhatsAppDeliverySettings } from "../whatsapp.server";
 import { usePreferences } from "../theme-provider";
+import { useActionToast } from "../Toast";
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const {session}=await authenticate.admin(request);
@@ -111,6 +112,11 @@ export default function SettingsPage() {
   const bridge=useAppBridge();
   const [scopeStatus,setScopeStatus]=useState("");
   const [scopeBusy,setScopeBusy]=useState(false);
+  useActionToast(fetcher.data);
+  useActionToast(scopeStatus ? { success: scopeStatus } : null);
+  const fetcherBusy = fetcher.state !== "idle";
+  const pendingKey = String(fetcher.formData?.get("key") ?? "");
+  const pendingIntent = String(fetcher.formData?.get("intent") ?? "");
   async function requestFulfillmentScope(){
     setScopeBusy(true);
     try {
@@ -141,17 +147,55 @@ export default function SettingsPage() {
           <div><h2 id="delivery-heading" style={{fontSize:16,margin:0}}>WhatsApp delivery</h2><p style={{color:"var(--bc-muted)",fontSize:13}}>Saved for this store. No server redeploy required. Turning sending back on can resume previously queued campaigns or automation jobs. In-flight requests may finish after turning off.</p></div>
           {delivery.emergencyStopped && <p style={{color:"var(--bc-text)"}} role="alert">The server emergency stop is active; outbound sending is blocked.</p>}
           {!delivery.configured && <p style={{color:"var(--bc-text)"}} role="alert">WhatsApp is not configured for this store.</p>}
-          {switches.map(item=><div key={item.key} style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:16,padding:"12px 0",borderBottom:"1px solid var(--bc-border)"}}>
-            <div><strong>{item.label}</strong><p style={{fontSize:12,color:"var(--bc-muted)",margin:"4px 0"}}>{item.description}</p></div>
-            <fetcher.Form method="post"><input type="hidden" name="key" value={item.key}/><input type="hidden" name="enabled" value={String(!item.enabled)}/><button type="submit" role="switch" aria-label={item.label} aria-checked={item.enabled} className="bc-button bc-squash-switch bc-progress-button" aria-busy={fetcher.state!=="idle"&&fetcher.formData?.get("key")===item.key} disabled={!delivery.configured||fetcher.state!=="idle"||(item.key==="automationEnabled"&&!item.enabled&&(!automationAvailable||(delivery.automationOwnerOnly&&!delivery.automationOwnerLast4)))}><span className="bc-switch-track" aria-hidden="true"><span /></span><span>{item.enabled?"ON":"OFF"}</span></button></fetcher.Form>
-          </div>)}
-          <p role="status" style={{fontSize:13,color:"var(--bc-text)"}}>Effective state: Campaigns {delivery.campaign?"ON":"OFF"} · Inbox {delivery.inbox?"ON":"OFF"} · Automations {automationAvailable&&delivery.automation?"ON":"OFF"}</p>
-          {fetcher.data?.success && <p role="status">{fetcher.data.success}</p>}
-          {fetcher.data?.error && <p style={{color:"var(--bc-text)"}} role="alert">{fetcher.data.error}</p>}
+          {switches.map(item => {
+            const switching = fetcherBusy && pendingKey === item.key;
+            return (
+              <div key={item.key} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 16, padding: "12px 0", borderBottom: "1px solid var(--bc-border)" }}>
+                <div><strong>{item.label}</strong><p style={{ fontSize: 12, color: "var(--bc-muted)", margin: "4px 0" }}>{item.description}</p></div>
+                <fetcher.Form method="post">
+                  <input type="hidden" name="key" value={item.key} />
+                  <input type="hidden" name="enabled" value={String(!item.enabled)} />
+                  <button
+                    type="submit"
+                    role="switch"
+                    aria-label={item.label}
+                    aria-checked={item.enabled}
+                    aria-busy={switching}
+                    data-loading={switching ? "true" : undefined}
+                    className="bc-button bc-squash-switch bc-progress-button"
+                    disabled={!delivery.configured || fetcherBusy || (item.key === "automationEnabled" && !item.enabled && (!automationAvailable || (delivery.automationOwnerOnly && !delivery.automationOwnerLast4)))}
+                  >
+                    <span className="bc-switch-track" aria-hidden="true"><span /></span>
+                    <span>{switching ? "Saving…" : item.enabled ? "ON" : "OFF"}</span>
+                  </button>
+                </fetcher.Form>
+              </div>
+            );
+          })}
+          <p role="status" style={{ fontSize: 13, color: "var(--bc-text)" }}>Effective state: Campaigns {delivery.campaign ? "ON" : "OFF"} · Inbox {delivery.inbox ? "ON" : "OFF"} · Automations {automationAvailable && delivery.automation ? "ON" : "OFF"}</p>
+          {fetcher.data?.success && <p role="status" style={{ color: "var(--bc-success)" }}>{fetcher.data.success}</p>}
+          {fetcher.data?.error && <p style={{ color: "var(--bc-danger)" }} role="alert">{fetcher.data.error}</p>}
           {ownerCheck && delivery.master && !delivery.campaignPreference && !delivery.inboxPreference &&
-            <fetcher.Form method="post"><button className="bc-button" name="intent" value="owner-check" disabled={fetcher.state!=="idle"}>Send one utility test to verified owner</button></fetcher.Form>}
-          {liveCapture && <div><p style={{fontSize:13,color:"var(--bc-muted)"}}>Shopify lifecycle capture is separate from automatic sending. Grant read-only fulfillment access, then register webhooks to verify shipping and delivery events.</p><button type="button" className="bc-button" onClick={requestFulfillmentScope} disabled={scopeBusy}>{scopeBusy?"Checking fulfillment access…":"Grant fulfillment access"}</button>{scopeStatus && <p role="status">{scopeStatus}</p>}<fetcher.Form method="post"><button className="bc-button" name="intent" value="register-live-events" disabled={fetcher.state!=="idle"}>Register Shopify order webhooks</button></fetcher.Form><fetcher.Form method="post" style={{marginTop:10,display:"flex",flexWrap:"wrap",gap:8,alignItems:"center"}}><input name="phoneNumber" type="tel" placeholder="+919876543210" aria-label="Phone for order update permission" className="bc-input" style={{maxWidth:180}}/><label style={{fontSize:12,color:"var(--bc-muted)",display:"flex",alignItems:"center",gap:6}}><input type="checkbox" name="confirmed" value="yes"/>Recipient opted into order updates on WhatsApp</label><button className="bc-button" name="intent" value="record-transactional-permission" disabled={fetcher.state!=="idle"}>Save order permission</button></fetcher.Form></div>}
-          {probe && <fetcher.Form method="post"><button className="bc-button" name="intent" value="register-dev-events" disabled={fetcher.state!=="idle"}>Register Dev order and fulfilment webhooks</button></fetcher.Form>}
+            <fetcher.Form method="post"><button className="bc-button bc-progress-button" name="intent" value="owner-check" aria-busy={fetcherBusy && pendingIntent === "owner-check"} disabled={fetcherBusy}>{fetcherBusy && pendingIntent === "owner-check" ? "Sending utility test…" : "Send one utility test to verified owner"}</button></fetcher.Form>}
+          {liveCapture && <div style={{ display: "grid", gap: 10 }}>
+            <p style={{ fontSize: 13, color: "var(--bc-muted)", margin: 0 }}>Shopify lifecycle capture is separate from automatic sending. Grant read-only fulfillment access, then register webhooks to verify shipping and delivery events.</p>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+              <button type="button" className="bc-button bc-progress-button" aria-busy={scopeBusy} onClick={requestFulfillmentScope} disabled={scopeBusy}>{scopeBusy ? "Checking fulfillment access…" : "Grant fulfillment access"}</button>
+              <fetcher.Form method="post"><button className="bc-button bc-button-primary bc-progress-button" name="intent" value="register-live-events" aria-busy={fetcherBusy && pendingIntent === "register-live-events"} disabled={fetcherBusy}>{fetcherBusy && pendingIntent === "register-live-events" ? "Registering webhooks…" : "Register Shopify order webhooks"}</button></fetcher.Form>
+            </div>
+            {scopeStatus && <p role="status" style={{ margin: 0 }}>{scopeStatus}</p>}
+            <fetcher.Form method="post" style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+              <input name="phoneNumber" type="tel" placeholder="+919876543210" aria-label="Phone for order update permission" className="bc-input" style={{ maxWidth: 190 }} />
+              <label style={{ fontSize: 12, color: "var(--bc-muted)", display: "flex", alignItems: "center", gap: 6 }}>
+                <input type="checkbox" name="confirmed" value="yes" />
+                Recipient opted into order updates on WhatsApp
+              </label>
+              <button className="bc-button bc-progress-button" name="intent" value="record-transactional-permission" aria-busy={fetcherBusy && pendingIntent === "record-transactional-permission"} disabled={fetcherBusy}>
+                {fetcherBusy && pendingIntent === "record-transactional-permission" ? "Saving permission…" : "Save order permission"}
+              </button>
+            </fetcher.Form>
+          </div>}
+          {probe && <fetcher.Form method="post"><button className="bc-button bc-progress-button" name="intent" value="register-dev-events" aria-busy={fetcherBusy && pendingIntent === "register-dev-events"} disabled={fetcherBusy}>{fetcherBusy && pendingIntent === "register-dev-events" ? "Registering Dev events…" : "Register Dev order and fulfilment webhooks"}</button></fetcher.Form>}
           <p style={{fontSize:12,color:"var(--bc-muted)"}}>{probe ? <span>Cloudflare Dev scheduler · Simulation only · Last check-in {lastProbe ? indiaTime(lastProbe) : "pending"} · Test window ends {indiaTime(new Date(until))}. No messages are sent.</span> : <span>Last worker contact: {delivery.lastWorkerAt ? indiaTime(delivery.lastWorkerAt) : "Not recorded yet"}. The scheduler must be running to process campaigns when the browser is closed.</span>}</p>
         </section>
         <section className="bc-settings-group" aria-labelledby="appearance-heading">

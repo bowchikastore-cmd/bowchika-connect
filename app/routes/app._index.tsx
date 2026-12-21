@@ -4,7 +4,7 @@ import { getWhatsAppDeliverySettings } from "../whatsapp.server";
 import { dashboardSpend,campaignReports } from "../campaign-report.server";
 import {refreshOwnerFeed} from "../owner-feed.server";
 import type { HeadersFunction, LoaderFunctionArgs } from "react-router";
-import { Form, Link, useLoaderData, useRouteError } from "react-router";
+import { Form, Link, useLoaderData, useNavigation, useRouteError } from "react-router";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 import prisma from "../db.server";
 import { authenticate } from "../shopify.server";
@@ -174,6 +174,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 
 export default function Dashboard() {
   const data = useLoaderData<typeof loader>();
+  const navigation = useNavigation();
+  const applyingRange = navigation.state !== "idle";
   const sentBase = data.sentMessageCount;
   const deliveryRate = sentBase > 0 ? Math.round((data.deliveredMessageCount / sentBase) * 100) : null;
   const readRate = sentBase > 0 ? Math.round((data.readMessageCount / sentBase) * 100) : null;
@@ -225,10 +227,12 @@ export default function Dashboard() {
             <span>Campaign and message activity · India Standard Time</span>
           </div>
           <div className="bc-dashboard-date-fields">
-            <label>From<input type="date" name="from" defaultValue={data.from} /></label>
+            <label>From<input className="bc-input" type="date" name="from" defaultValue={data.from} /></label>
             <span className="bc-dashboard-date-separator">to</span>
-            <label>To<input type="date" name="to" defaultValue={data.to} /></label>
-            <button className="bc-button bc-button-primary" type="submit">Apply range</button>
+            <label>To<input className="bc-input" type="date" name="to" defaultValue={data.to} /></label>
+            <button className="bc-button bc-button-primary bc-progress-button" type="submit" aria-busy={applyingRange} disabled={applyingRange}>
+              {applyingRange ? "Applying…" : "Apply range"}
+            </button>
           </div>
           <div className="bc-dashboard-toolbar-note">Customer and order totals are all-time.</div>
         </Form>

@@ -27,6 +27,8 @@ import {
   type DedupeDryRunReport,
 } from "../abandoned-checkout.server";
 import { AutomationTabs } from "../AutomationTabs";
+import { useActionToast } from "../Toast";
+import { magneticMove, resetMotion } from "../ui-motion";
 import prisma from "../db.server";
 import { indiaTime } from "../india-time";
 import { authenticate } from "../shopify.server";
@@ -542,6 +544,8 @@ export default function AbandonedCheckoutsManagerPage() {
 
   const actionFetcher = useFetcher<{ ok?: boolean; error?: string; notice?: string }>();
   const csvFetcher = useFetcher<{ ok?: boolean; error?: string; csv?: string; filename?: string }>();
+  useActionToast(actionFetcher.data);
+  useActionToast(csvFetcher.data);
 
   const [visibleCols, setVisibleCols] = useState<CheckoutColumnId[]>(
     () => CHECKOUT_COLUMNS.map((c) => c.id),
@@ -660,14 +664,14 @@ export default function AbandonedCheckoutsManagerPage() {
               <csvFetcher.Form method="post">
                 <input type="hidden" name="intent" value="export-csv" />
                 <input type="hidden" name="cols" value={visibleCols.join(",")} />
-                <button type="submit" className="bc-button" disabled={csvFetcher.state !== "idle"}>
+                <button type="submit" className="bc-button bc-progress-button" aria-busy={csvFetcher.state !== "idle"} disabled={csvFetcher.state !== "idle"}>
                   {csvFetcher.state === "idle" ? "Export CSV" : "Exporting…"}
                 </button>
               </csvFetcher.Form>
               <actionFetcher.Form method="post">
                 <input type="hidden" name="intent" value="sync-checkouts" />
-                <button type="submit" className="bc-button bc-button-primary" disabled={actionFetcher.state !== "idle"}>
-                  {actionFetcher.state === "idle" ? "Reconcile Shopify" : "Syncing…"}
+                <button type="submit" className="bc-button bc-button-primary bc-progress-button bc-magnetic" onPointerMove={magneticMove} onPointerLeave={resetMotion} aria-busy={actionFetcher.state !== "idle"} disabled={actionFetcher.state !== "idle"}>
+                  <span>{actionFetcher.state === "idle" ? "Reconcile Shopify" : "Syncing…"}</span>
                 </button>
               </actionFetcher.Form>
               <button
@@ -937,7 +941,7 @@ export default function AbandonedCheckoutsManagerPage() {
               <label>
                 Search name, phone, email, ID
                 <input
-                  className="bc-input"
+                  className="bc-input bc-search-expand"
                   type="search"
                   name="q"
                   placeholder="Name, +91..., email, token"

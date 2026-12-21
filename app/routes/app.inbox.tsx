@@ -17,6 +17,8 @@ import {
 import { Prisma } from "@prisma/client";
 import type { WhatsAppConversation } from "@prisma/client";
 import { createPortal } from "react-dom";
+import { useActionToast } from "../Toast";
+import { magneticMove, resetMotion } from "../ui-motion";
 import type {
   WhatsAppTemplateInput,
   WhatsAppTemplateRequirements,
@@ -667,6 +669,8 @@ export default function InboxPage() {
   const activeId=selectedConversation?.id;
   const newChatFetcher = useFetcher<InboxActionData>();
   const revalidator = useRevalidator();
+  useActionToast(actionFetcher.data);
+  useActionToast(newChatFetcher.data);
   const navigate = useNavigate();
   const newChatDialogRef = useRef<HTMLDialogElement>(null);
   const handledNewChatMessageRef = useRef<string | null>(null);
@@ -818,7 +822,7 @@ export default function InboxPage() {
             <h1 id="inbox-heading">WhatsApp Inbox</h1>
             <p>{syncDelayed ? "Sync delayed. Showing saved messages." : "Reply and manage customer conversations"}</p>
           </div>
-          <button type="button" className="bc-button" disabled={revalidator.state!=="idle"} onClick={()=>void revalidator.revalidate()}>{revalidator.state==="idle"?"Refresh":"Refreshing…"}</button>
+          <button type="button" className="bc-button bc-progress-button" aria-busy={revalidator.state!=="idle"} disabled={revalidator.state!=="idle"} onClick={()=>void revalidator.revalidate()}>{revalidator.state==="idle"?"Refresh":"Refreshing…"}</button>
         </header>
 
         <div className="bc-inbox-shell">
@@ -826,11 +830,13 @@ export default function InboxPage() {
             <div className="bc-conversation-list-heading">
               <h2>Conversations</h2>
               {inboxSendingReady && <button
-                className="bc-button bc-button-primary"
+                className="bc-button bc-button-primary bc-magnetic"
+                onPointerMove={magneticMove}
+                onPointerLeave={resetMotion}
                 type="button"
                 onClick={() => setNewChatOpen(true)}
               >
-                New chat
+                <span>New chat</span>
               </button>}
             </div>
             {newChatOpen &&
@@ -867,6 +873,7 @@ export default function InboxPage() {
                     </label>
                     <input
                       id="bc-new-chat-phone"
+                      className="bc-input"
                       name="recipientPhone"
                       type="tel"
                       autoComplete="tel"
@@ -882,6 +889,7 @@ export default function InboxPage() {
                     </label>
                     <select
                       id="bc-new-chat-template"
+                      className="bc-input"
                       name="templateId"
                       value={newChatTemplateId}
                       required
@@ -961,7 +969,7 @@ export default function InboxPage() {
                 </dialog>,
                 document.body,
               )}
-            <Form key={conversationSearch} method="get" className="bc-inbox-search"><input name="q" type="search" defaultValue={conversationSearch} placeholder="Search name or phone" aria-label="Search conversations" style={{minWidth:0,flex:1}}/><button className="bc-button" type="submit">Search</button>{conversationSearch&&<Link className="bc-button" to="/app/inbox">Clear</Link>}</Form>
+            <Form key={conversationSearch} method="get" className="bc-inbox-search"><input className="bc-input bc-search-expand" name="q" type="search" defaultValue={conversationSearch} placeholder="Search name or phone" aria-label="Search conversations" style={{minWidth:0,flex:1}}/><button className="bc-button" type="submit">Search</button>{conversationSearch&&<Link className="bc-button" to="/app/inbox">Clear</Link>}</Form>
             <div className="bc-conversation-scroll">
             {conversations.length === 0 ? (
               <p className="bc-empty-state">
@@ -1111,7 +1119,8 @@ export default function InboxPage() {
                         }
                       />
                       <button
-                        className="bc-button bc-button-primary"
+                        className="bc-button bc-button-primary bc-progress-button"
+                        aria-busy={actionFetcher.state !== "idle"}
                         type="submit"
                         disabled={
                           !testSendAvailable ||
@@ -1152,6 +1161,7 @@ export default function InboxPage() {
                       <label htmlFor="inbox-template">Approved template</label>
                       <select
                         id="inbox-template"
+                        className="bc-input"
                         name="templateId"
                         value={templateId}
                         onChange={(event) => {
@@ -1196,7 +1206,8 @@ export default function InboxPage() {
                             I confirm this recipient explicitly opted in to receive WhatsApp messages from this business. Shopify email consent is not WhatsApp consent.
                       </label>
                       <button
-                        className="bc-button bc-button-primary"
+                        className="bc-button bc-button-primary bc-progress-button"
+                        aria-busy={actionFetcher.state !== "idle"}
                         type="submit"
                         disabled={
                           !templateId ||

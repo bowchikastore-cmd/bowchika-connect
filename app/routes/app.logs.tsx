@@ -131,9 +131,20 @@ export default function MessageLogsPage() {
   if(data.filters.source==="summary") return (
     <s-page inlineSize="large" heading="Message Logs">
       <section className="bc-log-workspace">
-        <header><h1 style={{margin:"0 0 6px"}}>Message Logs</h1><p style={{color:"var(--bc-muted)"}}>Campaign performance and delivery history. Open a campaign to inspect every recipient.</p></header>
-        <nav style={{display:"flex",gap:12,flexWrap:"wrap"}} aria-label="Message log views"><strong>Campaigns</strong><Link to="/app/logs?source=messages">All outbound attempts</Link></nav>
-        <Form key={data.latestUrl} method="get" className="bc-log-controls"><label>Campaign or template<input name="q" type="search" defaultValue={data.filters.q} placeholder="Search campaigns"/></label><label>From<input name="from" type="date" defaultValue={data.filters.from}/></label><label>To<input name="to" type="date" defaultValue={data.filters.to}/></label><button className="bc-button bc-button-primary" type="submit">Apply filters</button><Link to="/app/logs" className="bc-button">Clear</Link></Form>
+        <header className="bc-page-header"><div><h1>Message Logs</h1><p>Campaign performance and delivery history. Open a campaign to inspect every recipient.</p></div></header>
+        <div className="wa-bar">
+          <div className="wa-tabs" role="tablist" aria-label="Message log views">
+            <Link to="/app/logs" role="tab" aria-selected={true} aria-current="page" className="wa-tab-link">Campaigns</Link>
+            <Link to="/app/logs?source=messages" role="tab" aria-selected={false} className="wa-tab-link">All outbound attempts</Link>
+          </div>
+        </div>
+        <Form key={data.latestUrl} method="get" className="bc-log-controls">
+          <label>Campaign or template<input className="bc-input bc-search-expand" name="q" type="search" defaultValue={data.filters.q} placeholder="Search campaigns"/></label>
+          <label>From<input className="bc-input" name="from" type="date" defaultValue={data.filters.from}/></label>
+          <label>To<input className="bc-input" name="to" defaultValue={data.filters.to}/></label>
+          <button className="bc-button bc-button-primary bc-progress-button" type="submit" aria-busy={navigation.state !== "idle"} disabled={navigation.state !== "idle"}>{navigation.state === "idle" ? "Apply filters" : "Applying…"}</button>
+          <Link to="/app/logs" className="bc-button">Clear</Link>
+        </Form>
         {data.summaries.map(c=><article className="bc-log-card" key={c.id}>
           <div className="bc-log-card-title"><h2 style={{fontSize:16,margin:"0 0 6px"}}><Link to={"/app/logs?source=campaign&campaignId="+encodeURIComponent(c.id)}>{c.name}</Link></h2><small style={{color:"var(--bc-muted)"}}>{c.templateName} · {localDateTime(c.createdAt)} · {c.status}</small>{c.scheduledAt&&<div><small>Scheduled {localDateTime(c.scheduledAt)}</small></div>}</div>
           <div className="bc-log-card-metrics">{[{label:"Audience",value:c.audience},{label:"Sent",value:c.sent},{label:"Est. spend",value:c.spend},{label:"Delivered",value:c.delivered,color:"var(--bc-success)"},{label:"Read",value:c.read},{label:"Failed",value:c.failed,color:"var(--bc-danger)"},{label:"Pending / sent",value:c.pending}].map(m=><div key={m.label} className="bc-log-metric"><strong style={{color:m.color}}>{typeof m.value==="number"?m.value.toLocaleString("en-IN"):m.value}</strong><small>{m.label}</small></div>)}</div>
@@ -144,16 +155,25 @@ export default function MessageLogsPage() {
       </section>
     </s-page>
   );
-  const cell = { padding: 10, borderTop: "1px solid var(--bc-border)", verticalAlign: "top" } as const;
   const muted = { color: "var(--bc-muted)", fontSize: 12 } as const;
   return (
     <s-page inlineSize="large" heading="WhatsApp Message Logs">
       <section className="bc-log-workspace">
-        <header>
-          <h1 style={{ margin: "0 0 6px" }}>WhatsApp Message Logs</h1>
-          <p style={muted}>Provider message IDs and delivery/read updates received through the connected Meta WhatsApp Cloud API.</p>
+        <header className="bc-page-header">
+          <div>
+            <h1>WhatsApp Message Logs</h1>
+            <p>Provider message IDs and delivery/read updates received through the connected Meta WhatsApp Cloud API.</p>
+          </div>
         </header>
-        <nav><Link to="/app/logs">← Campaigns</Link></nav>
+        <div className="wa-bar">
+          <div className="wa-tabs" role="tablist" aria-label="Message log views">
+            <Link to="/app/logs" role="tab" aria-selected={false} className="wa-tab-link">Campaigns</Link>
+            <Link to="/app/logs?source=messages" role="tab" aria-selected={data.filters.source === "messages"} aria-current={data.filters.source === "messages" ? "page" : undefined} className="wa-tab-link">All outbound attempts</Link>
+            {data.filters.source === "campaign" && (
+              <span role="tab" aria-selected={true} tabIndex={0} className="wa-tab-link" style={{ background: "var(--bc-surface)", color: "var(--bc-heading)", boxShadow: "0 0 0 1px var(--bc-focus)" }}>Campaign recipients</span>
+            )}
+          </div>
+        </div>
         {data.detail&&<section className="bc-spend" aria-label="Full campaign totals">
           <strong>Full campaign</strong><span>Sent {data.detail.sent}</span>
           <span>Delivered {data.detail.delivered}</span><span>Read {data.detail.counts.READ??0}</span>
@@ -163,38 +183,45 @@ export default function MessageLogsPage() {
         <small>Estimated Meta costs use India base rates before taxes. Unpriced messages are excluded from spend.</small>
         <Form key={data.latestUrl} method="get" className="bc-log-controls">
           {data.filters.campaignId&&<input type="hidden" name="campaignId" value={data.filters.campaignId}/> }
-          <label style={{display:"grid",gap:5,fontSize:13}}>View<select name="source" defaultValue={data.filters.source}><option value="campaign">Campaign recipients</option>{!data.filters.campaignId&&<option value="messages">All outbound messages / attempts</option>}</select></label>
+          <label style={{display:"grid",gap:5,fontSize:13}}>View<select className="bc-input" name="source" defaultValue={data.filters.source}><option value="campaign">Campaign recipients</option>{!data.filters.campaignId&&<option value="messages">All outbound messages / attempts</option>}</select></label>
           <label style={{ display: "grid", gap: 5, fontSize: 13 }}>Search
-            <input type="search" name="q" defaultValue={data.filters.q} placeholder="Phone, campaign, text or message ID" />
+            <input className="bc-input bc-search-expand" type="search" name="q" defaultValue={data.filters.q} placeholder="Phone, campaign, text or message ID" />
           </label>
           <label style={{ display: "grid", gap: 5, fontSize: 13 }}>Status
-            <select name="status" defaultValue={data.filters.status}>
+            <select className="bc-input" name="status" defaultValue={data.filters.status}>
               <option value="">All statuses</option>
               {["QUEUED","PROCESSING","PENDING","SENT","DELIVERED","READ","FAILED","SKIPPED","CANCELLED","NEEDS_REVIEW"].map(status => <option key={status} value={status}>{status}</option>)}
             </select>
           </label>
-          <label style={{ display: "grid", gap: 5, fontSize: 13 }}>From<input type="date" name="from" defaultValue={data.filters.from} /></label>
-          <label style={{ display: "grid", gap: 5, fontSize: 13 }}>To<input type="date" name="to" defaultValue={data.filters.to} /></label>
-          <button className="bc-button bc-button-primary" type="submit" disabled={navigation.state !== "idle"}>{navigation.state === "idle" ? "Apply filters" : "Applying…"}</button>
-          <Link to={"/app/logs?"+new URLSearchParams({source:data.filters.source,...(data.filters.campaignId?{campaignId:data.filters.campaignId}:{})}).toString()} className="bc-button" style={{ textDecoration: "none" }}>Clear</Link>
+          <label style={{ display: "grid", gap: 5, fontSize: 13 }}>From<input className="bc-input" type="date" name="from" defaultValue={data.filters.from} /></label>
+          <label style={{ display: "grid", gap: 5, fontSize: 13 }}>To<input className="bc-input" type="date" name="to" defaultValue={data.filters.to} /></label>
+          <button className="bc-button bc-button-primary bc-progress-button" type="submit" aria-busy={navigation.state !== "idle"} disabled={navigation.state !== "idle"}>{navigation.state === "idle" ? "Apply filters" : "Applying…"}</button>
+          <Link to={"/app/logs?"+new URLSearchParams({source:data.filters.source,...(data.filters.campaignId?{campaignId:data.filters.campaignId}:{})}).toString()} className="bc-button">Clear</Link>
         </Form>
         <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
           <strong>{data.totalRows.toLocaleString("en-IN")} records on this page</strong>
           <span style={muted}>Filtered in the database. 50 records per page; the latest page refreshes automatically. Campaign recipients show queue status; outbound messages show individual attempts and message bodies.</span>
         </div>
-        <div style={{ overflowX: "auto", border: "1px solid var(--bc-border)", borderRadius: 10, background: "var(--bc-surface)" }}>
-          <table style={{ width: "100%", minWidth: 840, borderCollapse: "collapse" }}>
-            <thead><tr>{["Time / recipient","Message / campaign","Status","Sent","Delivered","Read","Est. cost","Failure"].map(label => <th key={label} style={{ padding: 10, textAlign: "left", background: "var(--bc-surface-muted)" }}>{label}</th>)}</tr></thead>
+        <div className="bc-table-wrap">
+          <table style={{ minWidth: 840 }}>
+            <thead><tr>{["Time / recipient","Message / campaign","Status","Sent","Delivered","Read","Est. cost","Failure"].map(label => <th key={label}>{label}</th>)}</tr></thead>
             <tbody>
               {data.rows.map(row => (
-                <tr key={row.id}>
-                  <td style={cell}><strong>{row.customerName || row.recipientPhone}</strong><div style={muted}>{row.recipientPhone}</div><div style={muted}>{localDateTime(row.createdAt)}</div></td>
-                  <td style={{ ...cell, maxWidth: 340 }}><strong>{row.campaignName || "Inbox message"}</strong><div style={muted}>{row.templateName || row.type}</div><div style={{ fontSize: 12, overflowWrap: "anywhere", whiteSpace: "pre-wrap" }}>{row.text || "Campaign send attempt; message body is available in the conversation history."}</div></td>
-                  <td style={cell}><strong>{row.status}</strong><details style={{...muted,maxWidth:220,overflowWrap:"anywhere"}}><summary>Provider details</summary>{row.providerMessageId||"No provider ID returned"}</details></td>
-                  <td style={cell}>{localDateTime(row.sentAt)}</td>
-                  <td style={cell}>{localDateTime(row.deliveredAt)}</td>
-                  <td style={cell}>{localDateTime(row.readAt)}</td><td style={cell}>{row.cost}</td>
-                  <td style={{ ...cell, maxWidth: 260, color: row.error ? "var(--bc-danger)" : "var(--bc-muted)" }}>{row.error || (row.failedAt ? localDateTime(row.failedAt) : "—")}</td>
+                <tr key={row.id} style={{ verticalAlign: "top" }}>
+                  <td><strong>{row.customerName || row.recipientPhone}</strong><div style={muted}>{row.recipientPhone}</div><div style={muted}>{localDateTime(row.createdAt)}</div></td>
+                  <td style={{ maxWidth: 340 }}><strong>{row.campaignName || "Inbox message"}</strong><div style={muted}>{row.templateName || row.type}</div><div style={{ fontSize: 12, overflowWrap: "anywhere", whiteSpace: "pre-wrap" }}>{row.text || "Campaign send attempt; message body is available in the conversation history."}</div></td>
+                  <td>
+                    <span className={`wa-pill ${["DELIVERED","READ","SENT"].includes(row.status) ? "wa-badge-live" : row.status === "FAILED" ? "wa-badge-danger" : ["QUEUED","PENDING","SKIPPED"].includes(row.status) ? "wa-badge-warn" : ""}`}>{row.status}</span>
+                    <details className="bc-err-details"><summary>Provider details</summary><p>{row.providerMessageId||"No provider ID returned"}</p></details>
+                  </td>
+                  <td>{localDateTime(row.sentAt)}</td>
+                  <td>{localDateTime(row.deliveredAt)}</td>
+                  <td>{localDateTime(row.readAt)}</td><td>{row.cost}</td>
+                  <td style={{ maxWidth: 260, color: row.error ? "var(--bc-danger)" : "var(--bc-muted)" }}>
+                    {row.error ? (
+                      <details className="bc-err-details"><summary style={{ color: "var(--bc-danger)" }}>Error detail</summary><p>{row.error}</p></details>
+                    ) : row.failedAt ? localDateTime(row.failedAt) : "—"}
+                  </td>
                 </tr>
               ))}
               {data.rows.length === 0 && <tr><td colSpan={8} style={{ padding: 24, color: "var(--bc-muted)", textAlign: "center" }}>No message records match these filters. Real sends and provider status callbacks will appear here.</td></tr>}

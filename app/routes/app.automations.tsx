@@ -1,3 +1,5 @@
+import { useActionToast } from "../Toast";
+import { magneticMove, resetMotion, velocityTilt } from "../ui-motion";
 import { AutomationTabs } from "../AutomationTabs";
 import { MessagePreview } from "../MessagePreview";
 import { customerFields } from "../composer";
@@ -947,6 +949,10 @@ export default function Automations() {
   const checkoutSync = useFetcher<{ error?: string; success?: string }>();
   const presetSetup = useFetcher<{error?:string;success?:string}>();
   const ownerTesting = useFetcher<{error?:string;success?:string}>();
+  useActionToast(rowAction.data);
+  useActionToast(checkoutSync.data);
+  useActionToast(presetSetup.data);
+  useActionToast(ownerTesting.data);
   const editing = Boolean(data.selected || params.get("new") === "1");
   const activeTab = data.filters.tab;
 
@@ -1039,14 +1045,14 @@ export default function Automations() {
             </header>
 
             <div className="wa-stats-grid" aria-label="Automation execution summary">
-              <div className="wa-stat-card"><strong>{activeLiveCount}</strong><small>Started workflows</small></div>
-              <div className="wa-stat-card"><strong>{pausedOrDraftCount}</strong><small>Draft / paused</small></div>
-              <div className="wa-stat-card"><strong>{data.globalStats.queued}</strong><small>Queued</small></div>
-              <div className="wa-stat-card"><strong>{data.globalStats.sent}</strong><small>Sent</small></div>
-              <div className="wa-stat-card"><strong style={{ color: "var(--bc-success)" }}>{data.globalStats.delivered}</strong><small>Delivered</small></div>
-              <div className="wa-stat-card"><strong>{data.globalStats.read}</strong><small>Read</small></div>
-              <div className="wa-stat-card"><strong style={{ color: data.globalStats.skipped ? "var(--bc-warning)" : undefined }}>{data.globalStats.skipped}</strong><small>Skipped</small></div>
-              <div className="wa-stat-card"><strong style={{ color: data.globalStats.failed ? "var(--bc-danger)" : undefined }}>{data.globalStats.failed}</strong><small>Failed / review</small></div>
+              <div className="wa-stat-card bc-velocity-tilt" onPointerMove={velocityTilt} onPointerLeave={resetMotion}><strong>{activeLiveCount}</strong><small>Started workflows</small></div>
+              <div className="wa-stat-card bc-velocity-tilt" onPointerMove={velocityTilt} onPointerLeave={resetMotion}><strong>{pausedOrDraftCount}</strong><small>Draft / paused</small></div>
+              <div className="wa-stat-card bc-velocity-tilt" onPointerMove={velocityTilt} onPointerLeave={resetMotion}><strong>{data.globalStats.queued}</strong><small>Queued</small></div>
+              <div className="wa-stat-card bc-velocity-tilt" onPointerMove={velocityTilt} onPointerLeave={resetMotion}><strong>{data.globalStats.sent}</strong><small>Sent</small></div>
+              <div className="wa-stat-card bc-velocity-tilt" onPointerMove={velocityTilt} onPointerLeave={resetMotion}><strong style={{ color: "var(--bc-success)" }}>{data.globalStats.delivered}</strong><small>Delivered</small></div>
+              <div className="wa-stat-card bc-velocity-tilt" onPointerMove={velocityTilt} onPointerLeave={resetMotion}><strong>{data.globalStats.read}</strong><small>Read</small></div>
+              <div className="wa-stat-card bc-velocity-tilt" onPointerMove={velocityTilt} onPointerLeave={resetMotion}><strong style={{ color: data.globalStats.skipped ? "var(--bc-warning)" : undefined }}>{data.globalStats.skipped}</strong><small>Skipped</small></div>
+              <div className="wa-stat-card bc-velocity-tilt" onPointerMove={velocityTilt} onPointerLeave={resetMotion}><strong style={{ color: data.globalStats.failed ? "var(--bc-danger)" : undefined }}>{data.globalStats.failed}</strong><small>Failed / review</small></div>
             </div>
 
             <div className="wa-bar">
@@ -1056,8 +1062,8 @@ export default function Automations() {
                 onSelectTab={setTab}
               />
               <div className="wa-buttons">
-                <Link className="bc-button bc-button-primary" to="/app/automations?new=1">
-                  + New automation
+                <Link className="bc-button bc-button-primary bc-magnetic" onPointerMove={magneticMove} onPointerLeave={resetMotion} to="/app/automations?new=1">
+                  <span>+ New automation</span>
                 </Link>
                 <button
                   className="bc-button"
@@ -1151,7 +1157,7 @@ export default function Automations() {
                                 <Link className="bc-button" to={editUrl}>Edit</Link>
                                 <details className="bc-menu">
                                   <summary className="bc-button" aria-label={`More actions for ${d.name}`}>⋯</summary>
-                                  <div className="bc-menu-list" role="menu">
+                                  <div className="bc-menu-list bc-origin-menu" role="menu">
                                     <Link className="bc-menu-item" to={logUrl} role="menuitem">Execution logs</Link>
                                     {data.liveAllowed && (
                                       <rowAction.Form method="post">
@@ -1258,7 +1264,7 @@ export default function Automations() {
                   <input type="hidden" name="tab" value="logs" />
                   <label>
                     Workflow
-                    <select name="workflowId" defaultValue={data.filters.workflowId}>
+                    <select className="bc-input" name="workflowId" defaultValue={data.filters.workflowId}>
                       <option value="">All workflows</option>
                       {data.drafts.map((d) => (
                         <option key={d.id} value={d.id}>{d.name}</option>
@@ -1267,16 +1273,16 @@ export default function Automations() {
                   </label>
                   <label>
                     Status
-                    <select name="status" defaultValue={data.filters.status}>
+                    <select className="bc-input" name="status" defaultValue={data.filters.status}>
                       <option value="">All statuses</option>
                       {["QUEUED", "PROCESSING", "SENT", "FAILED", "SKIPPED", "CANCELLED", "NEEDS_REVIEW", "SIMULATED"].map((s) => (
-                        <option key={s} value={s}>{s}</option>
+                        <option key={s} value={s}>{formatAutomationStatus(s)}</option>
                       ))}
                     </select>
                   </label>
                   <label>
                     Mode
-                    <select name="mode" defaultValue={data.filters.mode}>
+                    <select className="bc-input" name="mode" defaultValue={data.filters.mode}>
                       <option value="">All modes</option>
                       <option value="LIVE">Live</option>
                       <option value="TEST">Simulation (Test)</option>
@@ -1284,7 +1290,7 @@ export default function Automations() {
                   </label>
                   <label>
                     Search recipient or order
-                    <input type="search" name="q" defaultValue={data.filters.q} placeholder="Phone, name, order ID" />
+                    <input className="bc-input bc-search-expand" type="search" name="q" defaultValue={data.filters.q} placeholder="Phone, name, order ID" />
                   </label>
                   <button className="bc-button bc-button-primary" type="submit">Apply</button>
                   <Link className="bc-button" to="/app/automations?tab=logs">Clear</Link>
@@ -1392,7 +1398,8 @@ export default function Automations() {
                       type="submit"
                       name="intent"
                       value="sync-abandoned-checkouts"
-                      className="bc-button bc-button-primary"
+                      aria-busy={checkoutSync.state !== "idle"}
+                      className="bc-button bc-button-primary bc-progress-button"
                       disabled={checkoutSync.state !== "idle"}
                     >
                       {checkoutSync.state === "idle" ? "Sync Shopify checkouts" : "Syncing…"}

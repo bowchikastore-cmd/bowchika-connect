@@ -32,4 +32,20 @@ const ui = route.slice(route.indexOf("  const style = {padding:10"));
 assert.ok(ui.length > 1000);
 assert.doesNotMatch(ui, /(?:background|color)\s*:\s*["'](?:white|black|#[0-9a-f]{3,8})["']/i,
   "Campaign UI must use semantic color tokens.");
-console.log("Light/dark palette contrast and campaign semantic-color regressions passed");
+
+// Ensure every modernized route adheres to the unified design system
+for (const routeFile of [
+  "./routes/app._index.tsx",
+  "./routes/app.campaigns.tsx",
+  "./routes/app.automations.tsx",
+  "./routes/app.abandoned-checkouts.tsx",
+  "./routes/app.inbox.tsx",
+  "./routes/app.logs.tsx",
+  "./routes/app.settings.tsx",
+]) {
+  const src = readFileSync(new URL(routeFile, import.meta.url), "utf8");
+  assert.ok(src.includes('inlineSize="large"'), `${routeFile} uses large embedded width`);
+  assert.ok(src.includes("bc-input"), `${routeFile} applies shared .bc-input styling`);
+}
+assert.ok(css.includes(".bc-table-wrap thead th"), "Unified sticky table header styling exists");
+console.log("Light/dark palette contrast, 7-route design-system contracts, and campaign semantic-color regressions passed");

@@ -1992,3 +1992,325 @@ dialog.bc-dialog::backdrop {
   .bc-ac-filter-grid { grid-template-columns:minmax(0,1fr); }
   .wa-table th, .wa-table td { padding:10px; font-size:12px; }
 }
+
+/* ==========================================================================
+   Bowchika Connect Unified Design & Motion System (V2)
+   ========================================================================== */
+:root {
+  --bc-shadow-sm: 0 1px 2px rgb(16 24 20 / 5%), 0 4px 12px -6px rgb(16 24 20 / 8%);
+  --bc-shadow-md: 0 10px 30px -12px rgb(16 24 20 / 14%);
+  --bc-glass-bg: color-mix(in srgb, var(--bc-surface) 84%, transparent);
+}
+:root[data-theme="dark"] {
+  --bc-shadow-sm: 0 1px 0 rgb(255 255 255 / 3%) inset, 0 6px 18px -10px rgb(0 0 0 / 55%);
+  --bc-shadow-md: 0 14px 36px -12px rgb(0 0 0 / 72%);
+  --bc-glass-bg: color-mix(in srgb, var(--bc-surface) 82%, transparent);
+}
+
+#bowchika-app {
+  background-image:
+    radial-gradient(640px 260px at 8% -4%, color-mix(in srgb, var(--bc-focus) 7%, transparent), transparent 72%),
+    radial-gradient(540px 240px at 92% 0%, color-mix(in srgb, var(--bc-primary) 7%, transparent), transparent 72%);
+}
+
+.bc-shell-header {
+  position: sticky;
+  top: 0;
+  z-index: 32;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--bc-border);
+  background: var(--bc-glass-bg);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.bc-shell-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border: 1px solid var(--bc-border);
+  border-radius: 999px;
+  background: var(--bc-surface-muted);
+}
+.bc-shell-controls .bc-setting-choice {
+  padding: 4px 11px;
+  font-size: 11px;
+  border: 0;
+  background: transparent;
+  color: var(--bc-muted);
+}
+.bc-shell-controls .bc-setting-choice[aria-pressed="true"] {
+  background: var(--bc-surface);
+  color: var(--bc-heading);
+}
+
+/* Shared cards, bento panels, toolbars, & sticky tables */
+.bc-card,
+.bc-elevated-card,
+.bc-dashboard-panel,
+.bc-dashboard-metric,
+.bc-dashboard-toolbar,
+.bc-log-card,
+.bc-settings-group,
+.wa-stat-card,
+.wa-gate-card,
+.bc-ac-detail {
+  border: 1px solid var(--bc-border);
+  border-radius: 14px;
+  box-shadow: var(--bc-shadow-sm);
+}
+
+.bc-card {
+  display: grid;
+  gap: 12px;
+  padding: var(--bc-card-padding);
+  background: var(--bc-surface);
+  color: var(--bc-text);
+}
+
+.bc-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+}
+
+.bc-bento-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.bc-filter-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 10px;
+  width: 100%;
+}
+.bc-filter-grid label {
+  display: grid;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--bc-muted);
+  min-width: 0;
+}
+
+.bc-table-wrap {
+  overflow: auto;
+  max-width: 100%;
+  border: 1px solid var(--bc-border);
+  border-radius: 13px;
+  background: var(--bc-surface);
+  box-shadow: var(--bc-shadow-sm);
+}
+.bc-table-wrap table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+}
+.bc-table-wrap th,
+.bc-table-wrap td {
+  padding: 11px 14px;
+  font-size: 13px;
+  vertical-align: middle;
+  overflow-wrap: anywhere;
+}
+.bc-table-wrap thead th,
+.wa-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bc-surface-muted);
+  color: var(--bc-muted);
+  border-bottom: 1px solid var(--bc-border);
+  font-size: 12px;
+  font-weight: 650;
+}
+.bc-table-wrap tbody td {
+  border-top: 1px solid var(--bc-border);
+}
+
+/* Unified workspace section spacing across Campaigns, Inbox, Logs, Settings */
+.bc-page-stack {
+  display: grid;
+  gap: 16px;
+  width: 100%;
+  min-width: 0;
+}
+.bc-page-header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.bc-page-header h1 {
+  margin: 0 0 4px;
+  color: var(--bc-heading);
+  letter-spacing: -.03em;
+}
+.bc-page-header p {
+  margin: 0;
+  color: var(--bc-muted);
+  font-size: 13px;
+}
+
+/* Button normalization across native buttons & Link CTAs */
+#bowchika-app .bc-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 36px;
+  padding: 7px 13px;
+  border-radius: 9px;
+  border: 1px solid var(--bc-border);
+  background: var(--bc-secondary-button);
+  color: var(--bc-text);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.25;
+  text-decoration: none;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+#bowchika-app .bc-button-primary {
+  background: var(--bc-primary);
+  border-color: var(--bc-primary);
+  color: var(--bc-primary-contrast);
+}
+#bowchika-app .bc-button-primary:hover:not(:disabled) {
+  background: var(--bc-primary-hover);
+  border-color: var(--bc-primary-hover);
+}
+#bowchika-app .bc-button-danger {
+  border-color: var(--bc-danger-border);
+  background: var(--bc-danger-solid);
+  color: var(--bc-danger-contrast);
+}
+#bowchika-app .bc-button:disabled {
+  background: var(--bc-disabled-bg);
+  color: var(--bc-disabled-text);
+  border-color: var(--bc-disabled-border);
+  cursor: not-allowed;
+}
+
+/* Search Expand micro-interaction without shifting siblings */
+.bc-search-expand {
+  min-width: 0;
+  transition: box-shadow .18s ease, border-color .18s ease, background-color .18s ease;
+}
+.bc-search-expand:focus {
+  border-color: var(--bc-focus) !important;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--bc-focus) 20%, transparent);
+}
+
+/* Origin-aware menu animation */
+.bc-menu[open] > .bc-menu-list.bc-origin-menu {
+  transform-origin: top right;
+}
+
+/* Glass Toast Notifications */
+.bc-toast-stack {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 10050;
+  display: grid;
+  gap: 8px;
+  max-width: min(380px, calc(100vw - 24px));
+  pointer-events: none;
+}
+.bc-toast {
+  pointer-events: auto;
+  display: grid;
+  grid-template-columns: 8px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  border: 1px solid var(--bc-border);
+  background: var(--bc-glass-bg);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: var(--bc-text);
+  box-shadow: var(--bc-shadow-md);
+  font-size: 13px;
+  line-height: 1.4;
+}
+.bc-toast-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--bc-focus);
+}
+.bc-toast-success { border-color: var(--bc-success-border); }
+.bc-toast-success .bc-toast-dot { background: var(--bc-success); }
+.bc-toast-error { border-color: var(--bc-danger-border); }
+.bc-toast-error .bc-toast-dot { background: var(--bc-danger); }
+.bc-toast-text { overflow-wrap: anywhere; }
+.bc-toast-close {
+  border: 0;
+  background: transparent;
+  color: var(--bc-muted);
+  font: inherit;
+  font-size: 16px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.bc-toast-close:hover { color: var(--bc-heading); background: var(--bc-surface-muted); }
+
+/* Motion choreography & accessibility */
+@media (prefers-reduced-motion: no-preference) {
+  #bowchika-app .bc-button,
+  .bc-setting-choice,
+  .bc-squash-switch,
+  .bc-switch-track,
+  .bc-switch-track > span {
+    transition: transform .15s cubic-bezier(.2,.8,.3,1.2), background-color .16s ease, border-color .16s ease, box-shadow .16s ease;
+  }
+  .bc-toast {
+    animation: bc-toast-in .18s cubic-bezier(.2,.8,.2,1) both;
+  }
+  .bc-message {
+    animation: bc-message-in .18s ease-out both;
+  }
+  .bc-ac-detail {
+    animation: bc-drawer-in .18s ease-out both;
+  }
+  .wa-stat-card.bc-velocity-tilt {
+    transition: transform .16s ease-out, border-color .16s ease;
+  }
+  .wa-stat-card.bc-velocity-tilt:hover {
+    transform: perspective(850px) translateY(-1px) rotateX(var(--bc-tilt-x, 0deg)) rotateY(var(--bc-tilt-y, 0deg));
+  }
+  @keyframes bc-toast-in { from { opacity: 0; transform: translateY(8px) scale(.98); } to { opacity: 1; transform: none; } }
+  @keyframes bc-message-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+  @keyframes bc-drawer-in { from { opacity: 0; transform: translateX(8px); } to { opacity: 1; transform: none; } }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bc-toast,
+  .bc-message,
+  .bc-ac-detail,
+  .bc-origin-menu,
+  .bc-route-handoff,
+  .bc-dashboard-activity-item,
+  .bc-dashboard-progress-track span {
+    animation: none !important;
+    transition: none !important;
+    transform: none !important;
+  }
+}
+
+@media (max-width: 640px) {
+  .bc-shell-header { padding: 6px 14px; }
+  .bc-bento-grid,
+  .bc-filter-grid { grid-template-columns: minmax(0, 1fr); }
+  .bc-toast-stack { left: 12px; right: 12px; bottom: 12px; max-width: none; }
+}
