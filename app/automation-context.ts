@@ -321,6 +321,18 @@ export function extractOrderPermissionSignal(input: {
   for (const attr of attributes) {
     const rawKey = typeof attr?.key === "string" ? attr.key : typeof attr?.name === "string" ? attr.name : "";
     const normKey = rawKey.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+    if (
+      normKey === "whatsapp_consent_unverified_fallback" ||
+      normKey === "whatsapp_consent_revocation_pending" ||
+      normKey === "whatsapp_consent_sync_failed"
+    ) {
+      return {
+        status: "DENIED",
+        source: "CHECKOUT_ATTRIBUTE",
+        evidence: `attr:${normKey}`,
+        at: revokedTimestamp ?? orderTimestamp,
+      };
+    }
     if (!normKey || !CONSENT_ATTRIBUTE_KEYS.has(normKey)) continue;
     const val = typeof attr?.value === "boolean"
       ? String(attr.value)

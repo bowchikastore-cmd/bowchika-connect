@@ -512,8 +512,9 @@ export async function processDueLiveAutomation(
     }
 
     const phoneResolution = resolveOrderPhoneInfo(order, job.trigger, { destinationPhone: job.recipientPhone });
+    const customerIdForPerm = order.customer?.id ?? job.customerId ?? null;
     const permState = phoneResolution.ok
-      ? await readTransactionalPermissionState(db, shop, phoneResolution.phone)
+      ? await readTransactionalPermissionState(db, shop, phoneResolution.phone, customerIdForPerm)
       : { transactionalPermission: null, suppression: null };
 
     if (phoneResolution.ok && usesTransactionalEligibility(job.trigger, template.category)) {
@@ -543,7 +544,7 @@ export async function processDueLiveAutomation(
     }
 
     const refreshedPermState = phoneResolution.ok && usesTransactionalEligibility(job.trigger, template.category)
-      ? await readTransactionalPermissionState(db, shop, phoneResolution.phone)
+      ? await readTransactionalPermissionState(db, shop, phoneResolution.phone, customerIdForPerm)
       : permState;
 
     const eligibility = evaluateOrderAutomationEligibility(order, job.trigger, {

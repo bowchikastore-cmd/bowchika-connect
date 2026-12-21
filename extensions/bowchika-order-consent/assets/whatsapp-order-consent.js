@@ -41,6 +41,7 @@
     var initialConsentAt = (host && host.getAttribute("data-initial-consent-at") || "").trim() || null;
     var initialRevokedAt = (host && host.getAttribute("data-initial-revoked-at") || "").trim() || null;
     var consentCustomer = (host && host.getAttribute("data-consent-customer") || "").trim() || null;
+    var appProxyUrl = (host && host.getAttribute("data-app-proxy-url") || "").trim() || null;
 
     var state = {
       customerId: customerId,
@@ -49,6 +50,8 @@
       consentedAt: null,
       revokedAt: null,
       persisted: true,
+      serverMayHoldGrant: initialConsent === "true",
+      pendingRevocation: false,
       syncStatus: "idle",
       userInteracted: false,
       needsResetSync: false,
@@ -95,7 +98,9 @@
             cartToken: state.cartToken,
             optedIn: state.optedIn,
             consentedAt: state.consentedAt,
-            revokedAt: state.revokedAt
+            revokedAt: state.revokedAt,
+            serverMayHoldGrant: state.serverMayHoldGrant,
+            pendingRevocation: state.pendingRevocation
           })
         );
         store.setItem(ownerKeyFor(state.cartToken), state.customerId);
@@ -123,6 +128,8 @@
         state.optedIn = false;
         state.consentedAt = null;
         state.revokedAt = nowFn().toISOString();
+        state.serverMayHoldGrant = initialConsent === "true";
+        state.pendingRevocation = initialConsent === "true";
         state.persisted = initialConsent !== "true";
         state.needsResetSync = initialConsent === "true";
         writeSessionCache();
@@ -131,10 +138,32 @@
 
       var consentMs = parseIsoMs(initialConsentAt);
       var revokedMs = parseIsoMs(initialRevokedAt);
+      var cached = readSessionCache();
+      var cachedRevokedMs = cached && !cached.optedIn ? parseIsoMs(cached.revokedAt) : null;
+
+      // Preserve a pending local opt-out across page navigations if /cart/update.js previously failed
+      // so a stale server cart attribute ("true") never flips the customer back to opted-in.
+      if (
+        cachedRevokedMs !== null &&
+        (consentMs === null || cachedRevokedMs >= consentMs) &&
+        (revokedMs === null || cachedRevokedMs >= revokedMs)
+      ) {
+        state.optedIn = false;
+        state.consentedAt = null;
+        state.revokedAt = cached.revokedAt;
+        state.serverMayHoldGrant = initialConsent === "true" || Boolean(cached.serverMayHoldGrant);
+        state.pendingRevocation = initialConsent === "true" || Boolean(cached.pendingRevocation);
+        state.persisted = !state.pendingRevocation;
+        writeSessionCache();
+        return;
+      }
+
       if (initialConsent === "false" || (revokedMs !== null && (consentMs === null || revokedMs >= consentMs))) {
         state.optedIn = false;
         state.consentedAt = null;
         state.revokedAt = initialRevokedAt;
+        state.serverMayHoldGrant = false;
+        state.pendingRevocation = false;
         state.persisted = true;
         writeSessionCache();
         return;
@@ -144,18 +173,21 @@
         state.optedIn = true;
         state.consentedAt = initialConsentAt;
         state.revokedAt = null;
+        state.serverMayHoldGrant = true;
+        state.pendingRevocation = false;
         state.persisted = true;
         writeSessionCache();
         return;
       }
 
-      var cached = readSessionCache();
       if (cached && cached.optedIn === true && parseIsoMs(cached.consentedAt) !== null) {
         var cachedMs = parseIsoMs(cached.consentedAt);
         if (revokedMs === null || cachedMs > revokedMs) {
           state.optedIn = true;
           state.consentedAt = cached.consentedAt;
           state.revokedAt = null;
+          state.serverMayHoldGrant = initialConsent === "true";
+          state.pendingRevocation = false;
           state.persisted = false;
           return;
         }
@@ -163,7 +195,9 @@
 
       state.optedIn = false;
       state.consentedAt = null;
-      state.persisted = true;
+      state.serverMayHoldGrant = initialConsent === "true";
+      state.pendingRevocation = initialConsent === "true";
+      state.persisted = !state.pendingRevocation;
       writeSessionCache();
     }
 
@@ -280,6 +314,41 @@
       }
     }
 
+    function notifyBackendRevocation(channel) {
+      if (!fetchFn || !appProxyUrl || state.customerId === "guest") return;
+      try {
+        var p = fetchFn(appProxyUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          keepalive: true,
+          body: JSON.stringify({
+            consent: false,
+            action: "revoke",
+            channel: channel || "storefront_revocation",
+            revokedAt: state.revokedAt || nowFn().toISOString(),
+            cartToken: state.cartToken,
+            customerId: "gid://shopify/Customer/" + state.customerId
+          })
+        });
+        if (p && typeof p.catch === "function") p.catch(function () {});
+      } catch {
+        /* non-blocking revocation signal */
+      }
+    }
+
+    function sendBeaconCartAttributes(channel) {
+      try {
+        var nav = env.navigator !== undefined ? env.navigator : (win && win.navigator ? win.navigator : null);
+        if (!nav || typeof nav.sendBeacon !== "function") return;
+        var payload = JSON.stringify({ attributes: buildCartAttributesPayload(channel) });
+        if (typeof Blob === "function") {
+          nav.sendBeacon("/cart/update.js", new Blob([payload], { type: "application/json" }));
+        }
+      } catch {
+        /* ignore unsupported beacon */
+      }
+    }
+
     function runSingleWrite(channel) {
       var capturedSeq = state.syncSeq;
       var payloadAttrs = buildCartAttributesPayload(channel);
@@ -309,11 +378,14 @@
           if (String(savedAttrs.whatsapp_order_updates || "") !== expectedValue) {
             throw new Error("Cart attributes did not match saved state.");
           }
+          state.serverMayHoldGrant = String(savedAttrs.whatsapp_order_updates || "") === "true";
           if (capturedSeq !== state.syncSeq) {
             return { ok: false, stale: true };
           }
           state.persisted = true;
           state.needsResetSync = false;
+          state.pendingRevocation = false;
+          state.fallbackSettledForSeq = -1;
           state.syncStatus = "synced";
           state.lastError = null;
           state.fallbackNotice = null;
@@ -332,9 +404,13 @@
             return { ok: false, stale: true };
           }
           state.persisted = false;
+          if (!state.optedIn && state.serverMayHoldGrant) {
+            state.pendingRevocation = true;
+          }
           state.syncStatus = "error";
           state.lastError =
             (err && err.message) || "Unable to save WhatsApp preference.";
+          writeSessionCache();
           renderWidgets();
           dispatchEvent("bowchika:consent-sync-failed", { error: state.lastError });
           return { ok: false, stale: false };
@@ -386,13 +462,17 @@
         state.optedIn = true;
         state.consentedAt = nowFn().toISOString();
         state.revokedAt = null;
+        state.pendingRevocation = false;
       } else {
         state.optedIn = false;
         state.consentedAt = null;
         state.revokedAt = nowFn().toISOString();
+        state.pendingRevocation = Boolean(state.serverMayHoldGrant);
+        notifyBackendRevocation(channel || "shopify_checkout");
       }
       state.persisted = false;
       state.needsResetSync = false;
+      state.fallbackSettledForSeq = -1;
       writeSessionCache();
       syncFormInputs();
       renderWidgets();
@@ -406,14 +486,23 @@
           return persistToCart(channel);
         });
       }
-      if (!state.persisted || state.needsResetSync) {
+      if (!state.persisted || state.needsResetSync || state.pendingRevocation) {
         return persistToCart(channel);
       }
       return Promise.resolve(true);
     }
 
     function ensureCheckoutSettled(channel) {
-      var settledPromise = ensureCartPersisted(channel);
+      var settledPromise = ensureCartPersisted(channel).then(function (ok) {
+        if (!ok && state.pendingRevocation && !state.optedIn) {
+          return new Promise(function (resolve) {
+            setTimeout(function () {
+              persistToCart(channel).then(resolve);
+            }, 80);
+          });
+        }
+        return ok;
+      });
       var timerId;
       var timeoutPromise = new Promise(function (resolve) {
         timerId = setTimeout(function () {
@@ -435,15 +524,26 @@
         var reason = res.timedOut ? "request timed out" : (state.lastError || "service unavailable");
         state.syncStatus = "error";
         state.lastError = state.lastError || reason;
-        state.fallbackSettledForSeq = state.syncSeq;
-        state.fallbackNotice =
-          "Could not confirm WhatsApp preference (" +
-          reason +
-          "). Continuing to checkout without WhatsApp updates.";
+        if (state.pendingRevocation) {
+          notifyBackendRevocation(channel || "direct_checkout_revocation_fallback");
+          sendBeaconCartAttributes(channel || "direct_checkout_revocation_fallback");
+          state.fallbackNotice =
+            "Could not confirm WhatsApp opt-out (" +
+            reason +
+            "). Continuing to checkout safely.";
+        } else {
+          state.fallbackSettledForSeq = state.syncSeq;
+          state.fallbackNotice =
+            "Could not confirm WhatsApp preference (" +
+            reason +
+            "). Continuing to checkout without WhatsApp updates.";
+        }
         stripUnverifiedOptInInputs();
+        writeSessionCache();
         renderWidgets();
         dispatchEvent("bowchika:checkout-fallback", {
           reason: reason,
+          pendingRevocation: state.pendingRevocation,
           proceedWithoutConsent: true
         });
         return false;
@@ -601,6 +701,7 @@
       var channel = rzpTarget ? "razorpay_checkout" : "shopify_checkout";
       if (
         !state.persisted &&
+        !state.pendingRevocation &&
         (state.fallbackSettledForSeq === state.syncSeq || (state.syncStatus === "error" && !state.optedIn))
       ) {
         stripUnverifiedOptInInputs();
@@ -610,7 +711,7 @@
 
       var mustConfirmPersistence =
         Boolean(state.queuePromise) ||
-        (!state.persisted && state.optedIn) ||
+        (!state.persisted && (state.optedIn || state.pendingRevocation)) ||
         state.needsResetSync;
 
       if (!mustConfirmPersistence) {
@@ -649,6 +750,7 @@
 
       if (
         !state.persisted &&
+        !state.pendingRevocation &&
         (state.fallbackSettledForSeq === state.syncSeq || (state.syncStatus === "error" && !state.optedIn))
       ) {
         stripUnverifiedOptInInputs();
@@ -658,7 +760,7 @@
 
       var mustConfirmPersistence =
         Boolean(state.queuePromise) ||
-        (!state.persisted && state.optedIn) ||
+        (!state.persisted && (state.optedIn || state.pendingRevocation)) ||
         state.needsResetSync;
 
       if (!mustConfirmPersistence) {
@@ -704,6 +806,8 @@
     bindCheckoutHandlers();
     if (state.needsResetSync) {
       persistToCart("customer_switch_reset");
+    } else if (state.pendingRevocation) {
+      persistToCart("revocation_retry");
     }
     var observer = observeDynamicDom();
 
@@ -716,6 +820,8 @@
           consentedAt: state.consentedAt,
           revokedAt: state.revokedAt,
           persisted: state.persisted,
+          serverMayHoldGrant: state.serverMayHoldGrant,
+          pendingRevocation: state.pendingRevocation,
           syncStatus: state.syncStatus,
           lastError: state.lastError,
           fallbackNotice: state.fallbackNotice,

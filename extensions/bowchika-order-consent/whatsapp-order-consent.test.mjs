@@ -75,6 +75,7 @@ function makeElement(tagName, attrs = {}) {
         if (part.startsWith(".") && String(attributes.get("class") || "").split(/\s+/).includes(part.slice(1))) return true;
         if (part.startsWith("#") && attributes.get("id") === part.slice(1)) return true;
         if (part === 'button[name="checkout"]' && el.tagName === "BUTTON" && el.name === "checkout") return true;
+        if (part === 'a[href*="/checkout"]' && el.tagName === "A" && String(attributes.get("href") || "").includes("/checkout")) return true;
         if (part === "[data-rzp-checkout]" && el.getAttribute("data-rzp-checkout") !== null) return true;
       }
       return false;
@@ -524,4 +525,140 @@ function makeFetchSpy(handler) {
   assert.equal(addPrevented, false, "Ordinary Add to Cart click & submit must never be blocked");
 }
 
-console.log("Passed storefront WhatsApp consent controller tests: serialized server writes, HTTP 503 non-blocking fallback, fail-closed unverified inputs, submitter preservation, Add-to-Cart safety, auto-mount fallback, and Razorpay trigger support.");
+// 7. Previously persisted opt-in -> customer opts out (HTTP 503 fails) -> direct <a href="/checkout"> link without a form!
+{
+  let nowMs = Date.parse("2026-12-21T10:00:00.000Z");
+  const serverCart = {
+    attributes: {
+      whatsapp_order_updates: "true",
+      whatsapp_order_updates_at: "2026-12-21T10:00:00.000Z",
+      whatsapp_consent_customer_id: "888",
+    },
+  };
+  let cartStatus = 503;
+  const proxyRevocations = [];
+  const beacons = [];
+  const store = createSessionStorage();
+
+  const directFetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    if (String(url).includes("/proxy/transactional-consent")) {
+      proxyRevocations.push(body);
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    if (cartStatus >= 500) return { ok: false, status: cartStatus, json: async () => ({}) };
+    serverCart.attributes = { ...serverCart.attributes, ...body.attributes };
+    return { ok: true, status: 200, json: async () => ({ attributes: serverCart.attributes }) };
+  };
+
+  const box = makeElement("input", { type: "checkbox", "data-bc-consent-checkbox": "" });
+  const statusEl = makeElement("span", { "data-bc-consent-status": "" });
+  const widget = makeElement("div", { "data-bc-consent-widget": "" });
+  widget.appendChild(statusEl);
+  const directLink = makeElement("a", { href: "/checkout" });
+
+  const makeDirectDoc = () =>
+    makeMockDocument({
+      embedAttrs: {
+        "data-logged-in-customer": "888",
+        "data-cart-token": "cart_direct_888",
+        "data-initial-consent": serverCart.attributes.whatsapp_order_updates,
+        "data-initial-consent-at": serverCart.attributes.whatsapp_order_updates_at,
+        "data-consent-customer": "888",
+        "data-app-proxy-url": "/apps/bowchika-connect/proxy/transactional-consent",
+      },
+      boxes: [box],
+      widgets: [widget],
+    });
+
+  // Case A: Revocation fails with HTTP 503; customer reloads -> checkbox stays unchecked; then direct <a> click retries and clears cart!
+  const ctrlA = createConsentController({
+    document: makeDirectDoc(),
+    window: {},
+    fetch: directFetch,
+    sessionStorage: store,
+    navigator: { sendBeacon(u, b) { beacons.push({ u, b }); return true; } },
+    now: () => new Date(nowMs),
+  });
+  assert.equal(ctrlA.getState().optedIn, true);
+  assert.equal(ctrlA.getState().serverMayHoldGrant, true);
+
+  nowMs += 300_000;
+  const revFailed = await ctrlA.setConsent(false, "shopify_checkout");
+  assert.equal(revFailed, false);
+  assert.equal(serverCart.attributes.whatsapp_order_updates, "true", "Server cart temporarily still has stale true");
+  assert.equal(ctrlA.getState().pendingRevocation, true);
+  assert.equal(proxyRevocations.length, 1, "App Proxy immediately notified of opt-out despite 503");
+
+  // Reload cart page before clicking direct link -> stale initialConsent="true" must NOT flip checkbox back on!
+  const ctrlReload = createConsentController({
+    document: makeDirectDoc(),
+    window: {},
+    fetch: directFetch,
+    sessionStorage: store,
+    now: () => new Date(nowMs),
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(ctrlReload.getState().optedIn, false, "Pending opt-out survives reload even when cart still says true");
+  assert.equal(box.checked, false);
+
+  // Now transient 503 recovers before clicking direct <a href="/checkout"> without a form:
+  cartStatus = 200;
+  let preventedA = false;
+  makeDirectDoc().dispatchClick; // reuse doc attached to ctrlReload below
+  const docB = makeDirectDoc();
+  cartStatus = 503;
+  const ctrlB = createConsentController({
+    document: docB,
+    window: {},
+    fetch: directFetch,
+    sessionStorage: createSessionStorage(),
+    navigator: { sendBeacon(u, b) { beacons.push({ u, b }); return true; } },
+    now: () => new Date(nowMs),
+  });
+  await ctrlB.setConsent(false, "shopify_checkout");
+  cartStatus = 200; // clears by the time user clicks direct <a href="/checkout">
+  docB.dispatchClick({
+    target: directLink,
+    preventDefault() { preventedA = true; },
+    stopImmediatePropagation() {},
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(preventedA, true, "Direct checkout link intercepts to flush pending revocation");
+  assert.equal(serverCart.attributes.whatsapp_order_updates, "false", "Direct checkout retry cleared server cart true -> false!");
+  assert.equal(directLink._clickedCount, 1, "Direct checkout link resumed and navigated to /checkout");
+
+  // Case B: /cart/update.js remains HTTP 503 even on direct <a href="/checkout"> click -> still allows purchase + sends proxy & beacon revocations!
+  serverCart.attributes = {
+    whatsapp_order_updates: "true",
+    whatsapp_order_updates_at: "2026-12-21T10:00:00.000Z",
+    whatsapp_consent_customer_id: "888",
+  };
+  cartStatus = 503;
+  proxyRevocations.length = 0;
+  beacons.length = 0;
+  const directLink2 = makeElement("a", { href: "/checkout" });
+  const docC = makeDirectDoc();
+  const ctrlC = createConsentController({
+    document: docC,
+    window: {},
+    fetch: directFetch,
+    sessionStorage: createSessionStorage(),
+    navigator: { sendBeacon(u, b) { beacons.push({ u, b }); return true; } },
+    checkoutTimeoutMs: 500,
+    now: () => new Date(nowMs),
+  });
+  await ctrlC.setConsent(false, "shopify_checkout");
+  docC.dispatchClick({
+    target: directLink2,
+    preventDefault() {},
+    stopImmediatePropagation() {},
+  });
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(directLink2._clickedCount, 1, "Persistent 503 on direct checkout link must STILL allow purchase");
+  assert.ok(proxyRevocations.length >= 2, "App Proxy revocation fired on both opt-out and direct-checkout fallback");
+  assert.equal(beacons.length, 1, "sendBeacon dispatched best-effort /cart/update.js opt-out on direct link fallback");
+  assert.ok(statusEl.textContent.includes("opt-out"), "Clear opt-out fallback notice rendered");
+}
+
+console.log("Passed storefront WhatsApp consent controller tests: serialized server writes, HTTP 503 non-blocking fallback, direct-link revocation retry/proxy/beacon fallback, fail-closed unverified inputs, submitter preservation, Add-to-Cart safety, auto-mount fallback, and Razorpay trigger support.");

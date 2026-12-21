@@ -399,6 +399,50 @@ try {
     const trk1700=await prisma.automationTestJob.findFirstOrThrow({where:{shop:prodShop,orderId:"gid://shopify/Order/1700",fulfillmentId:"gid://shopify/Fulfillment/1701"}});
     assert.equal(trk1700.status,"SKIPPED");
     assert.match(trk1700.reason??"",/revoked/);
+
+    // H) Direct checkout link after failed cart revocation: customer granted at at(345), opted out via App Proxy at at(350) without entering phone on cart, then Shopify order arrives with stale cart true + at(345) -> MUST fail closed (OPTED_OUT)!
+    const customer888Revoke=await processVerifiedAppProxyConsent(
+      {shop:prodShop,loggedInCustomerId:"888",body:{consent:false,revokedAt:at(350).toISOString(),cartToken:"cart_direct_888"}},
+      {db:prisma,lookupCustomerPhones:async()=>new Set()},
+    );
+    assert.equal(customer888Revoke.status,200,"Customer-scoped App Proxy revocation succeeds even before shipping phone is entered at checkout");
+    await captureAndPlanLiveEvent(
+      prisma,
+      prodShop,
+      normalizeLifecycleReceipt("ORDERS_CREATE",{id:1888},new Headers({"X-Shopify-Webhook-Id":randomUUID(),"X-Shopify-Triggered-At":at(352).toISOString()})),
+      {
+        customerId:"gid://shopify/Customer/888",
+        customerPhone:"+919000001888",
+        customerName:"Direct Checkout OptOut",
+        permissionSignal:{status:"GRANTED",source:"CHECKOUT_ATTRIBUTE",evidence:"attr:whatsapp_order_updates=true",at:at(345)},
+      },
+    );
+    const staleCartOrder888=async()=>({
+      id:"gid://shopify/Order/1888",
+      name:"#1888",
+      email:null,
+      createdAt:at(352).toISOString(),
+      processedAt:at(352).toISOString(),
+      cancelledAt:null,
+      displayFinancialStatus:"PAID",
+      displayFulfillmentStatus:"UNFULFILLED",
+      phone:"+919000001888",
+      tags:[],
+      customAttributes:[
+        {key:"whatsapp_order_updates",value:"true"},
+        {key:"whatsapp_order_updates_at",value:at(345).toISOString()},
+      ],
+      currentTotalPriceSet:{shopMoney:{amount:"799",currencyCode:"INR"}},
+      shippingAddress:{firstName:"Direct",lastName:"OptOut",name:"Direct OptOut",address1:"Delhi",address2:null,city:"Delhi",province:"DL",zip:"110001",country:"India",phone:"+919000001888"},
+      customer:{id:"gid://shopify/Customer/888",firstName:"Direct",lastName:"OptOut",numberOfOrders:1,amountSpent:{amount:"799",currencyCode:"INR"},defaultEmailAddress:null,metafield:null,defaultPhoneNumber:{phoneNumber:"+919000001888",whatsAppMarketingConsent:{state:"NEVER_SUBSCRIBED",updatedAt:null}}},
+      lineItems:{pageInfo:{hasNextPage:false},nodes:[{name:"Scarf",quantity:1}]},
+      fulfillments:[],
+    });
+    await processDueLiveAutomation(prisma,prodShop,at(352),{readOrder:staleCartOrder888,sendMessage:txSendStub});
+    assert.equal(sentTxCount,5,"Stale cart=true on direct checkout after App Proxy revocation MUST NOT send WhatsApp message");
+    const job1888=await prisma.automationTestJob.findFirstOrThrow({where:{shop:prodShop,orderId:"gid://shopify/Order/1888"}});
+    assert.equal(job1888.status,"SKIPPED");
+    assert.match(job1888.reason??"",/revoked/i);
   } finally {
     for(const [k,v] of Object.entries(prevEnv)){if(v===undefined)delete process.env[k];else process.env[k]=v;}
     await prisma.whatsAppTransactionalPermission.deleteMany({where:{shop:prodShop}});
