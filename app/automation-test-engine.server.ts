@@ -32,6 +32,7 @@ export type LifecycleEventHints = {
   customerPhone?: string | null;
   customerEmail?: string | null;
   customerName?: string | null;
+  orderTotal?: number | null;
   hasEmail?: boolean | null;
   customerNumberOfOrders?: number | null;
   permissionSignal?: OrderPermissionSignal | null;
@@ -229,6 +230,7 @@ async function captureAndPlanEvent(db:PrismaClient,shop:string,receipt:Receipt,m
         customerId: hints?.customerId,
         phone: hints?.customerPhone,
         email: hints?.customerEmail,
+        orderTotal: hints?.orderTotal,
         now,
       });
     }

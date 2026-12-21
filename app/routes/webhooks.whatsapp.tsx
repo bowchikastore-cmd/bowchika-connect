@@ -214,6 +214,19 @@ const processIncomingMessage = async (
             finishedAt: receivedAt,
           },
         });
+        await transaction.whatsAppConsentAuditEvent.create({
+          data: {
+            shop,
+            phoneNumber,
+            customerId: matchingCustomerIds[0] ?? null,
+            scope: "ALL",
+            action: "STOP_OPTOUT",
+            source: "WHATSAPP_INBOUND",
+            evidence: `inbound:${inboundText.toLowerCase()}`,
+            shopifySyncStatus: "NOT_APPLICABLE",
+            occurredAt: receivedAt,
+          },
+        });
       } else if (/^(start|unstop|opt\s*in|subscribe|yes\s*updates)$/i.test(inboundText)) {
         await transaction.whatsAppContactSuppression.deleteMany({
           where: { shop, phoneNumber, lastOptOutAt: { lt: receivedAt } },

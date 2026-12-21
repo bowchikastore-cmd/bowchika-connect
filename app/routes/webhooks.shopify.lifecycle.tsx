@@ -20,6 +20,7 @@ import {
   type OrderPermissionSignal,
 } from "../automation-context";
 import { syncOrderPermissionFromSignals } from "../automation-permission.server";
+import { cancelAbandonedCheckoutJobsForOrder, upsertAbandonedCheckoutAndPlan } from "../abandoned-checkout.server";
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
@@ -99,12 +100,15 @@ function extractHints(topic: string, payload: unknown): LifecycleEventHints | un
           orderCreatedAt,
         })
       : null;
+  const orderTotalRaw = Number(payload.total_price ?? payload.subtotal_price ?? NaN);
+  const orderTotal = Number.isFinite(orderTotalRaw) ? orderTotalRaw : null;
   return {
     customerId,
     destinationPhone,
     customerPhone,
     customerEmail,
     customerName,
+    orderTotal,
     hasEmail: Boolean(customerEmail),
     customerNumberOfOrders: ordersCount,
     permissionSignal,
@@ -127,17 +131,32 @@ export const action=async({request}:ActionFunctionArgs)=>{
     if(test)await captureAndPlanTestEvent(prisma,shop,receipt,hints);
     else if(liveAutomationAllowed(shop))await captureAndPlanLiveEvent(prisma,shop,receipt,hints);
     else {
-      await captureLifecycleReceipt(prisma,shop,receipt);
-      if (hints?.permissionSignal && hints.permissionSignal.status !== "NONE" && hints.customerPhone) {
-        await syncOrderPermissionFromSignals(prisma, {
-          shop,
-          phoneNumber: hints.customerPhone,
-          customerId: hints.customerId,
-          orderId: receipt.orderId,
-          signal: hints.permissionSignal,
-          eventAt: receipt.triggeredAt,
-        });
-      }
+      await prisma.$transaction(async (tx) => {
+        await captureLifecycleReceipt(tx, shop, receipt);
+        if (hints?.checkoutSnapshot) {
+          await upsertAbandonedCheckoutAndPlan(tx, shop, hints.checkoutSnapshot, null, receipt.triggeredAt ?? new Date());
+        }
+        if (topic === "ORDERS_CREATE" || topic === "ORDERS_PAID") {
+          await cancelAbandonedCheckoutJobsForOrder(tx, shop, {
+            orderId: receipt.orderId,
+            customerId: hints?.customerId,
+            phone: hints?.customerPhone,
+            email: hints?.customerEmail,
+            orderTotal: hints?.orderTotal,
+            now: receipt.triggeredAt ?? new Date(),
+          });
+        }
+        if (hints?.permissionSignal && hints.permissionSignal.status !== "NONE" && hints.customerPhone) {
+          await syncOrderPermissionFromSignals(tx, {
+            shop,
+            phoneNumber: hints.customerPhone,
+            customerId: hints.customerId,
+            orderId: receipt.orderId,
+            signal: hints.permissionSignal,
+            eventAt: receipt.triggeredAt,
+          });
+        }
+      });
     }
     return new Response(null,{status:200});
   }

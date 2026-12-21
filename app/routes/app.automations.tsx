@@ -1037,6 +1037,9 @@ export default function Automations() {
                 <button type="button" aria-pressed={activeTab === "events"} onClick={() => setTab("events")}>
                   Shopify events &amp; checkouts
                 </button>
+                <Link to="/app/abandoned-checkouts" className="wa-tab-link">
+                  Abandoned Checkouts
+                </Link>
               </div>
               <div className="wa-buttons">
                 <Link className="bc-button bc-button-primary" to="/app/automations?new=1">

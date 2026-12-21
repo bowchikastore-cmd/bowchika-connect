@@ -1,4 +1,4 @@
-import type { PrismaClient } from "@prisma/client";
+import type { Prisma, PrismaClient } from "@prisma/client";
 import { normalizeE164Phone } from "./whatsapp-shared";
 
 const record=(v:unknown):v is Record<string,unknown>=>typeof v==="object"&&v!==null&&!Array.isArray(v);
@@ -28,6 +28,9 @@ const boundedId=(v:string|null)=>v&&/^[A-Za-z0-9_-]{1,128}$/.test(v)?v:null;
 const statuses=new Set(["CONFIRMED","IN_TRANSIT","OUT_FOR_DELIVERY","DELIVERED","ATTEMPTED_DELIVERY","FAILURE","NOT_DELIVERED","CANCELED","CANCELLED","FULFILLED","SUCCESS","PENDING","ERROR","OPEN","CARRIER_PICKED_UP","PICKED_UP","LABEL_PRINTED","LABEL_PURCHASED","LABEL_VOIDED","MARKED_AS_FULFILLED","READY_FOR_PICKUP","DELAYED","SUBMITTED"]);
 const topics=new Set(["ORDERS_CREATE","ORDERS_PAID","ORDERS_CANCELLED","FULFILLMENTS_CREATE","FULFILLMENTS_UPDATE","FULFILLMENT_EVENTS_CREATE","CHECKOUTS_CREATE","CHECKOUTS_UPDATE"]);
 
+export type CheckoutSource = "SHOPIFY_NATIVE" | "SHOPIFY_WEBHOOK" | "SHOPIFY_GRAPHQL" | "RAZORPAY" | "UNKNOWN";
+export type CheckoutDropOffStage = "ANONYMOUS" | "CONTACT_INFO" | "SHIPPING" | "PAYMENT" | "COMPLETED" | "UNKNOWN";
+
 export type NormalizedCheckoutSnapshot = {
   id: string;
   checkoutToken: string | null;
@@ -35,6 +38,8 @@ export type NormalizedCheckoutSnapshot = {
   customerEmail: string | null;
   customerPhone: string | null;
   customerName: string | null;
+  shippingPhone?: string | null;
+  billingPhone?: string | null;
   abandonedCheckoutUrl: string | null;
   totalPrice: number;
   currencyCode: string;
@@ -42,6 +47,8 @@ export type NormalizedCheckoutSnapshot = {
   completedAt: Date | null;
   createdAtShopify: Date | null;
   updatedAtShopify: Date | null;
+  source?: CheckoutSource;
+  dropOffStage?: CheckoutDropOffStage;
 };
 
 export function extractCheckoutSnapshotFromWebhook(payload: unknown): NormalizedCheckoutSnapshot | null {
@@ -57,6 +64,8 @@ export function extractCheckoutSnapshotFromWebhook(payload: unknown): Normalized
     : customer && typeof customer.admin_graphql_api_id === "string" && customer.admin_graphql_api_id.startsWith("gid://shopify/Customer/")
       ? customer.admin_graphql_api_id
       : null;
+  const shippingPhone = shipping && typeof shipping.phone === "string" ? normalizeE164Phone(shipping.phone) : null;
+  const billingPhone = billing && typeof billing.phone === "string" ? normalizeE164Phone(billing.phone) : null;
   const rawPhone =
     (typeof payload.phone === "string" ? payload.phone : null) ??
     (customer && typeof customer.phone === "string" ? customer.phone : null) ??
@@ -71,6 +80,7 @@ export function extractCheckoutSnapshotFromWebhook(payload: unknown): Normalized
   const last = customer && typeof customer.last_name === "string" ? customer.last_name : "";
   const customerName = [first, last].filter(Boolean).join(" ").trim()
     || (shipping && typeof shipping.name === "string" ? shipping.name.trim() : "")
+    || (billing && typeof billing.name === "string" ? billing.name.trim() : "")
     || null;
   const lineItemsRaw = Array.isArray(payload.line_items) ? payload.line_items.filter(record) : [];
   const items = lineItemsRaw.slice(0, 25).map((item) => ({
@@ -90,6 +100,39 @@ export function extractCheckoutSnapshotFromWebhook(payload: unknown): Normalized
     const d = new Date(v);
     return Number.isFinite(d.getTime()) ? d : null;
   };
+  const completedAt = parseTime(payload.completed_at);
+  const createdAtShopify = parseTime(payload.created_at);
+  const updatedAtShopify = parseTime(payload.updated_at);
+  const noteAttrs = Array.isArray(payload.note_attributes) ? payload.note_attributes.filter(record) : [];
+  const sourceName = typeof payload.source_name === "string" ? payload.source_name.trim().toLowerCase() : "";
+  const hasExplicitRazorpay =
+    sourceName.includes("razorpay") ||
+    noteAttrs.some((a) => {
+      const key = typeof a.name === "string" ? a.name.toLowerCase() : typeof a.key === "string" ? a.key.toLowerCase() : "";
+      return key === "razorpay_order_id" || key === "razorpay_checkout_id" || key === "rzp_checkout_id";
+    });
+  const source: CheckoutSource = hasExplicitRazorpay
+    ? "RAZORPAY"
+    : sourceName
+      ? "SHOPIFY_NATIVE"
+      : "SHOPIFY_WEBHOOK";
+  const hasShippingSignal = Boolean(
+    shippingPhone ||
+    (shipping && ((typeof shipping.city === "string" && shipping.city.trim()) || (typeof shipping.address1 === "string" && shipping.address1.trim()))) ||
+    (Array.isArray(payload.shipping_lines) && payload.shipping_lines.length > 0),
+  );
+  const hasPaymentSignal =
+    (Array.isArray(payload.payments) && payload.payments.length > 0) ||
+    (Array.isArray(payload.payment_gateway_names) && payload.payment_gateway_names.length > 0);
+  const dropOffStage: CheckoutDropOffStage = completedAt
+    ? "COMPLETED"
+    : !customerPhone && !customerEmail
+      ? "ANONYMOUS"
+      : hasPaymentSignal
+        ? "PAYMENT"
+        : hasShippingSignal
+          ? "SHIPPING"
+          : "CONTACT_INFO";
   const totalPrice = Number(payload.total_price ?? payload.subtotal_price ?? 0);
   const currencyCode = typeof payload.currency === "string" && /^[A-Z]{3}$/.test(payload.currency) ? payload.currency : "INR";
   return {
@@ -99,13 +142,17 @@ export function extractCheckoutSnapshotFromWebhook(payload: unknown): Normalized
     customerEmail,
     customerPhone,
     customerName,
+    shippingPhone,
+    billingPhone,
     abandonedCheckoutUrl,
     totalPrice: Number.isFinite(totalPrice) ? totalPrice : 0,
     currencyCode,
     lineItemsJson: JSON.stringify(items),
-    completedAt: parseTime(payload.completed_at),
-    createdAtShopify: parseTime(payload.created_at),
-    updatedAtShopify: parseTime(payload.updated_at),
+    completedAt,
+    createdAtShopify,
+    updatedAtShopify,
+    source,
+    dropOffStage,
   };
 }
 
@@ -246,7 +293,7 @@ export function matchedLifecycleTriggers(receipt: Pick<ReturnType<typeof normali
   return [...out];
 }
 
-export async function captureLifecycleReceipt(db:PrismaClient,shop:string,receipt:ReturnType<typeof normalizeLifecycleReceipt>){
+export async function captureLifecycleReceipt(db: PrismaClient | Prisma.TransactionClient, shop: string, receipt: ReturnType<typeof normalizeLifecycleReceipt>){
   // Store the first event as immutable evidence, including on concurrent retries.
   return db.shopifyLifecycleReceipt.upsert({where:{shop_deliveryId:{shop,deliveryId:receipt.deliveryId}},create:{shop,...receipt},update:{}});
 }
