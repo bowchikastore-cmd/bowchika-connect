@@ -19,9 +19,12 @@ import {
   saveCheckoutRetentionSettings,
 } from "../abandoned-checkouts-manager.server";
 import {
-  deduplicateAndEnrichCheckoutMirrorsBatch,
+  applyCheckoutDeduplicationBatch,
+  enrichCheckoutContactsBatch,
+  previewCheckoutDeduplicationBatch,
   reconcileHistoricalAbandonedCheckoutsBatch,
   syncAbandonedCheckoutsBatch,
+  type DedupeDryRunReport,
 } from "../abandoned-checkout.server";
 import prisma from "../db.server";
 import { indiaTime } from "../india-time";
@@ -141,6 +144,10 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         dedupeCompletedAt: true,
         dedupeMergedCount: true,
         dedupeEnrichedCount: true,
+        dedupeDryRunAt: true,
+        dedupeDryRunReviewedAt: true,
+        dedupeDryRunReviewedBy: true,
+        dedupeDryRunReportJson: true,
       },
     }),
     readAbandonedCheckoutWorkflowSummary(prisma, session.shop),
@@ -204,6 +211,17 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
           dedupeMergedCount: syncState.dedupeMergedCount,
           dedupeEnrichedCount: syncState.dedupeEnrichedCount,
           hasDedupeCursor: Boolean(syncState.dedupeCursorId),
+          dedupeDryRunAt: syncState.dedupeDryRunAt?.toISOString() ?? null,
+          dedupeDryRunReviewedAt: syncState.dedupeDryRunReviewedAt?.toISOString() ?? null,
+          dedupeDryRunReviewedBy: syncState.dedupeDryRunReviewedBy ?? null,
+          dedupeDryRunReport: (() => {
+            if (!syncState.dedupeDryRunReportJson) return null;
+            try {
+              return JSON.parse(syncState.dedupeDryRunReportJson) as DedupeDryRunReport;
+            } catch {
+              return null;
+            }
+          })(),
         }
       : null,
     authenticatedActor: authenticatedStaffActor(session),
@@ -245,18 +263,48 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     };
   }
 
-  if (intent === "dedupe-checkouts") {
+  if (intent === "dedupe-dry-run") {
     const reset = formData.get("reset") === "true";
-    const res = await deduplicateAndEnrichCheckoutMirrorsBatch(prisma, session.shop, {
+    const res = await previewCheckoutDeduplicationBatch(prisma, session.shop, {
       batchSize: 25,
       reset,
     });
     return {
       ok: true,
       notice: res.alreadyCompleted
-        ? "Mirror deduplication & enrichment already complete."
-        : `Scanned ${res.scanned} checkout record(s): merged ${res.merged} duplicate(s), enriched ${res.enriched} contact record(s).${res.hasMore ? " More records remain — run another batch or let background sync finish." : " Mirror deduplication complete."}`,
+        ? `Dry-run report ready: ${res.report.duplicateGroupCount} duplicate group(s) (${res.report.duplicateRowCount} duplicate rows), ${res.report.enrichableCount} enrichable contact record(s). No records modified.`
+        : `Dry-run scanned ${res.scanned} record(s) non-destructively: ${res.report.duplicateGroupCount} duplicate group(s), ${res.report.duplicateRowCount} duplicate row(s).${res.hasMore ? " More records remain — run another batch or let background sync finish." : " Dry-run report complete; review below before applying."}`,
     };
+  }
+
+  if (intent === "enrich-contacts") {
+    const res = await enrichCheckoutContactsBatch(prisma, session.shop, { batchSize: 25 });
+    return {
+      ok: true,
+      notice: `Non-destructive contact enrichment scanned ${res.scanned} record(s) and updated ${res.enriched} record(s) from verified customer profiles.${res.hasMore ? " Run again to continue." : ""}`,
+    };
+  }
+
+  if (intent === "dedupe-apply") {
+    try {
+      const reviewConfirmed = formData.get("reviewConfirmed") === "on" || formData.get("reviewConfirmed") === "true";
+      const staffIdentity = authenticatedStaffActor(session, String(formData.get("staffIdentity") ?? ""));
+      const res = await applyCheckoutDeduplicationBatch(prisma, session.shop, {
+        staffIdentity,
+        confirmApply: true,
+        reviewConfirmed,
+        batchSize: 25,
+      });
+      return {
+        ok: true,
+        notice: `Reviewed deduplication applied safely: merged ${res.mergedGroups} group(s) (${res.mergedRows} duplicate rows), preserved all checkout history events.${res.hasMore ? " Additional duplicate groups remain — click Apply Reviewed Deduplication to continue." : ""}`,
+      };
+    } catch (err) {
+      return Response.json(
+        { ok: false, error: err instanceof Error ? err.message : "Could not apply deduplication." },
+        { status: 400 },
+      );
+    }
   }
 
   if (intent === "export-csv") {
@@ -678,16 +726,48 @@ export default function AbandonedCheckoutsManagerPage() {
                   </strong>
                 </span>
                 <span>
-                  Dedupe &amp; Enrichment:{" "}
+                  Dedupe Status:{" "}
                   <strong>
                     {data.syncState?.dedupeCompletedAt
-                      ? `Completed (${data.syncState.dedupeMergedCount} merged, ${data.syncState.dedupeEnrichedCount} enriched)`
-                      : data.syncState?.hasDedupeCursor
-                        ? `In progress (${data.syncState.dedupeMergedCount} merged, ${data.syncState.dedupeEnrichedCount} enriched)`
-                        : "Pending"}
+                      ? `Applied (${data.syncState.dedupeMergedCount} merged, ${data.syncState.dedupeEnrichedCount} enriched)`
+                      : data.syncState?.dedupeDryRunAt
+                        ? `Dry-run ready (${indiaTime(data.syncState.dedupeDryRunAt)})`
+                        : data.syncState?.hasDedupeCursor
+                          ? "Dry-run in progress"
+                          : "Not scanned"}
                   </strong>
                 </span>
               </div>
+              {data.syncState?.dedupeDryRunReport && (
+                <div className="bc-ac-subcard">
+                  <h3>Non-Destructive Deduplication Dry-Run Report</h3>
+                  <div className="wa-inline-stats">
+                    <span>Scanned: <strong>{data.syncState.dedupeDryRunReport.scanned}</strong></span>
+                    <span>Duplicate groups: <strong>{data.syncState.dedupeDryRunReport.duplicateGroupCount}</strong></span>
+                    <span>Duplicate rows: <strong>{data.syncState.dedupeDryRunReport.duplicateRowCount}</strong></span>
+                    <span>Enrichable contacts: <strong>{data.syncState.dedupeDryRunReport.enrichableCount}</strong></span>
+                  </div>
+                  {data.syncState.dedupeDryRunReport.groups.slice(0, 10).map((g) => (
+                    <small key={g.token} style={{ color: "var(--bc-muted)" }}>
+                      Token <code>{g.token}</code> → Keep <code>{g.keeperId}</code> ({g.keeperTotal.toFixed(2)}), merge {g.duplicateIds.length} duplicate(s) ({g.historyEventsCount} history events preserved)
+                    </small>
+                  ))}
+                  {data.syncState.dedupeDryRunAt && data.syncState.dedupeDryRunReport.duplicateGroupCount > 0 && (
+                    <actionFetcher.Form method="post" style={{ display: "grid", gap: 8, marginTop: 6 }}>
+                      <input type="hidden" name="intent" value="dedupe-apply" />
+                      <label className="wa-checkbox-row">
+                        <input type="checkbox" name="reviewConfirmed" required />
+                        I have reviewed the dry-run report above and confirm preserving checkout history on canonical records ({data.authenticatedActor}).
+                      </label>
+                      <div>
+                        <button type="submit" className="bc-button bc-button-primary" disabled={actionFetcher.state !== "idle"}>
+                          Approve &amp; Apply Reviewed Deduplication
+                        </button>
+                      </div>
+                    </actionFetcher.Form>
+                  )}
+                </div>
+              )}
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                 <actionFetcher.Form method="post">
                   <input type="hidden" name="intent" value="backfill-checkouts" />
@@ -709,20 +789,18 @@ export default function AbandonedCheckoutsManagerPage() {
                   </actionFetcher.Form>
                 )}
                 <actionFetcher.Form method="post">
-                  <input type="hidden" name="intent" value="dedupe-checkouts" />
+                  <input type="hidden" name="intent" value="dedupe-dry-run" />
+                  {data.syncState?.dedupeDryRunAt && <input type="hidden" name="reset" value="true" />}
                   <button type="submit" className="bc-button" disabled={actionFetcher.state !== "idle"}>
-                    {data.syncState?.dedupeCompletedAt ? "Dedupe Complete" : "Run Dedupe & Contact Enrich (25/batch)"}
+                    {data.syncState?.dedupeDryRunAt ? "Re-run Dedupe Dry-Run" : "Run Dedupe Dry-Run (Non-destructive)"}
                   </button>
                 </actionFetcher.Form>
-                {data.syncState?.dedupeCompletedAt && (
-                  <actionFetcher.Form method="post">
-                    <input type="hidden" name="intent" value="dedupe-checkouts" />
-                    <input type="hidden" name="reset" value="true" />
-                    <button type="submit" className="bc-button" disabled={actionFetcher.state !== "idle"}>
-                      Re-run Mirror Dedupe
-                    </button>
-                  </actionFetcher.Form>
-                )}
+                <actionFetcher.Form method="post">
+                  <input type="hidden" name="intent" value="enrich-contacts" />
+                  <button type="submit" className="bc-button" disabled={actionFetcher.state !== "idle"}>
+                    Enrich Missing Contacts (Non-destructive)
+                  </button>
+                </actionFetcher.Form>
               </div>
               <small>
                 Background backfill &amp; deduplication never schedule WhatsApp messages. Missing contact fields and sources are reported honestly and never fabricated. Fastrr-specific fields are not implemented.

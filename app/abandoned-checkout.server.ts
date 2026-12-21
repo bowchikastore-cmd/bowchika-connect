@@ -236,6 +236,8 @@ export async function cancelAbandonedCheckoutJobsForOrder(
   shop: string,
   input: {
     orderId?: string | null;
+    checkoutId?: string | null;
+    checkoutToken?: string | null;
     customerId?: string | null;
     phone?: string | null;
     email?: string | null;
@@ -245,26 +247,47 @@ export async function cancelAbandonedCheckoutJobsForOrder(
 ) {
   const now = input.now ?? new Date();
   const phone = input.phone ? normalizeE164Phone(input.phone) : null;
-  const email = input.email?.trim().toLowerCase() || null;
-  const matchingCheckouts = (input.customerId || phone || email)
+  const token =
+    input.checkoutToken && /^[A-Za-z0-9_-]{4,128}$/.test(input.checkoutToken)
+      ? input.checkoutToken
+      : null;
+  const rawCheckoutId = input.checkoutId?.trim() || null;
+  const numericCheckoutId = rawCheckoutId ? extractNumericCheckoutId(rawCheckoutId) : null;
+
+  const verifiedOr: Prisma.ShopifyAbandonedCheckoutMirrorWhereInput[] = [];
+  if (rawCheckoutId) verifiedOr.push({ id: rawCheckoutId });
+  if (numericCheckoutId) {
+    verifiedOr.push(
+      { id: `gid://shopify/Checkout/${numericCheckoutId}` },
+      { id: `gid://shopify/AbandonedCheckout/${numericCheckoutId}` },
+    );
+  }
+  if (token) {
+    verifiedOr.push(
+      { checkoutToken: token },
+      { id: `gid://shopify/Checkout/${token}` },
+      { id: `gid://shopify/AbandonedCheckout/${token}` },
+    );
+  }
+
+  // Only attribute recovery (completedAt / recoveryOrderId / recoveredRevenue) via verified checkout-to-order links.
+  // Never attribute recovery solely by matching customerId, phone, or email to a later order.
+  const verifiedCheckouts = verifiedOr.length
     ? await tx.shopifyAbandonedCheckoutMirror.findMany({
         where: {
           shop,
           deletedAt: null,
           completedAt: null,
-          OR: [
-            ...(input.customerId ? [{ customerId: input.customerId }] : []),
-            ...(phone ? [{ customerPhone: phone }] : []),
-            ...(email ? [{ customerEmail: email }] : []),
-          ],
+          OR: verifiedOr,
         },
-        select: { id: true, source: true, totalPrice: true },
-        take: 50,
+        select: { id: true, source: true, totalPrice: true, dropOffStage: true },
+        take: 25,
       })
     : [];
-  const checkoutIds = matchingCheckouts.map((c) => c.id);
+  const verifiedCheckoutIds = verifiedCheckouts.map((c) => c.id);
+
   let resolvedOrderTotal = typeof input.orderTotal === "number" && Number.isFinite(input.orderTotal) ? input.orderTotal : null;
-  if (resolvedOrderTotal === null && input.orderId) {
+  if (resolvedOrderTotal === null && verifiedCheckoutIds.length && input.orderId) {
     const orderMirror = await tx.shopifyOrderMirror.findUnique({
       where: { shop_id: { shop, id: input.orderId } },
       select: { totalPrice: true },
@@ -273,11 +296,12 @@ export async function cancelAbandonedCheckoutJobsForOrder(
       resolvedOrderTotal = orderMirror.totalPrice;
     }
   }
-  if (checkoutIds.length) {
-    // Attribute order revenue once to the primary matching checkout (avoid multiplying revenue across duplicate mirrors).
-    const primaryCheckoutId = checkoutIds[0];
+
+  if (verifiedCheckoutIds.length) {
+    // Attribute order revenue once to the primary verified checkout (avoid multiplying across legacy duplicates).
+    const primaryCheckoutId = verifiedCheckoutIds[0];
     await tx.shopifyAbandonedCheckoutMirror.updateMany({
-      where: { shop, id: { in: checkoutIds }, completedAt: null },
+      where: { shop, id: { in: verifiedCheckoutIds }, completedAt: null },
       data: {
         completedAt: now,
         dropOffStage: "COMPLETED",
@@ -293,7 +317,7 @@ export async function cancelAbandonedCheckoutJobsForOrder(
       });
     }
     await tx.shopifyCheckoutHistoryEvent.createMany({
-      data: matchingCheckouts.map((c) => ({
+      data: verifiedCheckouts.map((c) => ({
         shop,
         checkoutId: c.id,
         eventType: "RECOVERED",
@@ -301,16 +325,21 @@ export async function cancelAbandonedCheckoutJobsForOrder(
         stage: "COMPLETED",
         payloadSummary: JSON.stringify({
           orderId: input.orderId ?? null,
+          checkoutToken: token,
           recoveredRevenue: c.id === primaryCheckoutId ? resolvedOrderTotal : null,
+          verifiedAssociation: true,
         }),
         occurredAt: now,
       })),
     });
   }
+
+  // Stop pending abandoned checkout reminders when customer completes any purchase,
+  // without marking unlinked checkouts as recovered.
   const jobOr = [
     ...(input.customerId ? [{ customerId: input.customerId }] : []),
     ...(phone ? [{ recipientPhone: phone }] : []),
-    ...(checkoutIds.length ? [{ checkoutId: { in: checkoutIds } }] : []),
+    ...(verifiedCheckoutIds.length ? [{ checkoutId: { in: verifiedCheckoutIds } }] : []),
   ];
   if (!jobOr.length) return 0;
   const res = await tx.automationTestJob.updateMany({
@@ -326,9 +355,9 @@ export async function cancelAbandonedCheckoutJobsForOrder(
       finishedAt: now,
     },
   });
-  if (res.count > 0 && checkoutIds.length) {
+  if (res.count > 0 && verifiedCheckoutIds.length) {
     await tx.shopifyCheckoutHistoryEvent.createMany({
-      data: checkoutIds.map((checkoutId) => ({
+      data: verifiedCheckoutIds.map((checkoutId) => ({
         shop,
         checkoutId,
         eventType: "REMINDER_CANCELLED",
@@ -1052,11 +1081,47 @@ export async function reconcileHistoricalAbandonedCheckoutsBatch(
   }
 }
 
+export type DedupeDryRunGroup = {
+  token: string;
+  keeperId: string;
+  duplicateIds: string[];
+  keeperTotal: number;
+  duplicateTotals: number[];
+  historyEventsCount: number;
+  contactEnrichable: boolean;
+};
+
+export type DedupeDryRunReport = {
+  scanned: number;
+  duplicateGroupCount: number;
+  duplicateRowCount: number;
+  enrichableCount: number;
+  groups: DedupeDryRunGroup[];
+};
+
+function parseDryRunReport(raw: string | null | undefined): DedupeDryRunReport {
+  if (!raw) {
+    return { scanned: 0, duplicateGroupCount: 0, duplicateRowCount: 0, enrichableCount: 0, groups: [] };
+  }
+  try {
+    const p = JSON.parse(raw) as Partial<DedupeDryRunReport>;
+    return {
+      scanned: Number(p.scanned ?? 0),
+      duplicateGroupCount: Number(p.duplicateGroupCount ?? 0),
+      duplicateRowCount: Number(p.duplicateRowCount ?? 0),
+      enrichableCount: Number(p.enrichableCount ?? 0),
+      groups: Array.isArray(p.groups) ? p.groups : [],
+    };
+  } catch {
+    return { scanned: 0, duplicateGroupCount: 0, duplicateRowCount: 0, enrichableCount: 0, groups: [] };
+  }
+}
+
 /**
- * Bounded keyset-paginated mirror deduplication and genuine customer/order enrichment pass.
- * Keeps each invocation small enough for Cloudflare Workers Free CPU budget and never schedules messages.
+ * Non-destructive keyset-paginated deduplication & contact enrichment dry-run report.
+ * Never mutates or deletes any checkout mirror, history event, or automation job.
  */
-export async function deduplicateAndEnrichCheckoutMirrorsBatch(
+export async function previewCheckoutDeduplicationBatch(
   db: PrismaClient,
   shop: string,
   options?: { batchSize?: number; reset?: boolean; now?: Date },
@@ -1071,13 +1136,25 @@ export async function deduplicateAndEnrichCheckoutMirrorsBatch(
   if (options?.reset) {
     await db.shopifyAbandonedCheckoutSyncState.update({
       where: { shop },
-      data: { dedupeCursorId: null, dedupeCompletedAt: null, dedupeMergedCount: 0, dedupeEnrichedCount: 0 },
+      data: {
+        dedupeCursorId: null,
+        dedupeDryRunAt: null,
+        dedupeDryRunReviewedAt: null,
+        dedupeDryRunReviewedBy: null,
+        dedupeDryRunReportJson: null,
+      },
     });
   }
 
   const preState = await db.shopifyAbandonedCheckoutSyncState.findUniqueOrThrow({ where: { shop } });
-  if (preState.dedupeCompletedAt && !options?.reset) {
-    return { scanned: 0, merged: 0, enriched: 0, hasMore: false, alreadyCompleted: true, busy: false };
+  if (preState.dedupeDryRunAt && !options?.reset) {
+    return {
+      scanned: 0,
+      hasMore: false,
+      alreadyCompleted: true,
+      busy: false,
+      report: parseDryRunReport(preState.dedupeDryRunReportJson),
+    };
   }
 
   const leaseToken = randomUUID();
@@ -1086,12 +1163,18 @@ export async function deduplicateAndEnrichCheckoutMirrorsBatch(
     data: { leaseToken, leaseExpiresAt: new Date(now.getTime() + 120_000), lastRunAt: now },
   });
   if (lease.count !== 1) {
-    return { scanned: 0, merged: 0, enriched: 0, hasMore: Boolean(!preState.dedupeCompletedAt), alreadyCompleted: false, busy: true };
+    return {
+      scanned: 0,
+      hasMore: Boolean(!preState.dedupeDryRunAt),
+      alreadyCompleted: false,
+      busy: true,
+      report: parseDryRunReport(preState.dedupeDryRunReportJson),
+    };
   }
 
   const batchSize = Math.max(1, Math.min(25, Math.floor(options?.batchSize ?? 25) || 25));
-  let merged = 0;
-  let enriched = 0;
+  const report = parseDryRunReport(options?.reset ? null : preState.dedupeDryRunReportJson);
+  const seenTokens = new Set(report.groups.map((g) => g.token));
 
   try {
     const batch = await db.shopifyAbandonedCheckoutMirror.findMany({
@@ -1107,18 +1190,16 @@ export async function deduplicateAndEnrichCheckoutMirrorsBatch(
     if (batch.length) {
       const custIds = [...new Set(batch.map((r) => r.customerId).filter((v): v is string => Boolean(v)))];
       const emails = [...new Set(batch.map((r) => r.customerEmail?.trim().toLowerCase()).filter((v): v is string => Boolean(v)))];
-      const phones = [...new Set(batch.map((r) => r.customerPhone).filter((v): v is string => Boolean(v)))];
       const tokens = [...new Set(batch.map((r) => r.checkoutToken || extractCanonicalCheckoutToken(r.abandonedCheckoutUrl)).filter((v): v is string => Boolean(v)))];
 
-      const [customers, siblingDuplicates, recentOrders] = await Promise.all([
-        custIds.length || emails.length || phones.length
+      const [customers, siblingDuplicates] = await Promise.all([
+        custIds.length || emails.length
           ? db.shopifyCustomerMirror.findMany({
               where: {
                 shop,
                 OR: [
                   ...(custIds.length ? [{ id: { in: custIds } }] : []),
                   ...(emails.length ? [{ email: { in: emails } }] : []),
-                  ...(phones.length ? [{ phone: { in: phones } }] : []),
                 ],
               },
               select: { id: true, email: true, phone: true, firstName: true, lastName: true },
@@ -1128,21 +1209,6 @@ export async function deduplicateAndEnrichCheckoutMirrorsBatch(
           ? db.shopifyAbandonedCheckoutMirror.findMany({
               where: { shop, deletedAt: null, checkoutToken: { in: tokens } },
               orderBy: [{ updatedAtShopify: "desc" }, { syncedAt: "desc" }, { id: "asc" }],
-            })
-          : [],
-        custIds.length || emails.length || phones.length
-          ? db.shopifyOrderMirror.findMany({
-              where: {
-                shop,
-                OR: [
-                  ...(custIds.length ? [{ customerId: { in: custIds } }] : []),
-                  ...(emails.length ? [{ customerEmail: { in: emails } }] : []),
-                  ...(phones.length ? [{ customerPhone: { in: phones } }] : []),
-                ],
-              },
-              select: { id: true, customerId: true, customerEmail: true, customerPhone: true, customerName: true, totalPrice: true, createdAtShopify: true },
-              orderBy: [{ createdAtShopify: "desc" }],
-              take: 100,
             })
           : [],
       ]);
@@ -1156,144 +1222,71 @@ export async function deduplicateAndEnrichCheckoutMirrorsBatch(
         list.push(c);
         custByEmailCount.set(em, list);
       }
-      const deletedDuplicateIds = new Set<string>();
+
+      const duplicateIdsToCountHistory: string[] = [];
+      const pendingGroups: DedupeDryRunGroup[] = [];
 
       for (const row of batch) {
-        if (deletedDuplicateIds.has(row.id)) continue;
         const rowToken = row.checkoutToken || extractCanonicalCheckoutToken(row.abandonedCheckoutUrl);
         const tokenSiblings = rowToken
           ? siblingDuplicates.filter(
-              (s) => !deletedDuplicateIds.has(s.id) && (s.checkoutToken === rowToken || extractCanonicalCheckoutToken(s.abandonedCheckoutUrl) === rowToken),
+              (s) => s.checkoutToken === rowToken || extractCanonicalCheckoutToken(s.abandonedCheckoutUrl) === rowToken,
             )
           : [row];
 
         const keeper = tokenSiblings[0] ?? row;
         const duplicates = tokenSiblings.filter((s) => s.id !== keeper.id);
+        const em = keeper.customerEmail?.trim().toLowerCase() ?? null;
+        const matchedCust =
+          (keeper.customerId ? custById.get(keeper.customerId) ?? null : null) ??
+          (em && (custByEmailCount.get(em)?.length ?? 0) === 1 ? custByEmailCount.get(em)![0] : null);
+        const missingFromCustomer = Boolean(
+          matchedCust &&
+            ((!keeper.customerPhone && matchedCust.phone) ||
+              (!keeper.customerEmail && matchedCust.email) ||
+              (!keeper.customerName && (matchedCust.firstName || matchedCust.lastName))),
+        );
+        const enrichFromDup = duplicates.some(
+          (d) =>
+            (!keeper.customerPhone && d.customerPhone) ||
+            (!keeper.customerEmail && d.customerEmail) ||
+            (!keeper.customerName && d.customerName),
+        );
+        if (missingFromCustomer || enrichFromDup) {
+          report.enrichableCount++;
+        }
 
-        await db.$transaction(async (tx) => {
-          const allInGroup = [keeper, ...duplicates];
-          const pickNonEmpty = <T,>(getter: (x: typeof row) => T | null | undefined) => {
-            for (const item of allInGroup) {
-              const v = getter(item);
-              if (v !== null && v !== undefined && v !== "") return v;
-            }
-            return null;
-          };
-
-          let nextCustomerId = pickNonEmpty((x) => x.customerId);
-          let nextEmail = pickNonEmpty((x) => x.customerEmail?.trim().toLowerCase() || null);
-          let nextPhone =
-            pickNonEmpty((x) => x.customerPhone) ??
-            pickNonEmpty((x) => x.shippingPhone) ??
-            pickNonEmpty((x) => x.billingPhone);
-          let nextName = pickNonEmpty((x) => x.customerName);
-          const nextShippingPhone = pickNonEmpty((x) => x.shippingPhone);
-          const nextBillingPhone = pickNonEmpty((x) => x.billingPhone);
-          const nextUrl = pickNonEmpty((x) => x.abandonedCheckoutUrl);
-          let nextCompletedAt = pickNonEmpty((x) => x.completedAt);
-          let nextOrderId = pickNonEmpty((x) => x.recoveryOrderId);
-          let nextRevenue = pickNonEmpty((x) => x.recoveredRevenue);
-
-          // Genuine enrichment from linked ShopifyCustomerMirror (by ID or unambiguous unique email)
-          const matchedCust =
-            (nextCustomerId ? custById.get(nextCustomerId) ?? null : null) ??
-            (nextEmail && (custByEmailCount.get(nextEmail)?.length ?? 0) === 1 ? custByEmailCount.get(nextEmail)![0] : null);
-          if (matchedCust) {
-            nextCustomerId = nextCustomerId ?? matchedCust.id;
-            nextEmail = nextEmail ?? (matchedCust.email?.trim().toLowerCase() || null);
-            nextPhone = nextPhone ?? (matchedCust.phone ? normalizeE164Phone(matchedCust.phone) : null);
-            const fullName = [matchedCust.firstName, matchedCust.lastName].filter(Boolean).join(" ").trim() || null;
-            nextName = nextName ?? fullName;
-          }
-
-          // Genuine enrichment & order recovery attribution from ShopifyOrderMirror
-          const matchedOrder = recentOrders.find(
-            (o) =>
-              o.createdAtShopify &&
-              o.createdAtShopify >= keeper.abandonedAt &&
-              ((nextCustomerId && o.customerId === nextCustomerId) ||
-                (nextPhone && o.customerPhone === nextPhone) ||
-                (nextEmail && o.customerEmail?.toLowerCase() === nextEmail)),
-          );
-          if (matchedOrder) {
-            nextCompletedAt = nextCompletedAt ?? matchedOrder.createdAtShopify ?? now;
-            nextOrderId = nextOrderId ?? matchedOrder.id;
-            nextRevenue = nextRevenue ?? matchedOrder.totalPrice;
-            nextPhone = nextPhone ?? (matchedOrder.customerPhone ? normalizeE164Phone(matchedOrder.customerPhone) : null);
-            nextEmail = nextEmail ?? (matchedOrder.customerEmail?.trim().toLowerCase() || null);
-            nextName = nextName ?? matchedOrder.customerName ?? null;
-          }
-
-          const hasIdentity = Boolean(nextPhone || nextEmail);
-          const mergedStage = resolveDropOffStage(nextCompletedAt, hasIdentity, keeper.dropOffStage, keeper.dropOffStage, Boolean(nextShippingPhone));
-          const mergedSource = allInGroup.reduce((acc, item) => mergeCheckoutSource(item.source, acc), keeper.source);
-
-          const changed =
-            duplicates.length > 0 ||
-            nextCustomerId !== keeper.customerId ||
-            nextEmail !== keeper.customerEmail ||
-            nextPhone !== keeper.customerPhone ||
-            nextName !== keeper.customerName ||
-            nextShippingPhone !== keeper.shippingPhone ||
-            nextBillingPhone !== keeper.billingPhone ||
-            nextUrl !== keeper.abandonedCheckoutUrl ||
-            (nextCompletedAt?.getTime() ?? null) !== (keeper.completedAt?.getTime() ?? null) ||
-            hasIdentity !== keeper.isIdentifiable ||
-            mergedStage !== keeper.dropOffStage ||
-            mergedSource !== keeper.source;
-
-          if (duplicates.length) {
-            const dupIds = duplicates.map((d) => d.id);
-            await tx.shopifyCheckoutHistoryEvent.updateMany({
-              where: { shop, checkoutId: { in: dupIds } },
-              data: { checkoutId: keeper.id },
-            });
-            // Keep existing jobs pointing cleanly to canonical checkout ID when no conflicting unique key exists.
-            await tx.automationTestJob.updateMany({
-              where: { shop, checkoutId: { in: dupIds } },
-              data: { checkoutId: keeper.id, subjectId: keeper.id },
-            });
-            await tx.shopifyAbandonedCheckoutMirror.deleteMany({
-              where: { shop, id: { in: dupIds } },
-            });
-            for (const dupId of dupIds) deletedDuplicateIds.add(dupId);
-            merged += dupIds.length;
-          }
-
-          if (changed) {
-            await tx.shopifyAbandonedCheckoutMirror.update({
-              where: { id: keeper.id },
-              data: {
-                checkoutToken: rowToken,
-                customerId: nextCustomerId,
-                customerEmail: nextEmail,
-                customerPhone: nextPhone,
-                customerName: nextName,
-                shippingPhone: nextShippingPhone,
-                billingPhone: nextBillingPhone,
-                abandonedCheckoutUrl: nextUrl,
-                completedAt: nextCompletedAt,
-                recoveryOrderId: nextOrderId,
-                recoveredRevenue: nextRevenue,
-                recoveryAttributedAt: nextOrderId && !keeper.recoveryAttributedAt ? now : keeper.recoveryAttributedAt,
-                isIdentifiable: hasIdentity,
-                anonymousSession: !hasIdentity,
-                dropOffStage: mergedStage,
-                source: mergedSource,
-                syncedAt: now,
-              },
-            });
-            if (
-              nextPhone !== keeper.customerPhone ||
-              nextEmail !== keeper.customerEmail ||
-              nextName !== keeper.customerName ||
-              nextCustomerId !== keeper.customerId
-            ) {
-              enriched++;
-            }
-          }
-        });
+        if (duplicates.length && rowToken && !seenTokens.has(rowToken)) {
+          seenTokens.add(rowToken);
+          const dupIds = duplicates.map((d) => d.id);
+          duplicateIdsToCountHistory.push(...dupIds);
+          pendingGroups.push({
+            token: rowToken,
+            keeperId: keeper.id,
+            duplicateIds: dupIds,
+            keeperTotal: keeper.totalPrice,
+            duplicateTotals: duplicates.map((d) => d.totalPrice),
+            historyEventsCount: 0,
+            contactEnrichable: missingFromCustomer || enrichFromDup,
+          });
+        }
       }
+
+      if (pendingGroups.length) {
+        const historyCounts = await db.shopifyCheckoutHistoryEvent.groupBy({
+          by: ["checkoutId"],
+          where: { shop, checkoutId: { in: duplicateIdsToCountHistory } },
+          _count: { _all: true },
+        });
+        const histMap = new Map(historyCounts.map((h) => [h.checkoutId, h._count._all]));
+        for (const group of pendingGroups) {
+          group.historyEventsCount = group.duplicateIds.reduce((sum, id) => sum + (histMap.get(id) ?? 0), 0);
+          report.duplicateGroupCount++;
+          report.duplicateRowCount += group.duplicateIds.length;
+          if (report.groups.length < 50) report.groups.push(group);
+        }
+      }
+      report.scanned += batch.length;
     }
 
     const hasMore = batch.length === batchSize;
@@ -1302,19 +1295,326 @@ export async function deduplicateAndEnrichCheckoutMirrorsBatch(
       where: { shop, leaseToken },
       data: {
         dedupeCursorId: nextCursor,
+        dedupeDryRunAt: hasMore ? null : now,
+        dedupeDryRunReportJson: JSON.stringify(report),
+        leaseToken: null,
+        leaseExpiresAt: null,
+      },
+    });
+
+    return { scanned: batch.length, hasMore, alreadyCompleted: false, busy: false, report };
+  } catch (err) {
+    await db.shopifyAbandonedCheckoutSyncState.updateMany({
+      where: { shop, leaseToken },
+      data: { leaseToken: null, leaseExpiresAt: null, lastError: err instanceof Error ? err.message.slice(0, 1000) : "Dedupe dry-run failed" },
+    });
+    throw err;
+  }
+}
+
+/**
+ * Non-destructive enrichment of missing genuine customer contact fields from ShopifyCustomerMirror.
+ * Never merges/deletes rows and never attributes recovery to orders.
+ */
+export async function enrichCheckoutContactsBatch(
+  db: PrismaClient,
+  shop: string,
+  options?: { batchSize?: number; cursorId?: string | null; now?: Date },
+) {
+  const now = options?.now ?? new Date();
+  const batchSize = Math.max(1, Math.min(25, Math.floor(options?.batchSize ?? 25) || 25));
+  const batch = await db.shopifyAbandonedCheckoutMirror.findMany({
+    where: {
+      shop,
+      deletedAt: null,
+      OR: [{ customerPhone: null }, { customerEmail: null }, { customerName: null }],
+      ...(options?.cursorId ? { id: { gt: options.cursorId } } : {}),
+    },
+    orderBy: [{ id: "asc" }],
+    take: batchSize,
+  });
+  if (!batch.length) return { scanned: 0, enriched: 0, hasMore: false, nextCursorId: null as string | null };
+
+  const custIds = [...new Set(batch.map((r) => r.customerId).filter((v): v is string => Boolean(v)))];
+  const emails = [...new Set(batch.map((r) => r.customerEmail?.trim().toLowerCase()).filter((v): v is string => Boolean(v)))];
+  const customers =
+    custIds.length || emails.length
+      ? await db.shopifyCustomerMirror.findMany({
+          where: {
+            shop,
+            OR: [
+              ...(custIds.length ? [{ id: { in: custIds } }] : []),
+              ...(emails.length ? [{ email: { in: emails } }] : []),
+            ],
+          },
+          select: { id: true, email: true, phone: true, firstName: true, lastName: true },
+        })
+      : [];
+
+  const custById = new Map(customers.map((c) => [c.id, c]));
+  const custByEmailCount = new Map<string, typeof customers>();
+  for (const c of customers) {
+    const em = c.email?.trim().toLowerCase();
+    if (!em) continue;
+    const list = custByEmailCount.get(em) ?? [];
+    list.push(c);
+    custByEmailCount.set(em, list);
+  }
+
+  let enriched = 0;
+  for (const row of batch) {
+    const em = row.customerEmail?.trim().toLowerCase() ?? null;
+    const matched =
+      (row.customerId ? custById.get(row.customerId) ?? null : null) ??
+      (em && (custByEmailCount.get(em)?.length ?? 0) === 1 ? custByEmailCount.get(em)![0] : null);
+    if (!matched) continue;
+
+    const nextPhone = row.customerPhone ?? (matched.phone ? normalizeE164Phone(matched.phone) : null);
+    const nextEmail = row.customerEmail ?? (matched.email?.trim().toLowerCase() || null);
+    const fullName = [matched.firstName, matched.lastName].filter(Boolean).join(" ").trim() || null;
+    const nextName = row.customerName ?? fullName;
+    const nextCustomerId = row.customerId ?? matched.id;
+    const changed =
+      nextPhone !== row.customerPhone ||
+      nextEmail !== row.customerEmail ||
+      nextName !== row.customerName ||
+      nextCustomerId !== row.customerId;
+    if (!changed) continue;
+
+    const hasIdentity = Boolean(nextPhone || nextEmail);
+    const nextStage = resolveDropOffStage(row.completedAt, hasIdentity, row.dropOffStage, row.dropOffStage, Boolean(row.shippingPhone));
+    await db.$transaction(async (tx) => {
+      await tx.shopifyAbandonedCheckoutMirror.update({
+        where: { id: row.id },
+        data: {
+          customerId: nextCustomerId,
+          customerPhone: nextPhone,
+          customerEmail: nextEmail,
+          customerName: nextName,
+          isIdentifiable: hasIdentity,
+          anonymousSession: !hasIdentity,
+          dropOffStage: nextStage,
+          syncedAt: now,
+        },
+      });
+      await tx.shopifyCheckoutHistoryEvent.create({
+        data: {
+          shop,
+          checkoutId: row.id,
+          eventType: "CONTACTS_ENRICHED",
+          source: "SHOPIFY_CUSTOMER_MIRROR",
+          stage: nextStage,
+          payloadSummary: JSON.stringify({
+            enrichedPhone: Boolean(!row.customerPhone && nextPhone),
+            enrichedEmail: Boolean(!row.customerEmail && nextEmail),
+            enrichedName: Boolean(!row.customerName && nextName),
+          }),
+          occurredAt: now,
+        },
+      });
+    });
+    enriched++;
+  }
+
+  const hasMore = batch.length === batchSize;
+  return { scanned: batch.length, enriched, hasMore, nextCursorId: hasMore ? batch[batch.length - 1].id : null };
+}
+
+/**
+ * Applies historical deduplication ONLY after a dry-run report has been completed and explicitly reviewed.
+ * Preserves all existing checkout history events, consent audits, jobs, and records a DEDUPE_MERGED audit event.
+ * Never attributes recovery from unrelated orders and never schedules messages.
+ */
+export async function applyCheckoutDeduplicationBatch(
+  db: PrismaClient,
+  shop: string,
+  options: { staffIdentity: string; confirmApply: boolean; reviewConfirmed?: boolean; batchSize?: number; now?: Date },
+) {
+  const staffIdentity = options.staffIdentity.trim().slice(0, 120);
+  if (!staffIdentity) throw new Error("Authenticated staff identity is required to apply deduplication.");
+  if (!options.confirmApply) throw new Error("Explicit confirmation is required before applying deduplication.");
+
+  const now = options.now ?? new Date();
+  await db.shopifyAbandonedCheckoutSyncState.upsert({
+    where: { shop },
+    create: { shop },
+    update: {},
+  });
+  const preState = await db.shopifyAbandonedCheckoutSyncState.findUniqueOrThrow({ where: { shop } });
+  if (!preState.dedupeDryRunAt) {
+    throw new Error("Run and complete a non-destructive deduplication dry-run report before applying merges.");
+  }
+  const reviewedAt = preState.dedupeDryRunReviewedAt ?? (options.reviewConfirmed ? now : null);
+  if (!reviewedAt) {
+    throw new Error("Confirm you have reviewed the dry-run report before applying deduplication.");
+  }
+
+  const leaseToken = randomUUID();
+  const lease = await db.shopifyAbandonedCheckoutSyncState.updateMany({
+    where: { shop, OR: [{ leaseExpiresAt: null }, { leaseExpiresAt: { lt: now } }] },
+    data: {
+      leaseToken,
+      leaseExpiresAt: new Date(now.getTime() + 120_000),
+      lastRunAt: now,
+      dedupeDryRunReviewedAt: reviewedAt,
+      dedupeDryRunReviewedBy: preState.dedupeDryRunReviewedBy ?? staffIdentity,
+    },
+  });
+  if (lease.count !== 1) {
+    return { mergedGroups: 0, mergedRows: 0, enriched: 0, hasMore: true, busy: true };
+  }
+
+  const batchSize = Math.max(1, Math.min(25, Math.floor(options.batchSize ?? 25) || 25));
+  let mergedGroups = 0;
+  let mergedRows = 0;
+  let enriched = 0;
+
+  try {
+    const tokenGroups = await db.shopifyAbandonedCheckoutMirror.groupBy({
+      by: ["checkoutToken"],
+      where: { shop, deletedAt: null, checkoutToken: { not: null } },
+      _count: { _all: true },
+    });
+    const dupTokens = tokenGroups
+      .filter((g) => g._count._all > 1 && g.checkoutToken)
+      .map((g) => g.checkoutToken as string)
+      .slice(0, batchSize);
+
+    for (const token of dupTokens) {
+      const siblings = await db.shopifyAbandonedCheckoutMirror.findMany({
+        where: { shop, deletedAt: null, checkoutToken: token },
+        orderBy: [{ updatedAtShopify: "desc" }, { syncedAt: "desc" }, { id: "asc" }],
+      });
+      if (siblings.length <= 1) continue;
+      const keeper = siblings[0];
+      const duplicates = siblings.slice(1);
+      const dupIds = duplicates.map((d) => d.id);
+
+      await db.$transaction(
+        async (tx) => {
+          const pickNonEmpty = <T,>(getter: (x: typeof keeper) => T | null | undefined) => {
+            for (const item of siblings) {
+              const v = getter(item);
+              if (v !== null && v !== undefined && v !== "") return v;
+            }
+            return null;
+          };
+          const nextCustomerId = pickNonEmpty((x) => x.customerId);
+          const nextEmail = pickNonEmpty((x) => x.customerEmail?.trim().toLowerCase() || null);
+          const nextPhone =
+            pickNonEmpty((x) => x.customerPhone) ??
+            pickNonEmpty((x) => x.shippingPhone) ??
+            pickNonEmpty((x) => x.billingPhone);
+          const nextName = pickNonEmpty((x) => x.customerName);
+          const nextShippingPhone = pickNonEmpty((x) => x.shippingPhone);
+          const nextBillingPhone = pickNonEmpty((x) => x.billingPhone);
+          const nextUrl = pickNonEmpty((x) => x.abandonedCheckoutUrl);
+          // Only preserve Shopify/checkout-verified completion and recovery metadata already present in the group.
+          const nextCompletedAt = pickNonEmpty((x) => x.completedAt);
+          const nextOrderId = pickNonEmpty((x) => x.recoveryOrderId);
+          const nextRevenue = pickNonEmpty((x) => x.recoveredRevenue);
+          const hasIdentity = Boolean(nextPhone || nextEmail);
+          const mergedStage = resolveDropOffStage(nextCompletedAt, hasIdentity, keeper.dropOffStage, keeper.dropOffStage, Boolean(nextShippingPhone));
+          const mergedSource = siblings.reduce((acc, item) => mergeCheckoutSource(item.source, acc), keeper.source);
+
+          // Preserve all checkout history, consent audits, and workflow jobs onto the canonical checkout record.
+          await tx.shopifyCheckoutHistoryEvent.updateMany({
+            where: { shop, checkoutId: { in: dupIds } },
+            data: { checkoutId: keeper.id },
+          });
+          await tx.whatsAppConsentAuditEvent.updateMany({
+            where: { shop, checkoutId: { in: dupIds } },
+            data: { checkoutId: keeper.id },
+          });
+          await tx.automationTestJob.updateMany({
+            where: { shop, checkoutId: { in: dupIds } },
+            data: { checkoutId: keeper.id, subjectId: keeper.id },
+          });
+          await tx.shopifyCheckoutHistoryEvent.create({
+            data: {
+              shop,
+              checkoutId: keeper.id,
+              eventType: "DEDUPE_MERGED",
+              source: "MERCHANT_REVIEWED_DEDUPE",
+              stage: mergedStage,
+              payloadSummary: JSON.stringify({
+                token,
+                mergedBy: staffIdentity,
+                reviewedAt: reviewedAt.toISOString(),
+                preservedDuplicates: duplicates.map((d) => ({
+                  id: d.id,
+                  source: d.source,
+                  totalPrice: d.totalPrice,
+                  currencyCode: d.currencyCode,
+                  abandonedAt: d.abandonedAt.toISOString(),
+                  completedAt: d.completedAt?.toISOString() ?? null,
+                  recoveryOrderId: d.recoveryOrderId,
+                })),
+              }),
+              occurredAt: now,
+            },
+          });
+
+          await tx.shopifyAbandonedCheckoutMirror.update({
+            where: { id: keeper.id },
+            data: {
+              checkoutToken: token,
+              customerId: nextCustomerId,
+              customerEmail: nextEmail,
+              customerPhone: nextPhone,
+              customerName: nextName,
+              shippingPhone: nextShippingPhone,
+              billingPhone: nextBillingPhone,
+              abandonedCheckoutUrl: nextUrl,
+              completedAt: nextCompletedAt,
+              recoveryOrderId: nextOrderId,
+              recoveredRevenue: nextRevenue,
+              recoveryAttributedAt: nextOrderId && !keeper.recoveryAttributedAt ? now : keeper.recoveryAttributedAt,
+              isIdentifiable: hasIdentity,
+              anonymousSession: !hasIdentity,
+              dropOffStage: mergedStage,
+              source: mergedSource,
+              syncedAt: now,
+            },
+          });
+
+          await tx.shopifyAbandonedCheckoutMirror.deleteMany({
+            where: { shop, id: { in: dupIds } },
+          });
+
+          if (
+            nextPhone !== keeper.customerPhone ||
+            nextEmail !== keeper.customerEmail ||
+            nextName !== keeper.customerName ||
+            nextCustomerId !== keeper.customerId
+          ) {
+            enriched++;
+          }
+          mergedGroups++;
+          mergedRows += dupIds.length;
+        },
+        { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+      );
+    }
+
+    const remainingDupCount = tokenGroups.filter((g) => g._count._all > 1).length - dupTokens.length;
+    const hasMore = remainingDupCount > 0;
+    await db.shopifyAbandonedCheckoutSyncState.updateMany({
+      where: { shop, leaseToken },
+      data: {
         dedupeCompletedAt: hasMore ? null : now,
-        dedupeMergedCount: { increment: merged },
+        dedupeMergedCount: { increment: mergedRows },
         dedupeEnrichedCount: { increment: enriched },
         leaseToken: null,
         leaseExpiresAt: null,
       },
     });
 
-    return { scanned: batch.length, merged, enriched, hasMore, alreadyCompleted: false, busy: false };
+    return { mergedGroups, mergedRows, enriched, hasMore, busy: false };
   } catch (err) {
     await db.shopifyAbandonedCheckoutSyncState.updateMany({
       where: { shop, leaseToken },
-      data: { leaseToken: null, leaseExpiresAt: null, lastError: err instanceof Error ? err.message.slice(0, 1000) : "Dedupe batch failed" },
+      data: { leaseToken: null, leaseExpiresAt: null, lastError: err instanceof Error ? err.message.slice(0, 1000) : "Dedupe apply failed" },
     });
     throw err;
   }

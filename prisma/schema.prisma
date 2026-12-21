@@ -381,10 +381,14 @@ model ShopifyAbandonedCheckoutSyncState {
   backfillCursor      String?
   backfillCompletedAt DateTime?
   backfillSyncedCount Int       @default(0)
-  dedupeCursorId      String?
-  dedupeCompletedAt   DateTime?
-  dedupeMergedCount   Int       @default(0)
-  dedupeEnrichedCount Int       @default(0)
+  dedupeCursorId          String?
+  dedupeCompletedAt       DateTime?
+  dedupeMergedCount       Int       @default(0)
+  dedupeEnrichedCount     Int       @default(0)
+  dedupeDryRunAt          DateTime?
+  dedupeDryRunReviewedAt  DateTime?
+  dedupeDryRunReviewedBy  String?
+  dedupeDryRunReportJson  String?
 }
 
 model AutomationRetentionState {

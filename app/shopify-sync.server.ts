@@ -4,7 +4,7 @@ import {upsertMirrorRows} from "./mirror-sync.server";
 import {normalizeE164Phone} from "./whatsapp-shared";
 import {buildUpdatedAtSearchQuery,getIncrementalSyncSince} from "./shopify-sync.shared";
 import {
-  deduplicateAndEnrichCheckoutMirrorsBatch,
+  previewCheckoutDeduplicationBatch,
   reconcileHistoricalAbandonedCheckoutsBatch,
   shouldPollAbandonedCheckouts,
   syncAbandonedCheckoutsBatch,
@@ -517,10 +517,11 @@ export async function runScheduledShopifySync(shop:string,now=new Date()) {
         const backfillRes = await reconcileHistoricalAbandonedCheckoutsBatch(prisma, shop, admin, { maxPages: 1, now });
         if (backfillRes.synced > 0 || backfillRes.hasMore) processed = 1;
         if (backfillRes.hasMore) dueCount = 1;
-      } else if (!state?.dedupeCompletedAt) {
-        const dedupeRes = await deduplicateAndEnrichCheckoutMirrorsBatch(prisma, shop, { batchSize: 25, now });
-        if (dedupeRes.scanned > 0 || dedupeRes.hasMore) processed = 1;
-        if (dedupeRes.hasMore) dueCount = 1;
+      } else if (!backoffBlocked && !state?.dedupeDryRunAt) {
+        // Non-destructive dry-run scan only; merges remain gated behind merchant review & approval.
+        const dryRunRes = await previewCheckoutDeduplicationBatch(prisma, shop, { batchSize: 25, now });
+        if (dryRunRes.scanned > 0 || dryRunRes.hasMore) processed = 1;
+        if (dryRunRes.hasMore) dueCount = 1;
       }
     }
     return { processed, dueCount };

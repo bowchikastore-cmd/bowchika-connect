@@ -12,8 +12,10 @@ import {
   saveCheckoutRetentionSettings,
 } from "./abandoned-checkouts-manager.server.ts";
 import {
+  applyCheckoutDeduplicationBatch,
   cancelAbandonedCheckoutJobsForOrder,
-  deduplicateAndEnrichCheckoutMirrorsBatch,
+  enrichCheckoutContactsBatch,
+  previewCheckoutDeduplicationBatch,
   reconcileHistoricalAbandonedCheckoutsBatch,
   shouldPollAbandonedCheckouts,
   syncAbandonedCheckoutsBatch,
@@ -204,7 +206,7 @@ async function run() {
     assert.equal(bf2.hasMore, false);
     assert.equal(await prisma.automationTestJob.count({ where: { shop } }), 0, "Historical backfill must never schedule automation jobs");
 
-    // Test bounded deduplication + enrichment of legacy incomplete/duplicate mirrors
+    // Test non-destructive deduplication dry-run, fail-closed apply guard, history preservation, and non-destructive enrichment.
     await prisma.shopifyCustomerMirror.create({
       data: {
         shop,
@@ -254,13 +256,74 @@ async function run() {
         },
       ],
     });
-    const dedupeRes = await deduplicateAndEnrichCheckoutMirrorsBatch(prisma, shop, { batchSize: 25, reset: true, now: minsAgo(23) });
-    assert.ok(dedupeRes.merged >= 1, "Duplicate canonical token mirrors merged cleanly");
-    assert.ok(dedupeRes.enriched >= 1, "Legacy mirror missing phone/name enriched from ShopifyCustomerMirror");
+    await prisma.shopifyCheckoutHistoryEvent.create({
+      data: {
+        shop,
+        checkoutId: "gid://shopify/Checkout/dup_legacy_1",
+        eventType: "WEBHOOK_CAPTURE",
+        source: "SHOPIFY_WEBHOOK",
+        stage: "CONTACT_INFO",
+        occurredAt: daysAgo(10),
+      },
+    });
+
+    // Apply fails closed before a dry-run report is completed & reviewed.
+    await assert.rejects(
+      () =>
+        applyCheckoutDeduplicationBatch(prisma, shop, {
+          staffIdentity: "shopify-staff:owner@bowchika.in",
+          confirmApply: true,
+          reviewConfirmed: true,
+          now: minsAgo(24),
+        }),
+      /dry-run report before applying/,
+    );
+
+    // Non-destructive dry-run detects the duplicate group without deleting or mutating any rows.
+    const dryRun = await previewCheckoutDeduplicationBatch(prisma, shop, { batchSize: 25, reset: true, now: minsAgo(23) });
+    assert.equal(dryRun.report.duplicateGroupCount, 1);
+    assert.equal(dryRun.report.duplicateRowCount, 1);
+    assert.equal(
+      await prisma.shopifyAbandonedCheckoutMirror.count({ where: { shop, checkoutToken: "tok_dup_legacy" } }),
+      2,
+      "Dry-run must be strictly non-destructive",
+    );
+
+    // Enrich missing contact fields non-destructively first
+    const enrichRes = await enrichCheckoutContactsBatch(prisma, shop, { batchSize: 25, now: minsAgo(23) });
+    assert.ok(enrichRes.enriched >= 1);
+
+    // Apply fails closed without explicit dry-run review confirmation
+    await assert.rejects(
+      () =>
+        applyCheckoutDeduplicationBatch(prisma, shop, {
+          staffIdentity: "shopify-staff:owner@bowchika.in",
+          confirmApply: true,
+          reviewConfirmed: false,
+          now: minsAgo(23),
+        }),
+      /reviewed the dry-run report/,
+    );
+
+    // Apply after reviewing dry-run preserves all checkout history + records DEDUPE_MERGED
+    const applyRes = await applyCheckoutDeduplicationBatch(prisma, shop, {
+      staffIdentity: "shopify-staff:owner@bowchika.in",
+      confirmApply: true,
+      reviewConfirmed: true,
+      batchSize: 25,
+      now: minsAgo(22),
+    });
+    assert.equal(applyRes.mergedGroups, 1);
+    assert.equal(applyRes.mergedRows, 1);
     const mergedLegacy = await prisma.shopifyAbandonedCheckoutMirror.findMany({ where: { shop, checkoutToken: "tok_dup_legacy" } });
     assert.equal(mergedLegacy.length, 1);
     assert.equal(mergedLegacy[0].customerPhone, "+919000000899");
     assert.equal(mergedLegacy[0].customerName, "Legacy Buyer");
+    const preservedEvents = await prisma.shopifyCheckoutHistoryEvent.findMany({
+      where: { shop, checkoutId: mergedLegacy[0].id },
+    });
+    assert.ok(preservedEvents.some((e) => e.eventType === "WEBHOOK_CAPTURE"), "Original duplicate checkout history event preserved");
+    assert.ok(preservedEvents.some((e) => e.eventType === "DEDUPE_MERGED"), "Audit merge event recorded");
 
     // Seed recovered Razorpay checkout with order revenue
     const rzpWebhook = extractCheckoutSnapshotFromWebhook({
@@ -393,9 +456,56 @@ async function run() {
       ],
     });
 
-    const cancelledForOrder = await prisma.$transaction((tx) =>
+    // 1) Separate unrelated order (customer/phone/email match ONLY, no checkoutId/checkoutToken) cancels queued reminder
+    //    WITHOUT falsely marking another open checkout as recovered or attributing revenue!
+    const separateJob = await prisma.automationTestJob.create({
+      data: {
+        shop,
+        mode: "LIVE",
+        checkoutId: "gid://shopify/AbandonedCheckout/80001",
+        customerId: "gid://shopify/Customer/7002",
+        recipientPhone: "+919000000802",
+        workflowId: draft.id,
+        workflowRevision: 1,
+        workflowName: draft.name,
+        eventKey: "ABANDONED_CHECKOUT:gid://shopify/AbandonedCheckout/80001:sep",
+        orderId: "",
+        trigger: "ABANDONED_CHECKOUT",
+        templateId: tpl.id,
+        templateName: tpl.name,
+        stepIndex: 0,
+        dueAt: new Date(now.getTime() + 1800_000),
+        status: "QUEUED",
+      },
+    });
+    const cancelledSeparate = await prisma.$transaction((tx) =>
+      cancelAbandonedCheckoutJobsForOrder(tx, shop, {
+        orderId: "gid://shopify/Order/88999",
+        customerId: "gid://shopify/Customer/7002",
+        phone: "+919000000802",
+        email: "riya@test.invalid",
+        orderTotal: 9999,
+        now: minsAgo(110),
+      }),
+    );
+    assert.equal(cancelledSeparate, 2, "Pending reminders stop on any purchase by customer/phone");
+    const separateCheckoutAfter = await prisma.shopifyAbandonedCheckoutMirror.findUniqueOrThrow({
+      where: { id: "gid://shopify/Checkout/tok_rzp_3" },
+    });
+    assert.equal(separateCheckoutAfter.completedAt, null, "Unverified order without checkout_id/checkout_token must NOT mark checkout RECOVERED");
+    assert.equal(separateCheckoutAfter.recoveryOrderId, null);
+    assert.equal(separateCheckoutAfter.recoveredRevenue, null);
+    await prisma.automationTestJob.delete({ where: { id: separateJob.id } });
+
+    // Re-queue reminder on tok_rzp_3 and now fire VERIFIED checkout-to-order match via checkoutToken
+    await prisma.automationTestJob.updateMany({
+      where: { shop, checkoutId: "gid://shopify/Checkout/tok_rzp_3", status: "CANCELLED" },
+      data: { status: "QUEUED", reason: null, finishedAt: null },
+    });
+    const cancelledForVerifiedOrder = await prisma.$transaction((tx) =>
       cancelAbandonedCheckoutJobsForOrder(tx, shop, {
         orderId: "gid://shopify/Order/88001",
+        checkoutToken: "tok_rzp_3",
         customerId: "gid://shopify/Customer/7002",
         phone: "+919000000802",
         email: "riya@test.invalid",
@@ -403,7 +513,13 @@ async function run() {
         now: minsAgo(100),
       }),
     );
-    assert.equal(cancelledForOrder, 1);
+    assert.equal(cancelledForVerifiedOrder, 1);
+    const recoveredVerifiedCheckout = await prisma.shopifyAbandonedCheckoutMirror.findUniqueOrThrow({
+      where: { id: "gid://shopify/Checkout/tok_rzp_3" },
+    });
+    assert.ok(recoveredVerifiedCheckout.completedAt, "Verified checkoutToken attributes checkout completion");
+    assert.equal(recoveredVerifiedCheckout.recoveryOrderId, "gid://shopify/Order/88001");
+    assert.equal(recoveredVerifiedCheckout.recoveredRevenue, 3499);
 
     // 4. Consent security: confirmation, scope separation, STOP never cleared by transactional consent, Shopify customerPhoneNumber check
     await assert.rejects(

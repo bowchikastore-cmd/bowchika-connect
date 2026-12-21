@@ -100,6 +100,16 @@ function extractHints(topic: string, payload: unknown): LifecycleEventHints | un
           orderCreatedAt,
         })
       : null;
+  const orderCheckoutId =
+    typeof payload.checkout_id === "number" && Number.isSafeInteger(payload.checkout_id) && payload.checkout_id > 0
+      ? `gid://shopify/Checkout/${payload.checkout_id}`
+      : typeof payload.checkout_id === "string" && /^[1-9][0-9]{0,30}$/.test(payload.checkout_id)
+        ? `gid://shopify/Checkout/${payload.checkout_id}`
+        : null;
+  const orderCheckoutToken =
+    typeof payload.checkout_token === "string" && /^[A-Za-z0-9_-]{4,128}$/.test(payload.checkout_token)
+      ? payload.checkout_token
+      : null;
   const orderTotalRaw = Number(payload.total_price ?? payload.subtotal_price ?? NaN);
   const orderTotal = Number.isFinite(orderTotalRaw) ? orderTotalRaw : null;
   return {
@@ -108,6 +118,8 @@ function extractHints(topic: string, payload: unknown): LifecycleEventHints | un
     customerPhone,
     customerEmail,
     customerName,
+    orderCheckoutId,
+    orderCheckoutToken,
     orderTotal,
     hasEmail: Boolean(customerEmail),
     customerNumberOfOrders: ordersCount,
@@ -139,6 +151,8 @@ export const action=async({request}:ActionFunctionArgs)=>{
         if (topic === "ORDERS_CREATE" || topic === "ORDERS_PAID") {
           await cancelAbandonedCheckoutJobsForOrder(tx, shop, {
             orderId: receipt.orderId,
+            checkoutId: hints?.orderCheckoutId,
+            checkoutToken: hints?.orderCheckoutToken,
             customerId: hints?.customerId,
             phone: hints?.customerPhone,
             email: hints?.customerEmail,
