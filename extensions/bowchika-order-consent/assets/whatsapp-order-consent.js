@@ -5,7 +5,8 @@
   var RAZORPAY_CHECKOUT_SELECTOR =
     '[data-rzp-checkout], [data-razorpay-checkout], .razorpay-checkout-button, #rzp-button1';
   var BUY_NOW_SELECTOR =
-    'shopify-accelerated-checkout, shopify-accelerated-checkout-cart, .shopify-payment-button__button, form[action*="/cart/add"] button[type="submit"], form[action*="/cart/add"] input[type="submit"]';
+    'shopify-accelerated-checkout, shopify-accelerated-checkout-cart, .shopify-payment-button__button, [data-shopify="payment-button"] button';
+  var DEFAULT_CHECKOUT_TIMEOUT_MS = 1800;
 
   function parseIsoMs(value) {
     if (typeof value !== "string" || !value.trim()) return null;
@@ -25,6 +26,10 @@
     var store = env.sessionStorage !== undefined
       ? env.sessionStorage
       : (win && win.sessionStorage ? win.sessionStorage : null);
+    var checkoutTimeoutMs =
+      typeof env.checkoutTimeoutMs === "number" && env.checkoutTimeoutMs > 0
+        ? env.checkoutTimeoutMs
+        : DEFAULT_CHECKOUT_TIMEOUT_MS;
 
     var host = doc
       ? (doc.querySelector("[data-bc-consent-embed]") || doc.querySelector("[data-bc-consent-widget]"))
@@ -49,7 +54,13 @@
       needsResetSync: false,
       lastError: null,
       syncSeq: 0,
-      inFlightPromise: null
+      inFlightPromise: null,
+      queuePromise: null,
+      pendingSync: false,
+      pendingChannel: null,
+      lastServerAttributes: null,
+      fallbackNotice: null,
+      fallbackSettledForSeq: -1
     };
 
     function cacheKeyFor(token, custId) {
@@ -202,6 +213,28 @@
       }
     }
 
+    function stripUnverifiedOptInInputs() {
+      if (!doc || !doc.querySelectorAll) return;
+      var cartForms = doc.querySelectorAll('form[action*="/cart"], form[action*="/checkout"]');
+      for (var i = 0; i < cartForms.length; i++) {
+        var f = cartForms[i];
+        var action = f.getAttribute ? (f.getAttribute("action") || "") : "";
+        if (action.indexOf("/cart/add") !== -1) {
+          ensureHiddenInput(f, "properties[_whatsapp_order_updates]", "");
+          ensureHiddenInput(f, "properties[_whatsapp_order_updates_at]", "");
+        } else {
+          ensureHiddenInput(f, "attributes[whatsapp_order_updates]", "false");
+          ensureHiddenInput(f, "attributes[whatsapp_order_updates_at]", "");
+          ensureHiddenInput(
+            f,
+            "attributes[whatsapp_order_updates_revoked_at]",
+            !state.optedIn && state.revokedAt ? state.revokedAt : ""
+          );
+          ensureHiddenInput(f, "attributes[whatsapp_consent_customer_id]", state.customerId);
+        }
+      }
+    }
+
     function renderWidgets() {
       if (!doc || !doc.querySelectorAll) return;
       var checkboxes = doc.querySelectorAll("[data-bc-consent-checkbox]");
@@ -213,8 +246,11 @@
         widgets[j].setAttribute("data-bc-sync-status", state.syncStatus);
         var statusEl = widgets[j].querySelector("[data-bc-consent-status]");
         if (statusEl) {
-          if (state.syncStatus === "error") {
-            statusEl.textContent = state.lastError || "Unable to confirm WhatsApp preference. Please try again.";
+          if (state.fallbackNotice) {
+            statusEl.textContent = state.fallbackNotice;
+            statusEl.style.display = "block";
+          } else if (state.syncStatus === "error") {
+            statusEl.textContent = state.lastError || "Unable to confirm WhatsApp preference. Checkout will continue without WhatsApp updates.";
             statusEl.style.display = "block";
           } else {
             statusEl.textContent = "";
@@ -244,23 +280,16 @@
       }
     }
 
-    function persistToCart(channel) {
-      if (!fetchFn) {
-        state.persisted = false;
-        state.syncStatus = "error";
-        state.lastError = "Fetch unavailable to persist consent.";
-        renderWidgets();
-        return Promise.resolve(false);
-      }
-
-      var seq = state.syncSeq;
+    function runSingleWrite(channel) {
+      var capturedSeq = state.syncSeq;
       var payloadAttrs = buildCartAttributesPayload(channel);
       var expectedValue = payloadAttrs.whatsapp_order_updates;
       state.syncStatus = "syncing";
       state.lastError = null;
+      state.fallbackNotice = null;
       renderWidgets();
 
-      var promise = fetchFn("/cart/update.js", {
+      return fetchFn("/cart/update.js", {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
         keepalive: true,
@@ -273,51 +302,86 @@
           return typeof res.json === "function" ? res.json() : { attributes: payloadAttrs };
         })
         .then(function (data) {
-          if (seq !== state.syncSeq) return false;
+          if (data && typeof data.token === "string" && data.token) {
+            state.cartToken = data.token;
+          }
           var savedAttrs = (data && data.attributes) || {};
           if (String(savedAttrs.whatsapp_order_updates || "") !== expectedValue) {
             throw new Error("Cart attributes did not match saved state.");
           }
-          if (data && typeof data.token === "string" && data.token) {
-            state.cartToken = data.token;
+          if (capturedSeq !== state.syncSeq) {
+            return { ok: false, stale: true };
           }
           state.persisted = true;
           state.needsResetSync = false;
           state.syncStatus = "synced";
           state.lastError = null;
+          state.fallbackNotice = null;
+          state.lastServerAttributes = savedAttrs;
           writeSessionCache();
           renderWidgets();
           dispatchEvent("bowchika:consent-synced", {
             optedIn: state.optedIn,
-            consentedAt: state.consentedAt
+            consentedAt: state.consentedAt,
+            serverAttributes: savedAttrs
           });
-          return true;
+          return { ok: true, stale: false };
         })
         .catch(function (err) {
-          if (seq !== state.syncSeq) return false;
+          if (capturedSeq !== state.syncSeq) {
+            return { ok: false, stale: true };
+          }
           state.persisted = false;
           state.syncStatus = "error";
           state.lastError =
-            (err && err.message) || "Unable to save WhatsApp preference. Please retry.";
+            (err && err.message) || "Unable to save WhatsApp preference.";
           renderWidgets();
           dispatchEvent("bowchika:consent-sync-failed", { error: state.lastError });
-          return false;
-        })
-        .then(function (ok) {
-          if (state.inFlightPromise === promise) {
-            state.inFlightPromise = null;
-          }
-          return ok;
+          return { ok: false, stale: false };
         });
+    }
 
-      state.inFlightPromise = promise;
-      return promise;
+    function persistToCart(channel) {
+      if (!fetchFn) {
+        state.persisted = false;
+        state.syncStatus = "error";
+        state.lastError = "Fetch unavailable to persist consent.";
+        renderWidgets();
+        return Promise.resolve(false);
+      }
+
+      state.pendingSync = true;
+      state.pendingChannel = channel || state.pendingChannel || "shopify_checkout";
+      if (state.queuePromise) {
+        return state.queuePromise;
+      }
+
+      state.queuePromise = (function drainQueue() {
+        if (!state.pendingSync) {
+          state.queuePromise = null;
+          return Promise.resolve(state.persisted);
+        }
+        state.pendingSync = false;
+        var activeChannel = state.pendingChannel || "shopify_checkout";
+        state.inFlightPromise = runSingleWrite(activeChannel);
+        return state.inFlightPromise.then(function (result) {
+          state.inFlightPromise = null;
+          if (state.pendingSync || (result && result.stale)) {
+            return drainQueue();
+          }
+          state.queuePromise = null;
+          return Boolean(result && result.ok);
+        });
+      })();
+
+      return state.queuePromise;
     }
 
     function setConsent(checked, channel) {
       var nextOptedIn = Boolean(checked);
       state.userInteracted = true;
       state.syncSeq += 1;
+      state.fallbackNotice = null;
       if (nextOptedIn) {
         state.optedIn = true;
         state.consentedAt = nowFn().toISOString();
@@ -336,8 +400,8 @@
     }
 
     function ensureCartPersisted(channel) {
-      if (state.inFlightPromise) {
-        return state.inFlightPromise.then(function (ok) {
+      if (state.queuePromise) {
+        return state.queuePromise.then(function (ok) {
           if (ok && state.persisted) return true;
           return persistToCart(channel);
         });
@@ -346,6 +410,44 @@
         return persistToCart(channel);
       }
       return Promise.resolve(true);
+    }
+
+    function ensureCheckoutSettled(channel) {
+      var settledPromise = ensureCartPersisted(channel);
+      var timerId;
+      var timeoutPromise = new Promise(function (resolve) {
+        timerId = setTimeout(function () {
+          resolve({ timedOut: true, ok: false });
+        }, checkoutTimeoutMs);
+      });
+      return Promise.race([
+        settledPromise.then(function (ok) {
+          clearTimeout(timerId);
+          return { timedOut: false, ok: Boolean(ok) };
+        }),
+        timeoutPromise
+      ]).then(function (res) {
+        if (res.ok && state.persisted) {
+          syncFormInputs();
+          return true;
+        }
+        // Fail closed on WhatsApp authorization while allowing purchase to proceed safely.
+        var reason = res.timedOut ? "request timed out" : (state.lastError || "service unavailable");
+        state.syncStatus = "error";
+        state.lastError = state.lastError || reason;
+        state.fallbackSettledForSeq = state.syncSeq;
+        state.fallbackNotice =
+          "Could not confirm WhatsApp preference (" +
+          reason +
+          "). Continuing to checkout without WhatsApp updates.";
+        stripUnverifiedOptInInputs();
+        renderWidgets();
+        dispatchEvent("bowchika:checkout-fallback", {
+          reason: reason,
+          proceedWithoutConsent: true
+        });
+        return false;
+      });
     }
 
     function ensureFallbackWidgets() {
@@ -432,9 +534,47 @@
       renderWidgets();
     }
 
-    function resumeCheckoutTarget(target) {
+    function isCartCheckoutForm(form) {
+      if (!form || !form.getAttribute) return false;
+      var action = form.getAttribute("action") || "";
+      if (!action || action.indexOf("/cart/add") !== -1) return false;
+      return /\/cart\b/.test(action) || action.indexOf("/checkout") !== -1;
+    }
+
+    function replayFormSubmit(form, submitter) {
+      if (!form) return;
+      if (form.dataset) form.dataset.bcProceedingSubmit = "1";
+      if (typeof form.requestSubmit === "function") {
+        try {
+          if (submitter && (!submitter.form || submitter.form === form)) {
+            form.requestSubmit(submitter);
+          } else {
+            form.requestSubmit();
+          }
+          return;
+        } catch {
+          /* fallback if submitter is detached or invalid */
+        }
+      }
+      if (submitter && typeof submitter.click === "function") {
+        if (submitter.dataset) submitter.dataset.bcProceeding = "1";
+        submitter.click();
+        return;
+      }
+      if (submitter && submitter.name) {
+        ensureHiddenInput(form, submitter.name, submitter.value || "");
+      }
+      if (typeof form.submit === "function") {
+        form.submit();
+      }
+    }
+
+    function resumeCheckoutTarget(target, usedFallback) {
       if (!target) return;
-      if (target.dataset) target.dataset.bcProceeding = "1";
+      if (target.dataset) {
+        target.dataset.bcProceeding = "1";
+        if (usedFallback) target.dataset.bcFallbackBypass = "1";
+      }
       if (typeof target.click === "function") {
         target.click();
       }
@@ -451,16 +591,26 @@
       if (!actionTarget) return;
 
       if (actionTarget.dataset && actionTarget.dataset.bcProceeding === "1") {
+        var bypassed = actionTarget.dataset.bcFallbackBypass === "1";
         delete actionTarget.dataset.bcProceeding;
+        delete actionTarget.dataset.bcFallbackBypass;
+        if (bypassed) stripUnverifiedOptInInputs();
         return;
       }
 
       var channel = rzpTarget ? "razorpay_checkout" : "shopify_checkout";
+      if (
+        !state.persisted &&
+        (state.fallbackSettledForSeq === state.syncSeq || (state.syncStatus === "error" && !state.optedIn))
+      ) {
+        stripUnverifiedOptInInputs();
+        return;
+      }
       syncFormInputs();
 
       var mustConfirmPersistence =
-        Boolean(state.inFlightPromise) ||
-        !state.persisted ||
+        Boolean(state.queuePromise) ||
+        (!state.persisted && state.optedIn) ||
         state.needsResetSync;
 
       if (!mustConfirmPersistence) {
@@ -470,43 +620,64 @@
       if (typeof event.preventDefault === "function") event.preventDefault();
       if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
 
-      ensureCartPersisted(channel).then(function (ok) {
-        if (ok) {
-          resumeCheckoutTarget(actionTarget);
-        }
+      ensureCheckoutSettled(channel).then(function (ok) {
+        resumeCheckoutTarget(actionTarget, !ok);
       });
     }
 
     function handleFormSubmit(event) {
-      var form = event && event.target;
-      if (!form) return;
+      var rawTarget = event && event.target;
+      if (!rawTarget) return;
       var targetForm =
-        typeof form.closest === "function"
-          ? form.closest('form[action*="/cart"], form[action*="/checkout"]')
-          : form;
-      if (!targetForm) return;
-      if (targetForm.dataset && targetForm.dataset.bcSubmitting === "1") {
-        delete targetForm.dataset.bcSubmitting;
+        typeof rawTarget.closest === "function"
+          ? rawTarget.closest('form[action*="/cart"], form[action*="/checkout"]')
+          : rawTarget;
+      if (!isCartCheckoutForm(targetForm)) {
+        // Ordinary Add-to-Cart forms get synchronous hidden inputs without submit interception.
+        syncFormInputs();
         return;
       }
 
+      var submitter = event && event.submitter ? event.submitter : null;
+      if (targetForm.dataset && targetForm.dataset.bcProceedingSubmit === "1") {
+        var usedFallback = targetForm.dataset.bcFallbackBypass === "1";
+        delete targetForm.dataset.bcProceedingSubmit;
+        delete targetForm.dataset.bcFallbackBypass;
+        if (usedFallback) stripUnverifiedOptInInputs();
+        return;
+      }
+
+      if (
+        !state.persisted &&
+        (state.fallbackSettledForSeq === state.syncSeq || (state.syncStatus === "error" && !state.optedIn))
+      ) {
+        stripUnverifiedOptInInputs();
+        return;
+      }
       syncFormInputs();
 
       var mustConfirmPersistence =
-        Boolean(state.inFlightPromise) ||
-        !state.persisted ||
+        Boolean(state.queuePromise) ||
+        (!state.persisted && state.optedIn) ||
         state.needsResetSync;
 
       if (!mustConfirmPersistence) {
         return;
       }
 
+      var channel =
+        submitter && typeof submitter.closest === "function" && submitter.closest(RAZORPAY_CHECKOUT_SELECTOR)
+          ? "razorpay_checkout"
+          : "shopify_checkout";
+
       if (typeof event.preventDefault === "function") event.preventDefault();
-      ensureCartPersisted("shopify_checkout").then(function (ok) {
-        if (ok && typeof targetForm.submit === "function") {
-          if (targetForm.dataset) targetForm.dataset.bcSubmitting = "1";
-          targetForm.submit();
+      if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
+
+      ensureCheckoutSettled(channel).then(function (ok) {
+        if (!ok && targetForm.dataset) {
+          targetForm.dataset.bcFallbackBypass = "1";
         }
+        replayFormSubmit(targetForm, submitter);
       });
     }
 
@@ -546,7 +717,9 @@
           revokedAt: state.revokedAt,
           persisted: state.persisted,
           syncStatus: state.syncStatus,
-          lastError: state.lastError
+          lastError: state.lastError,
+          fallbackNotice: state.fallbackNotice,
+          lastServerAttributes: state.lastServerAttributes
         };
       },
       setConsent: setConsent,

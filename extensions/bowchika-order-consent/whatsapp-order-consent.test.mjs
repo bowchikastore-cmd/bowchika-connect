@@ -266,18 +266,30 @@ function makeFetchSpy(handler) {
   ctrlB.destroy();
 }
 
-// 3. Consent revoked after checkout / out-of-order late response cannot override subsequent opt-out.
+// 3. Serialized server cart writes + rapid toggles: slower initial opt-in CANNOT overwrite subsequent opt-out on the server!
 {
   let nowMs = Date.parse("2026-12-18T11:00:00.000Z");
-  let resolveSlowGrant;
-  const slowFetch = makeFetchSpy((_url, body, callNum) => {
-    if (callNum === 1) {
-      return new Promise((resolve) => {
-        resolveSlowGrant = () => resolve({ ok: true, status: 200, json: async () => ({ attributes: body.attributes }) });
-      });
+  const serverCart = { attributes: {} };
+  let activeInFlight = 0;
+  let maxConcurrent = 0;
+  let releaseFirstRequest;
+
+  const serializedFetch = makeFetchSpy(async (_url, body, callNum) => {
+    activeInFlight += 1;
+    maxConcurrent = Math.max(maxConcurrent, activeInFlight);
+    try {
+      if (callNum === 1) {
+        await new Promise((resolve) => {
+          releaseFirstRequest = resolve;
+        });
+      }
+      serverCart.attributes = { ...serverCart.attributes, ...body.attributes };
+      return { ok: true, status: 200, json: async () => ({ attributes: serverCart.attributes }) };
+    } finally {
+      activeInFlight -= 1;
     }
-    return Promise.resolve({ ok: true, status: 200, json: async () => ({ attributes: body.attributes }) });
   });
+
   const box = makeElement("input", { type: "checkbox", "data-bc-consent-checkbox": "" });
   const doc = makeMockDocument({
     embedAttrs: { "data-cart-token": "cart_race", "data-logged-in-customer": "" },
@@ -286,21 +298,36 @@ function makeFetchSpy(handler) {
   const ctrl = createConsentController({
     window: { CustomEvent: class CustomEvent {} },
     document: doc,
-    fetch: slowFetch,
+    fetch: serializedFetch,
     sessionStorage: createSessionStorage(),
     now: () => new Date(nowMs),
   });
 
-  const grantPromise = ctrl.setConsent(true, "shopify_checkout");
+  const p1 = ctrl.setConsent(true, "shopify_checkout");
   nowMs += 1000;
-  const revokeResult = await ctrl.setConsent(false, "shopify_checkout");
-  assert.equal(revokeResult, true);
-  resolveSlowGrant();
-  await grantPromise;
+  const p2 = ctrl.setConsent(false, "shopify_checkout");
+  nowMs += 500;
+  const p3 = ctrl.setConsent(true, "shopify_checkout");
+  nowMs += 500;
+  const p4 = ctrl.setConsent(false, "shopify_checkout");
 
-  assert.equal(ctrl.getState().optedIn, false, "Late earlier opt-in response cannot override opt-out");
-  assert.equal(ctrl.getState().consentedAt, null);
-  assert.equal(ctrl.getState().revokedAt, "2026-12-18T11:00:01.000Z");
+  // Even after rapid toggling while request #1 is stalled, NO concurrent second HTTP write has started!
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(maxConcurrent, 1, "Consent writes must be strictly serialized (single-flight)");
+  assert.equal(serializedFetch.calls.length, 1, "Second write waits until first HTTP request completes");
+
+  releaseFirstRequest();
+  await Promise.all([p1, p2, p3, p4]);
+
+  assert.equal(maxConcurrent, 1, "At most 1 /cart/update.js request in flight at any time");
+  assert.equal(ctrl.getState().optedIn, false, "Client ends opted out");
+  assert.equal(ctrl.getState().persisted, true, "Final opt-out reconciled and persisted");
+  assert.equal(
+    serverCart.attributes.whatsapp_order_updates,
+    "false",
+    "SERVER cart state must end opted-out (false), never overwritten by stale opt-in!",
+  );
+  assert.equal(serverCart.attributes.whatsapp_order_updates_revoked_at, "2026-12-18T11:00:02.000Z");
 
   // Reload with revokedAt >= consentedAt keeps box unchecked.
   const docReload = makeMockDocument({
@@ -315,27 +342,30 @@ function makeFetchSpy(handler) {
   const ctrlReload = createConsentController({
     window: { CustomEvent: class CustomEvent {} },
     document: docReload,
-    fetch: slowFetch,
+    fetch: serializedFetch,
     sessionStorage: createSessionStorage(),
     now: () => new Date(nowMs),
   });
   assert.equal(ctrlReload.getState().optedIn, false, "Revoked cart attribute prevents stale consent");
 }
 
-// 4. Failed cart attribute persistence blocks premature checkout proceed and allows retry recovery.
+// 4. Optional consent persistence during HTTP 503 NEVER blocks checkout, shows error feedback, AND strips unverified consent!
 {
-  let shouldFail = true;
+  let statusToReturn = 503;
   const fetchFlaky = makeFetchSpy(async (_url, body) => {
-    if (shouldFail) return { ok: false, status: 500, json: async () => ({}) };
+    if (statusToReturn >= 500) return { ok: false, status: statusToReturn, json: async () => ({}) };
     return { ok: true, status: 200, json: async () => ({ attributes: body.attributes }) };
   });
   const statusEl = makeElement("span", { "data-bc-consent-status": "" });
-  const widget = makeElement("div", { "data-bc-consent-widget": "", "data-cart-token": "cart_fail" });
+  const widget = makeElement("div", { "data-bc-consent-widget": "", "data-cart-token": "cart_503" });
   widget.appendChild(statusEl);
+  const cartForm = makeElement("form", { action: "/cart" });
+  const nativeBtn = makeElement("button", { name: "checkout" });
   const doc = makeMockDocument({
-    embedAttrs: { "data-cart-token": "cart_fail" },
+    embedAttrs: { "data-cart-token": "cart_503" },
     boxes: [makeElement("input", { type: "checkbox", "data-bc-consent-checkbox": "" })],
     widgets: [widget],
+    forms: [cartForm],
   });
   const ctrl = createConsentController({
     window: { CustomEvent: class CustomEvent {} },
@@ -351,28 +381,27 @@ function makeFetchSpy(handler) {
   assert.equal(ctrl.getState().syncStatus, "error");
   assert.equal(widget.getAttribute("data-bc-sync-status"), "error");
 
-  const nativeBtn = makeElement("button", { name: "checkout" });
+  // During HTTP 503 on checkout click: checkout STILL proceeds safely, clear error shown, AND unverified opt-in stripped!
   let prevented = false;
   doc.dispatchClick({
     target: nativeBtn,
     preventDefault() { prevented = true; },
     stopImmediatePropagation() {},
   });
-  await new Promise((r) => setTimeout(r, 10));
-  assert.equal(prevented, true, "Unpersisted consent intercepts checkout click");
-  assert.equal(nativeBtn._clickedCount, 0, "Native checkout must NOT proceed while persistence fails");
-
-  // Retry succeeds -> checkout resumes cleanly!
-  shouldFail = false;
-  doc.dispatchClick({
-    target: nativeBtn,
-    preventDefault() {},
-    stopImmediatePropagation() {},
-  });
-  await new Promise((r) => setTimeout(r, 10));
-  assert.equal(ctrl.getState().persisted, true);
-  assert.equal(ctrl.getState().syncStatus, "synced");
-  assert.equal(nativeBtn._clickedCount, 1, "Native checkout proceeds after confirmed persistence");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(prevented, true, "Attempts one persistence retry before fallback");
+  assert.equal(nativeBtn._clickedCount, 1, "Checkout MUST still proceed on HTTP 503 so customer can purchase!");
+  assert.ok(statusEl.textContent.includes("Continuing to checkout without WhatsApp updates"), "Clear error feedback displayed");
+  assert.equal(
+    cartForm.querySelector('input[name="attributes[whatsapp_order_updates]"]').value,
+    "false",
+    "Unverified consent MUST fail closed (never send attributes[whatsapp_order_updates]=true without server confirmation)",
+  );
+  assert.equal(
+    cartForm.querySelector('input[name="attributes[whatsapp_order_updates_at]"]'),
+    null,
+    "Timestamp hidden input must be stripped on fallback",
+  );
 }
 
 // 6. Auto-mount fallback checkbox inside cart forms + Razorpay trigger gating + form submit gating
@@ -429,29 +458,24 @@ function makeFetchSpy(handler) {
   assert.equal(calls.length, 0);
   assert.equal(ctrl.getState().consentedAt, "2026-12-21T10:00:00.000Z");
 
-  // Unpersisted submit waits for persistence before calling form.submit()
-  const doc2 = makeMockDocument({
-    embedAttrs: { "data-cart-token": "cart_submit_1" },
-    forms: [formMissingBlock],
-  });
-  const submitFetch = makeFetchSpy(async (_url, init) => {
-    const parsed = JSON.parse(init.body);
-    return { ok: true, status: 200, async json() { return { attributes: parsed.attributes }; } };
-  });
-  const ctrl2 = createConsentController({
-    document: doc2,
-    window: {},
-    fetch: submitFetch.fn,
-    sessionStorage: createSessionStorage(),
-    now: () => new Date("2026-12-21T10:05:00.000Z"),
-  });
-  await ctrl2.setConsent(true);
-  // Simulate unpersisted retry needed before form submit
-  submitFetch.calls.length = 0;
+  // Unpersisted /cart form submit preserves submitter & fires requestSubmit(submitter) safely once settled!
   let failOnce = true;
+  let replayedWithSubmitter = null;
+  let themeSubmitEvents = 0;
   const form3 = makeElement("form", { action: "/cart" });
-  form3.submit = () => { submitCount += 1; };
+  const submitterBtn = makeElement("button", { name: "checkout", value: "Check out", type: "submit" });
+  form3.appendChild(submitterBtn);
   form3.closest = () => form3;
+  form3.requestSubmit = (sub) => {
+    replayedWithSubmitter = sub;
+    doc3.dispatchSubmit({
+      target: form3,
+      submitter: sub,
+      preventDefault() {},
+      stopImmediatePropagation() {},
+    });
+    themeSubmitEvents += 1;
+  };
   const doc3 = makeMockDocument({
     embedAttrs: { "data-cart-token": "cart_submit_2" },
     forms: [form3],
@@ -460,7 +484,7 @@ function makeFetchSpy(handler) {
     document: doc3,
     window: {},
     fetch: async (_url, init) => {
-      if (failOnce) return { ok: false, status: 500, async json() { return {}; } };
+      if (failOnce) return { ok: false, status: 503, async json() { return {}; } };
       const parsed = JSON.parse(init.body);
       return { ok: true, status: 200, async json() { return { attributes: parsed.attributes }; } };
     },
@@ -472,11 +496,32 @@ function makeFetchSpy(handler) {
   let submitPrevented = false;
   doc3.dispatchSubmit({
     target: form3,
+    submitter: submitterBtn,
     preventDefault() { submitPrevented = true; },
+    stopImmediatePropagation() {},
   });
-  await new Promise((r) => setTimeout(r, 10));
-  assert.equal(submitPrevented, true, "Unpersisted cart submit awaits persistence");
-  assert.equal(submitCount, 1, "Form submit resumes once cart persistence confirms");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(submitPrevented, true, "Unpersisted /cart submit awaits persistence retry");
+  assert.equal(replayedWithSubmitter, submitterBtn, "requestSubmit preserves original submitter button (name='checkout')");
+  assert.equal(themeSubmitEvents, 1, "Replayed submit fires normal submit event for theme handlers");
+
+  // Ordinary Add-to-Cart (/cart/add) MUST NEVER be prevented or delayed even while consent write is failing/pending!
+  const addToCartForm = makeElement("form", { action: "/cart/add" });
+  addToCartForm.closest = () => addToCartForm;
+  let addPrevented = false;
+  const addBtn = makeElement("button", { type: "submit" });
+  doc3.dispatchClick({
+    target: addBtn,
+    preventDefault() { addPrevented = true; },
+    stopImmediatePropagation() {},
+  });
+  doc3.dispatchSubmit({
+    target: addToCartForm,
+    submitter: addBtn,
+    preventDefault() { addPrevented = true; },
+    stopImmediatePropagation() {},
+  });
+  assert.equal(addPrevented, false, "Ordinary Add to Cart click & submit must never be blocked");
 }
 
-console.log("Passed storefront WhatsApp consent controller tests: timestamp preservation, customer/cart isolation, revocation ordering, dynamic drawer sync, persistence gating, auto-mount fallback, and Razorpay trigger support.");
+console.log("Passed storefront WhatsApp consent controller tests: serialized server writes, HTTP 503 non-blocking fallback, fail-closed unverified inputs, submitter preservation, Add-to-Cart safety, auto-mount fallback, and Razorpay trigger support.");
