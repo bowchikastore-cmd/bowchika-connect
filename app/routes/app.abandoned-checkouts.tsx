@@ -26,6 +26,7 @@ import {
   syncAbandonedCheckoutsBatch,
   type DedupeDryRunReport,
 } from "../abandoned-checkout.server";
+import { AutomationTabs } from "../AutomationTabs";
 import prisma from "../db.server";
 import { indiaTime } from "../india-time";
 import { authenticate } from "../shopify.server";
@@ -117,7 +118,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const selectedId = (url.searchParams.get("selected") ?? "").trim().slice(0, 160);
   const devStoreBlocked = !permitsDevShop(session.shop, process.env.BOWCHIKA_PROD_SHOP);
 
-  const [audit, listing, detail, settings, syncState, workflows] = await Promise.all([
+  const [audit, listing, detail, settings, syncState, workflows, workflowCount] = await Promise.all([
     auditAbandonedCheckouts(prisma, session.shop),
     listAbandonedCheckouts(prisma, session.shop, filters),
     selectedId ? getAbandonedCheckoutDetail(prisma, session.shop, selectedId) : Promise.resolve(null),
@@ -151,6 +152,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       },
     }),
     readAbandonedCheckoutWorkflowSummary(prisma, session.shop),
+    prisma.automationWorkflowDraft.count({ where: { shop: session.shop } }),
   ]);
 
   return {
@@ -226,6 +228,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       : null,
     authenticatedActor: authenticatedStaffActor(session),
     workflows,
+    workflowCount,
   };
 };
 
@@ -451,6 +454,62 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   return Response.json({ ok: false, error: "Unsupported action." }, { status: 400 });
 };
 
+const CONSENT_BADGE_LABELS: Record<string, string> = {
+  MARKETING_SUBSCRIBED: "Marketing opted-in",
+  TRANSACTIONAL_ONLY: "Order updates only",
+  REVOKED_OR_OPTED_OUT: "Opted out (STOP)",
+  MISSING: "No consent",
+};
+
+const MARKETING_STATE_LABELS: Record<string, string> = {
+  SUBSCRIBED: "Subscribed",
+  NEVER_SUBSCRIBED: "Not subscribed",
+  UNSUBSCRIBED: "Unsubscribed",
+  REDACT: "Redacted",
+  UNKNOWN: "Unknown",
+};
+
+const TRANSACTIONAL_STATE_LABELS: Record<string, string> = {
+  GRANTED: "Verified permission",
+  REVOKED: "Revoked / STOP",
+  NONE: "Not granted",
+};
+
+const STAGE_LABELS: Record<string, string> = {
+  ANONYMOUS: "Anonymous",
+  CONTACT_INFO: "Contact info",
+  SHIPPING: "Shipping",
+  PAYMENT: "Payment",
+  COMPLETED: "Completed",
+  UNKNOWN: "Unknown",
+};
+
+const SOURCE_LABELS: Record<string, string> = {
+  SHOPIFY_NATIVE: "Shopify native",
+  SHOPIFY_WEBHOOK: "Shopify webhook",
+  RAZORPAY: "Razorpay",
+  UNKNOWN: "Unknown",
+};
+
+const STATUS_LABELS: Record<string, string> = {
+  OPEN: "Open",
+  RECOVERED: "Recovered",
+  EXPIRED: "Expired",
+  QUEUED: "Queued",
+  SENDING: "Sending",
+  SENT: "Sent",
+  DELIVERED: "Delivered",
+  READ: "Read",
+  FAILED: "Failed",
+  SKIPPED: "Skipped",
+  CANCELLED: "Cancelled",
+};
+
+function labelFrom(map: Record<string, string>, value: string | null | undefined, fallback = "Unknown") {
+  if (!value) return fallback;
+  return map[value] ?? value;
+}
+
 function badgeClass(badge: string) {
   if (badge === "MARKETING_SUBSCRIBED" || badge === "RECOVERED" || badge === "DELIVERED" || badge === "READ") {
     return "wa-pill wa-badge-live";
@@ -577,19 +636,18 @@ export default function AbandonedCheckoutsManagerPage() {
   const nowLocalInput = new Date(Date.now() - new Date().getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 
   return (
-    <s-page heading="Abandoned Checkouts Manager">
-      <div className="bc-log-workspace">
-        <div className="wa-workspace">
-          <div className="wa-bar">
-            <div className="wa-tabs" role="tablist">
-              <Link to="/app/automations" className="wa-tab-link">Workflows</Link>
-              <Link to="/app/automations?tab=logs" className="wa-tab-link">Execution &amp; recipient logs</Link>
-              <Link to="/app/automations?tab=events" className="wa-tab-link">Shopify events &amp; checkouts</Link>
-              <Link to="/app/abandoned-checkouts" className="wa-tab-link" aria-current="page">
-                Abandoned Checkouts
-              </Link>
-            </div>
-            <div className="wa-buttons">
+    <s-page inlineSize="large" heading="Abandoned Checkouts Manager">
+      <section className="bc-log-workspace wa-workspace">
+        <header style={{ display: "grid", gap: 4 }}>
+          <h1>Abandoned Checkouts</h1>
+          <p style={{ margin: 0, color: "var(--bc-muted)" }}>
+            Shopify-native checkout recovery workspace with strict transactional vs. marketing consent separation, audit logs, and retention controls.
+          </p>
+        </header>
+
+        <div className="wa-bar">
+          <AutomationTabs activeTab="abandoned-checkouts" workflowCount={data.workflowCount} />
+          <div className="wa-buttons">
               <button type="button" className="bc-button" onClick={() => setShowAuditPanel((v) => !v)}>
                 Data audit ({data.audit.total})
               </button>
@@ -1060,11 +1118,11 @@ export default function AbandonedCheckoutsManagerPage() {
                           </td>
                         )}
                         {isCol("totalPrice") && <td>{money(row.currencyCode, row.totalPrice)}</td>}
-                        {isCol("dropOffStage") && <td><span className="wa-pill">{row.dropOffStage}</span></td>}
-                        {isCol("source") && <td><small>{row.source}</small></td>}
+                        {isCol("dropOffStage") && <td><span className="wa-pill">{labelFrom(STAGE_LABELS, row.dropOffStage)}</span></td>}
+                        {isCol("source") && <td><small>{labelFrom(SOURCE_LABELS, row.source)}</small></td>}
                         {isCol("status") && (
                           <td>
-                            <span className={badgeClass(row.statusLabel)}>{row.statusLabel}</span>
+                            <span className={badgeClass(row.statusLabel)}>{labelFrom(STATUS_LABELS, row.statusLabel, row.statusLabel)}</span>
                             {row.recoveryOrderId && (
                               <div><small>{money(row.currencyCode, row.recoveredRevenue ?? row.totalPrice)}</small></div>
                             )}
@@ -1072,14 +1130,21 @@ export default function AbandonedCheckoutsManagerPage() {
                         )}
                         {isCol("consent") && (
                           <td>
-                            <span className={badgeClass(row.consent.badge)}>{row.consent.badge}</span>
-                            <div>
-                              <small style={{ color: "var(--bc-muted)" }}>
-                                {row.consent.eligibleForWhatsAppRecovery
-                                  ? "Recovery eligible"
-                                  : row.consent.ineligibleReason || "Not eligible"}
-                              </small>
-                            </div>
+                            <span className={badgeClass(row.consent.badge)}>{labelFrom(CONSENT_BADGE_LABELS, row.consent.badge, row.consent.badge)}</span>
+                            {row.consent.eligibleForWhatsAppRecovery ? (
+                              <div><small style={{ color: "var(--bc-success)" }}>Recovery eligible</small></div>
+                            ) : row.consent.ineligibleReason ? (
+                              row.consent.ineligibleReason.length > 44 ? (
+                                <details className="bc-err-details">
+                                  <summary>Not eligible · details</summary>
+                                  <p>{row.consent.ineligibleReason}</p>
+                                </details>
+                              ) : (
+                                <div><small style={{ color: "var(--bc-muted)" }}>{row.consent.ineligibleReason}</small></div>
+                              )
+                            ) : (
+                              <div><small style={{ color: "var(--bc-muted)" }}>Not eligible</small></div>
+                            )}
                           </td>
                         )}
                         {isCol("automation") && (
@@ -1166,7 +1231,7 @@ export default function AbandonedCheckoutsManagerPage() {
                       {data.detail.checkout.customerName || (data.detail.checkout.anonymousSession ? "Anonymous session" : "Checkout customer")}
                     </h2>
                     <small style={{ color: "var(--bc-muted)" }}>
-                      {data.detail.checkout.id} · Source: {data.detail.checkout.source} · Stage: {data.detail.checkout.dropOffStage}
+                      {data.detail.checkout.id} · Source: {labelFrom(SOURCE_LABELS, data.detail.checkout.source)} · Stage: {labelFrom(STAGE_LABELS, data.detail.checkout.dropOffStage)}
                     </small>
                   </div>
                   <button type="button" className="bc-button" onClick={() => selectCheckout(null)}>✕</button>
@@ -1179,7 +1244,7 @@ export default function AbandonedCheckoutsManagerPage() {
                     <span>Phone: <strong>{data.detail.checkout.customerPhone || "Missing"}</strong></span>
                     <span>Email: <strong>{data.detail.checkout.customerEmail || "Missing"}</strong></span>
                     <span>Value: <strong>{money(data.detail.checkout.currencyCode, data.detail.checkout.totalPrice)}</strong></span>
-                    <span>Status: <strong>{data.detail.checkout.statusLabel}</strong></span>
+                    <span>Status: <strong>{labelFrom(STATUS_LABELS, data.detail.checkout.statusLabel, data.detail.checkout.statusLabel)}</strong></span>
                   </div>
                   {data.detail.recoveryOrder && (
                     <small style={{ color: "var(--bc-success)" }}>
@@ -1214,12 +1279,15 @@ export default function AbandonedCheckoutsManagerPage() {
                 <div className="bc-ac-subcard">
                   <h3>WhatsApp Consent Separation &amp; Evidence</h3>
                   <div className="wa-inline-stats">
-                    <span>Marketing (Recovery): <strong>{data.detail.consent.marketingState}</strong></span>
-                    <span>Transactional (Orders): <strong>{data.detail.consent.transactionalStatus}</strong></span>
-                    <span>Recovery Eligible: <strong>{data.detail.consent.eligibleForWhatsAppRecovery ? "YES" : "NO"}</strong></span>
+                    <span>Marketing (Recovery): <strong>{labelFrom(MARKETING_STATE_LABELS, data.detail.consent.marketingState, data.detail.consent.marketingState)}</strong></span>
+                    <span>Transactional (Orders): <strong>{labelFrom(TRANSACTIONAL_STATE_LABELS, data.detail.consent.transactionalStatus, data.detail.consent.transactionalStatus)}</strong></span>
+                    <span>Recovery Eligible: <strong>{data.detail.consent.eligibleForWhatsAppRecovery ? "Yes" : "No"}</strong></span>
                   </div>
                   {data.detail.consent.ineligibleReason && (
-                    <small style={{ color: "var(--bc-warning)" }}>Block / skip reason: {data.detail.consent.ineligibleReason}</small>
+                    <details className="bc-err-details">
+                      <summary style={{ color: "var(--bc-warning)" }}>Ineligible / skip reason</summary>
+                      <p>{data.detail.consent.ineligibleReason}</p>
+                    </details>
                   )}
                   {data.detail.consent.transactionalEvidence && (
                     <small style={{ color: "var(--bc-muted)" }}>
@@ -1355,7 +1423,7 @@ export default function AbandonedCheckoutsManagerPage() {
                           <span>
                             <strong>Step #{job.stepIndex + 1}</strong> · {job.templateName} ({job.mode})
                           </span>
-                          <span className={badgeClass(job.effectiveStatus)}>{job.effectiveStatus}</span>
+                          <span className={badgeClass(job.effectiveStatus)}>{labelFrom(STATUS_LABELS, job.effectiveStatus, job.effectiveStatus)}</span>
                         </div>
                         <small style={{ color: "var(--bc-muted)" }}>
                           Due: {indiaTime(job.dueAt)}
@@ -1365,9 +1433,12 @@ export default function AbandonedCheckoutsManagerPage() {
                           {job.failedAt ? ` · Failed: ${indiaTime(job.failedAt)}` : ""}
                         </small>
                         {(job.reason || job.providerError) && (
-                          <small style={{ color: job.effectiveStatus === "FAILED" ? "var(--bc-danger)" : "var(--bc-warning)" }}>
-                            {job.providerError || job.reason}
-                          </small>
+                          <details className="bc-err-details">
+                            <summary style={{ color: job.effectiveStatus === "FAILED" ? "var(--bc-danger)" : "var(--bc-warning)" }}>
+                              {job.effectiveStatus === "FAILED" ? "Delivery failure detail" : "Skip / cancel reason"}
+                            </summary>
+                            <p>{job.providerError || job.reason}</p>
+                          </details>
                         )}
                       </div>
                     ))
@@ -1431,8 +1502,7 @@ export default function AbandonedCheckoutsManagerPage() {
               </aside>
             )}
           </div>
-        </div>
-      </div>
+      </section>
     </s-page>
   );
 }

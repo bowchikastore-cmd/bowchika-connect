@@ -213,4 +213,47 @@ assert.equal(extractOrderPermissionSignal({customAttributes:[{key:"whatsapp_orde
 assert.equal(extractOrderPermissionSignal({customAttributes:[{key:"whatsapp_order_updates",value:"true"},{key:"whatsapp_order_updates_revoked_at",value:"2026-12-18T10:30:00Z"}]}).status,"DENIED","Explicit revoked timestamp wins");
 assert.equal(extractOrderPermissionSignal({customAttributes:[{key:"whatsapp_order_updates",value:"true"}],orderCreatedAt:"2026-12-18T10:00:00Z"}).at,null,"Missing timestamp must not renew older consent");
 assert.equal(extractOrderPermissionSignal({customAttributes:[{key:"fastrr_whatsapp_opt_in",value:"yes"}]}).status,"NONE","Legacy provider attributes do not grant new permission");
-console.log("Passed shared transactional vs marketing eligibility, Shopify-native/guest consent, and precise skip-reason checks.");
+
+// Production order #1596 scenario: legacy Bowchika sr checkout with ZERO consent attributes & NEVER_SUBSCRIBED marketing fails closed cleanly
+const legacyOrder1596 = {
+  ...neverSubscribedFirstTime,
+  name: "#1596",
+  tags: ["Bowchika: sr checkout"],
+  customAttributes: [],
+};
+const order1596Result = evaluateOrderAutomationEligibility(legacyOrder1596, "ORDER_CREATED", { templateCategory: "UTILITY" });
+assert.equal(order1596Result.eligible, false, "Order #1596 without consent fails closed");
+assert.equal(order1596Result.code, "MISSING_PERMISSION");
+
+// Explicit Razorpay checkout transactional attribute grants UTILITY updates independently of NEVER_SUBSCRIBED marketing
+const razorpayOrderWithConsent = {
+  ...neverSubscribedFirstTime,
+  name: "#1597",
+  customAttributes: [
+    { key: "razorpay_whatsapp_opt_in", value: "true" },
+    { key: "razorpay_whatsapp_opt_in_at", value: "2026-12-21T08:00:00Z" },
+  ],
+};
+const rzpUtility = evaluateOrderAutomationEligibility(razorpayOrderWithConsent, "ORDER_CREATED", { templateCategory: "UTILITY" });
+assert.equal(rzpUtility.eligible, true, "Razorpay explicit transactional consent allows UTILITY message even if NEVER_SUBSCRIBED");
+const rzpMarketing = evaluateOrderAutomationEligibility(razorpayOrderWithConsent, "ORDER_CREATED", { templateCategory: "MARKETING" });
+assert.equal(rzpMarketing.eligible, false, "Transactional Razorpay opt-in must NOT grant marketing messages");
+
+// UI layout & skipped/consent contract checks across Automations & Abandoned Checkouts
+import fs from "node:fs";
+const appCss = fs.readFileSync("app/app.css", "utf8");
+const automationsTsx = fs.readFileSync("app/routes/app.automations.tsx", "utf8");
+const abandonedTsx = fs.readFileSync("app/routes/app.abandoned-checkouts.tsx", "utf8");
+const tabsTsx = fs.readFileSync("app/AutomationTabs.tsx", "utf8");
+assert.ok(appCss.includes(".bc-input"), "Dark .bc-input styles exist in app.css");
+assert.ok(appCss.includes(".bc-menu"), "Overflow .bc-menu styles exist in app.css");
+assert.ok(appCss.includes(".bc-err-details"), "Expandable .bc-err-details styles exist in app.css");
+assert.ok(abandonedTsx.includes('inlineSize="large"'), "Abandoned Checkouts uses full-width inlineSize=large");
+assert.ok(automationsTsx.includes("<AutomationTabs") && abandonedTsx.includes("<AutomationTabs"), "Both routes share AutomationTabs");
+assert.ok(tabsTsx.includes('aria-selected={active}'), "Shared tabs expose accessible active states");
+assert.ok(automationsTsx.includes("<small>Skipped</small>"), "Automations dashboard displays separate global Skipped stat card");
+assert.ok(automationsTsx.includes('row.status === "SKIPPED"') && automationsTsx.includes('row.status === "CANCELLED"'), "Automations separates SKIPPED and CANCELLED counters");
+assert.ok(automationsTsx.includes('className="bc-menu"'), "Automations rows use compact overflow menu");
+assert.ok(abandonedTsx.includes("CONSENT_BADGE_LABELS"), "Abandoned Checkouts uses human-readable consent badges");
+
+console.log("Passed shared transactional vs marketing eligibility, Shopify-native/guest consent, #1596/#1597 Razorpay audit, UI contracts, and precise skip-reason checks.");

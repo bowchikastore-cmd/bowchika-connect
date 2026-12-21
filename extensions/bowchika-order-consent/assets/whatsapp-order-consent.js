@@ -2,6 +2,8 @@
 (function (global) {
   var NATIVE_CHECKOUT_SELECTOR =
     'button[name="checkout"], input[name="checkout"], a[href*="/checkout"], .AOV-CDMinimal__CheckoutButton, .easc-checkoutBtn, [data-bc-checkout-trigger]';
+  var RAZORPAY_CHECKOUT_SELECTOR =
+    '[data-rzp-checkout], [data-razorpay-checkout], .razorpay-checkout-button, #rzp-button1';
   var BUY_NOW_SELECTOR =
     'shopify-accelerated-checkout, shopify-accelerated-checkout-cart, .shopify-payment-button__button, form[action*="/cart/add"] button[type="submit"], form[action*="/cart/add"] input[type="submit"]';
 
@@ -346,7 +348,74 @@
       return Promise.resolve(true);
     }
 
+    function ensureFallbackWidgets() {
+      if (!doc || !doc.querySelectorAll || !doc.createElement) return;
+      var embed = doc.querySelector("[data-bc-consent-embed]");
+      if (!embed || typeof embed.getAttribute !== "function") return;
+      if (embed.getAttribute("data-auto-mount") !== "true") return;
+
+      var forms = doc.querySelectorAll('form[action*="/cart"]');
+      var labelText =
+        embed.getAttribute("data-checkbox-label") || "Receive WhatsApp order & tracking updates";
+      var subText =
+        embed.getAttribute("data-checkbox-subtext") || "Order confirmation, tracking & delivery updates only.";
+
+      for (var i = 0; i < forms.length; i++) {
+        var form = forms[i];
+        var action = form.getAttribute ? (form.getAttribute("action") || "") : "";
+        if (action.indexOf("/cart/add") !== -1) continue;
+        if (form.querySelector && form.querySelector("[data-bc-consent-widget]")) continue;
+
+        var box = doc.createElement("div");
+        box.setAttribute("data-bc-consent-widget", "1");
+        box.setAttribute("data-bc-auto-mounted", "true");
+        box.setAttribute("class", "bc-order-consent bc-order-consent--embed");
+        if (box.style) {
+          box.style.margin = "10px 0";
+          box.style.padding = "10px 12px";
+          box.style.borderRadius = "8px";
+          box.style.border = "1px solid rgba(148,163,184,0.28)";
+        }
+
+        var row = doc.createElement("label");
+        if (row.style) {
+          row.style.display = "flex";
+          row.style.gap = "8px";
+          row.style.alignItems = "flex-start";
+          row.style.cursor = "pointer";
+          row.style.fontSize = "13px";
+        }
+        var input = doc.createElement("input");
+        input.type = "checkbox";
+        input.setAttribute("data-bc-consent-checkbox", "1");
+        input.checked = Boolean(state.optedIn);
+
+        var copy = doc.createElement("span");
+        var strong = doc.createElement("strong");
+        strong.textContent = labelText;
+        var small = doc.createElement("small");
+        small.textContent = " — " + subText;
+        copy.appendChild(strong);
+        copy.appendChild(small);
+
+        var statusEl = doc.createElement("div");
+        statusEl.setAttribute("data-bc-consent-status", "1");
+        if (statusEl.style) {
+          statusEl.style.display = "none";
+          statusEl.style.fontSize = "12px";
+          statusEl.style.marginTop = "4px";
+        }
+
+        row.appendChild(input);
+        row.appendChild(copy);
+        box.appendChild(row);
+        box.appendChild(statusEl);
+        form.appendChild(box);
+      }
+    }
+
     function bindCheckboxes() {
+      ensureFallbackWidgets();
       if (!doc || !doc.querySelectorAll) return;
       var checkboxes = doc.querySelectorAll("[data-bc-consent-checkbox]");
       for (var i = 0; i < checkboxes.length; i++) {
@@ -376,8 +445,9 @@
       if (!rawTarget || typeof rawTarget.closest !== "function") return;
 
       var nativeTarget = rawTarget.closest(NATIVE_CHECKOUT_SELECTOR);
-      var buyNowTarget = !nativeTarget ? rawTarget.closest(BUY_NOW_SELECTOR) : null;
-      var actionTarget = nativeTarget || buyNowTarget;
+      var rzpTarget = !nativeTarget ? rawTarget.closest(RAZORPAY_CHECKOUT_SELECTOR) : null;
+      var buyNowTarget = !nativeTarget && !rzpTarget ? rawTarget.closest(BUY_NOW_SELECTOR) : null;
+      var actionTarget = nativeTarget || rzpTarget || buyNowTarget;
       if (!actionTarget) return;
 
       if (actionTarget.dataset && actionTarget.dataset.bcProceeding === "1") {
@@ -385,7 +455,7 @@
         return;
       }
 
-      var channel = "shopify_checkout";
+      var channel = rzpTarget ? "razorpay_checkout" : "shopify_checkout";
       syncFormInputs();
 
       var mustConfirmPersistence =
@@ -407,12 +477,46 @@
       });
     }
 
+    function handleFormSubmit(event) {
+      var form = event && event.target;
+      if (!form) return;
+      var targetForm =
+        typeof form.closest === "function"
+          ? form.closest('form[action*="/cart"], form[action*="/checkout"]')
+          : form;
+      if (!targetForm) return;
+      if (targetForm.dataset && targetForm.dataset.bcSubmitting === "1") {
+        delete targetForm.dataset.bcSubmitting;
+        return;
+      }
+
+      syncFormInputs();
+
+      var mustConfirmPersistence =
+        Boolean(state.inFlightPromise) ||
+        !state.persisted ||
+        state.needsResetSync;
+
+      if (!mustConfirmPersistence) {
+        return;
+      }
+
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      ensureCartPersisted("shopify_checkout").then(function (ok) {
+        if (ok && typeof targetForm.submit === "function") {
+          if (targetForm.dataset) targetForm.dataset.bcSubmitting = "1";
+          targetForm.submit();
+        }
+      });
+    }
+
     function bindCheckoutHandlers() {
       if (!doc) return;
       var root = doc.documentElement || doc;
       if (root.dataset && root.dataset.bcConsentCheckoutBound === "true") return;
       if (root.dataset) root.dataset.bcConsentCheckoutBound = "true";
       doc.addEventListener("click", handleCheckoutClick, true);
+      doc.addEventListener("submit", handleFormSubmit, true);
     }
 
     function observeDynamicDom() {
@@ -448,6 +552,7 @@
       setConsent: setConsent,
       ensureCartPersisted: ensureCartPersisted,
       handleCheckoutClick: handleCheckoutClick,
+      handleFormSubmit: handleFormSubmit,
       bindCheckboxes: bindCheckboxes,
       buildCartAttributesPayload: buildCartAttributesPayload,
       destroy: function () {
@@ -468,6 +573,7 @@
       createConsentController: createConsentController,
       selectors: {
         nativeCheckout: NATIVE_CHECKOUT_SELECTOR,
+        razorpayCheckout: RAZORPAY_CHECKOUT_SELECTOR,
         buyNow: BUY_NOW_SELECTOR
       }
     };

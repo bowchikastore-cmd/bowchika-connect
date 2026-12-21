@@ -65,6 +65,9 @@ function makeElement(tagName, attrs = {}) {
       if (sel === "[data-bc-consent-status]") {
         return children.find((c) => c.getAttribute("data-bc-consent-status") !== null) || null;
       }
+      if (sel === "[data-bc-consent-widget]") {
+        return children.find((c) => c.getAttribute("data-bc-consent-widget") !== null) || null;
+      }
       return null;
     },
     matchesSelector(sel) {
@@ -72,6 +75,7 @@ function makeElement(tagName, attrs = {}) {
         if (part.startsWith(".") && String(attributes.get("class") || "").split(/\s+/).includes(part.slice(1))) return true;
         if (part.startsWith("#") && attributes.get("id") === part.slice(1)) return true;
         if (part === 'button[name="checkout"]' && el.tagName === "BUTTON" && el.name === "checkout") return true;
+        if (part === "[data-rzp-checkout]" && el.getAttribute("data-rzp-checkout") !== null) return true;
       }
       return false;
     },
@@ -106,8 +110,23 @@ function makeMockDocument({ embedAttrs = {}, boxes = [], widgets = [], forms = [
       return null;
     },
     querySelectorAll(sel) {
-      if (sel === "[data-bc-consent-checkbox]") return boxes;
-      if (sel === "[data-bc-consent-widget]") return widgets;
+      if (sel === "[data-bc-consent-checkbox]") {
+        const dynamic = [];
+        const walk = (node) => {
+          for (const child of node.children || []) {
+            if (child.getAttribute?.("data-bc-consent-checkbox") !== null) dynamic.push(child);
+            walk(child);
+          }
+        };
+        for (const f of forms) walk(f);
+        return [...new Set([...boxes, ...dynamic])];
+      }
+      if (sel === "[data-bc-consent-widget]") {
+        const dynamic = forms.flatMap((f) =>
+          (f.children || []).filter((c) => c.getAttribute?.("data-bc-consent-widget") !== null),
+        );
+        return [...new Set([...widgets, ...dynamic])];
+      }
       if (sel.includes('form[action*="/cart"]')) return forms;
       return [];
     },
@@ -117,6 +136,9 @@ function makeMockDocument({ embedAttrs = {}, boxes = [], widgets = [], forms = [
     },
     dispatchClick(event) {
       for (const fn of docListeners.get("click") || []) fn(event);
+    },
+    dispatchSubmit(event) {
+      for (const fn of docListeners.get("submit") || []) fn(event);
     },
     dispatchEvent() {},
     _setObserverCallback(cb) {
@@ -353,4 +375,108 @@ function makeFetchSpy(handler) {
   assert.equal(nativeBtn._clickedCount, 1, "Native checkout proceeds after confirmed persistence");
 }
 
-console.log("Passed storefront WhatsApp consent controller tests: timestamp preservation, customer/cart isolation, revocation ordering, dynamic drawer sync, and persistence gating.");
+// 6. Auto-mount fallback checkbox inside cart forms + Razorpay trigger gating + form submit gating
+{
+  const formMissingBlock = makeElement("form", { action: "/cart" });
+  const formWithExistingBlock = makeElement("form", { action: "/cart" });
+  const existingWidget = makeElement("div", { "data-bc-consent-widget": "1" });
+  formWithExistingBlock.appendChild(existingWidget);
+  let submitCount = 0;
+  formMissingBlock.submit = () => {
+    submitCount += 1;
+  };
+  formMissingBlock.closest = () => formMissingBlock;
+
+  const doc = makeMockDocument({
+    embedAttrs: {
+      "data-cart-token": "cart_rzp_1",
+      "data-auto-mount": "true",
+      "data-checkbox-label": "WhatsApp order updates",
+      "data-checkbox-subtext": "Tracking & delivery only",
+    },
+    forms: [formMissingBlock, formWithExistingBlock],
+  });
+
+  const { fn: fetchMock, calls } = makeFetchSpy();
+  const ctrl = createConsentController({
+    document: doc,
+    window: {},
+    fetch: fetchMock,
+    sessionStorage: createSessionStorage(),
+    now: () => new Date("2026-12-21T10:00:00.000Z"),
+  });
+
+  // Fallback widget auto-mounted into cart form without existing widget, and NOT duplicated into formWithExistingBlock
+  const mountedWidget = formMissingBlock.querySelector("[data-bc-consent-widget]");
+  assert.ok(mountedWidget, "App Embed auto-mounts checkbox in cart form lacking a block");
+  assert.equal(mountedWidget.getAttribute("data-bc-auto-mounted"), "true");
+  assert.equal(
+    formWithExistingBlock.children.filter((c) => c.getAttribute("data-bc-consent-widget") !== null).length,
+    1,
+    "Existing Theme Block must not be duplicated",
+  );
+
+  // Triggering Razorpay checkout records channel='razorpay_checkout' cleanly when persistence needed
+  await ctrl.setConsent(true, "shopify_checkout");
+  calls.length = 0;
+  const rzpBtn = makeElement("button", { "data-rzp-checkout": "1" });
+  doc.dispatchClick({
+    target: rzpBtn,
+    preventDefault() {},
+    stopImmediatePropagation() {},
+  });
+  // Already persisted -> proceeds without regenerating consent timestamp
+  assert.equal(calls.length, 0);
+  assert.equal(ctrl.getState().consentedAt, "2026-12-21T10:00:00.000Z");
+
+  // Unpersisted submit waits for persistence before calling form.submit()
+  const doc2 = makeMockDocument({
+    embedAttrs: { "data-cart-token": "cart_submit_1" },
+    forms: [formMissingBlock],
+  });
+  const submitFetch = makeFetchSpy(async (_url, init) => {
+    const parsed = JSON.parse(init.body);
+    return { ok: true, status: 200, async json() { return { attributes: parsed.attributes }; } };
+  });
+  const ctrl2 = createConsentController({
+    document: doc2,
+    window: {},
+    fetch: submitFetch.fn,
+    sessionStorage: createSessionStorage(),
+    now: () => new Date("2026-12-21T10:05:00.000Z"),
+  });
+  await ctrl2.setConsent(true);
+  // Simulate unpersisted retry needed before form submit
+  submitFetch.calls.length = 0;
+  let failOnce = true;
+  const form3 = makeElement("form", { action: "/cart" });
+  form3.submit = () => { submitCount += 1; };
+  form3.closest = () => form3;
+  const doc3 = makeMockDocument({
+    embedAttrs: { "data-cart-token": "cart_submit_2" },
+    forms: [form3],
+  });
+  const ctrl3 = createConsentController({
+    document: doc3,
+    window: {},
+    fetch: async (_url, init) => {
+      if (failOnce) return { ok: false, status: 500, async json() { return {}; } };
+      const parsed = JSON.parse(init.body);
+      return { ok: true, status: 200, async json() { return { attributes: parsed.attributes }; } };
+    },
+    sessionStorage: createSessionStorage(),
+    now: () => new Date("2026-12-21T10:06:00.000Z"),
+  });
+  await ctrl3.setConsent(true);
+  failOnce = false;
+  let submitPrevented = false;
+  doc3.dispatchSubmit({
+    target: form3,
+    preventDefault() { submitPrevented = true; },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(submitPrevented, true, "Unpersisted cart submit awaits persistence");
+  assert.equal(submitCount, 1, "Form submit resumes once cart persistence confirms");
+}
+
+console.log("Passed storefront WhatsApp consent controller tests: timestamp preservation, customer/cart isolation, revocation ordering, dynamic drawer sync, persistence gating, auto-mount fallback, and Razorpay trigger support.");
