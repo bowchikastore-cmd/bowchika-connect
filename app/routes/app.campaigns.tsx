@@ -1,4 +1,5 @@
-import { HoldConfirmButton } from "../ui-motion";
+import { HoldConfirmButton, magneticMove, resetMotion } from "../ui-motion";
+import { useActionToast } from "../Toast";
 import {indiaTime,parseSchedule,scheduleInput} from "../india-time";
 import {useVisibleRefresh} from "../use-visible-refresh";
 import {campaignReports} from "../campaign-report.server";
@@ -989,6 +990,11 @@ export default function CampaignCenter() {
   const autoSyncContinuation = useRef<string | null>(null);
   const importFetcher = useFetcher<CampaignActionData>();
   const imageFetcher = useFetcher<CampaignActionData>();
+  useActionToast(fetcher.data);
+  useActionToast(controlFetcher.data);
+  useActionToast(syncFetcher.data);
+  useActionToast(templateSyncFetcher.data);
+  useActionToast(importFetcher.data);
   const shopify = useAppBridge() as unknown as { intents: { invoke: (intent: string, options?: unknown) => Promise<{ complete: Promise<{ code: string; data?: { ids?: string[] }; message?: string }> }> } };
   const [csvFileKey, setCsvFileKey] = useState("");
   const [query,setQuery] = useState(data.search);
@@ -1148,31 +1154,35 @@ export default function CampaignCenter() {
   });
   if (data.nextCursor) nextPageParams.set("cursor", data.nextCursor);
 
-  return <s-page inlineSize="large" heading="Customer & Campaign Center"><div style={{width:"100%",minWidth:0,boxSizing:"border-box",padding:12,color:"var(--bc-text)"}}>
+  return <s-page inlineSize="large" heading="Customer & Campaign Center"><section className="bc-page-stack"><header className="bc-page-header"><div>
     <h1>Shopify customers → WhatsApp campaigns</h1>
     <p>Synced customer and order records, full-store search, bulk selection, approved template mapping and scheduled campaign drafts.</p>
-    <syncFetcher.Form method="post" onSubmit={() => { autoSyncContinuation.current = null; }} style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap",marginBottom:16}}>
-      <button name="intent" value="sync" className="bc-progress-button" aria-busy={syncFetcher.state!=="idle" && syncFetcher.formData?.get("intent")==="sync"} style={style} disabled={syncFetcher.state!=="idle"}>
+    </div></header>
+    <syncFetcher.Form method="post" onSubmit={() => { autoSyncContinuation.current = null; }} className="bc-card"><div className="bc-toolbar">
+      <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>
+      <button name="intent" value="sync" className="bc-button bc-progress-button" aria-busy={syncFetcher.state!=="idle" && syncFetcher.formData?.get("intent")==="sync"} disabled={syncFetcher.state!=="idle"}>
         {syncFetcher.state!=="idle" && syncFetcher.formData?.get("intent")==="sync" ? "Syncing records…" : data.syncJob?.status === "RUNNING" ? "Resume current sync" : "Run full sync (all accessible records)"}
       </button>
-      <button type="button" className="bc-progress-button" aria-busy={templateSyncFetcher.state!=="idle"} style={{...style,background:"var(--bc-success-bg)",borderColor:"var(--bc-success-border)",color:"var(--bc-success)"}} disabled={templateSyncFetcher.state!=="idle"} onClick={() => templateSyncFetcher.submit({intent:"sync-templates"},{method:"post"})}>
+      <button type="button" className="bc-button bc-progress-button" aria-busy={templateSyncFetcher.state!=="idle"} style={{background:"var(--bc-success-bg)",borderColor:"var(--bc-success-border)",color:"var(--bc-success)"}} disabled={templateSyncFetcher.state!=="idle"} onClick={() => templateSyncFetcher.submit({intent:"sync-templates"},{method:"post"})}>
         {templateSyncFetcher.state === "idle" ? "Sync Templates" : "Syncing templates…"}
       </button>
-      <button name="intent" value="sync-incremental" className="bc-progress-button" aria-busy={syncFetcher.state!=="idle" && syncFetcher.formData?.get("intent")==="sync-incremental"} style={{...style,background:"var(--bc-success-bg)",borderColor:"var(--bc-success-border)",color:"var(--bc-success)"}} disabled={syncFetcher.state!=="idle" || data.syncJob?.status === "RUNNING" || !data.syncJob?.completedAt}>
+      <button name="intent" value="sync-incremental" className="bc-button bc-progress-button" aria-busy={syncFetcher.state!=="idle" && syncFetcher.formData?.get("intent")==="sync-incremental"} style={{background:"var(--bc-success-bg)",borderColor:"var(--bc-success-border)",color:"var(--bc-success)"}} disabled={syncFetcher.state!=="idle" || data.syncJob?.status === "RUNNING" || !data.syncJob?.completedAt}>
         {syncFetcher.state!=="idle" && syncFetcher.formData?.get("intent")==="sync-incremental" ? "Syncing changes…" : "Sync new & updated only"}
       </button>
-      <span>{data.customerCount.toLocaleString("en-IN")} local customers · {data.orderCount.toLocaleString("en-IN")} local orders</span>
+      </div>
+      <span style={{fontSize:13,color:"var(--bc-muted)"}}>{data.customerCount.toLocaleString("en-IN")} local customers · {data.orderCount.toLocaleString("en-IN")} local orders</span>
+    </div>
+    {templateSyncFetcher.data?.message && <p role="status" style={{margin:0,color:"var(--bc-success)"}}>{templateSyncFetcher.data.message}</p>}
+    {templateSyncFetcher.data?.error && <p role="alert" style={{margin:0,color:"var(--bc-danger)"}}>{templateSyncFetcher.data.error}</p>}
+    <p style={{fontSize:12,color:"var(--bc-muted)",margin:0}}>Use incremental sync for normal daily updates. It checks Shopify customers and orders changed since the previous completed sync, with a 24-hour overlap to catch late updates safely; records are upserted by Shopify ID. A full sync is only for initial setup or deliberate reconciliation. Shopify exposes only the default recent 60-day order window unless the app receives read_all_orders approval.</p>
     </syncFetcher.Form>
-    {templateSyncFetcher.data?.message && <p role="status">{templateSyncFetcher.data.message}</p>}
-    {templateSyncFetcher.data?.error && <p role="alert" style={{color:"var(--bc-danger)"}}>{templateSyncFetcher.data.error}</p>}
-    <p style={{fontSize:13,color:"var(--bc-muted)",marginTop:0}}>Use incremental sync for normal daily updates. It checks Shopify customers and orders changed since the previous completed sync, with a 24-hour overlap to catch late updates safely; records are upserted by Shopify ID. A full sync is only for initial setup or deliberate reconciliation. Shopify exposes only the default recent 60-day order window unless the app receives read_all_orders approval.</p>
-    <div style={{padding:14,border:"1px solid var(--bc-border)",borderRadius:8,margin:"16px 0",background:"var(--bc-surface)"}}>
-      <h2 style={{marginTop:0}}>Import historical Shopify orders</h2>
-      <p style={{fontSize:13,color:"var(--bc-muted)"}}>Upload the Shopify Orders CSV export. Bowchika Connect groups line items by Shopify order ID, matches customers by unique email/phone, and keeps existing API orders instead of duplicating or overwriting them. Unmatched orders are still stored, but remain unlinked until they can be matched.</p>
+    <div className="bc-card">
+      <h2 style={{margin:0,fontSize:16}}>Import historical Shopify orders</h2>
+      <p style={{fontSize:13,color:"var(--bc-muted)",margin:0}}>Upload the Shopify Orders CSV export. Bowchika Connect groups line items by Shopify order ID, matches customers by unique email/phone, and keeps existing API orders instead of duplicating or overwriting them. Unmatched orders are still stored, but remain unlinked until they can be matched.</p>
       <importFetcher.Form method="post" encType="multipart/form-data" style={{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap"}}>
         <input type="file" name="csvFile" accept=".csv,text/csv" required onChange={event=>{const selectedFile=event.currentTarget.files?.[0];setCsvFileKey(selectedFile?selectedFile.name+":"+selectedFile.size:"");}}/>
-        <button type="submit" name="intent" value="preview-csv" style={style} disabled={importFetcher.state!=="idle"}>Preview CSV</button>
-        {importFetcher.data?.importPreview && (importFetcher.data.importPreview.fileName+":"+importFetcher.data.importPreview.fileSize)===csvFileKey && <button type="submit" name="intent" value="import-csv" style={{...style,background:"var(--bc-primary)",borderColor:"var(--bc-primary)",color:"var(--bc-primary-contrast)"}} disabled={importFetcher.state!=="idle" || importFetcher.data.importPreview.newOrders===0}>Confirm import {importFetcher.data.importPreview.newOrders.toLocaleString("en-IN")} new orders</button>}
+        <button type="submit" name="intent" value="preview-csv" className="bc-button bc-progress-button" aria-busy={importFetcher.state!=="idle" && importFetcher.formData?.get("intent")==="preview-csv"} disabled={importFetcher.state!=="idle"}>Preview CSV</button>
+        {importFetcher.data?.importPreview && (importFetcher.data.importPreview.fileName+":"+importFetcher.data.importPreview.fileSize)===csvFileKey && <button type="submit" name="intent" value="import-csv" className="bc-button bc-button-primary bc-progress-button" aria-busy={importFetcher.state!=="idle" && importFetcher.formData?.get("intent")==="import-csv"} disabled={importFetcher.state!=="idle" || importFetcher.data.importPreview.newOrders===0}>Confirm import {importFetcher.data.importPreview.newOrders.toLocaleString("en-IN")} new orders</button>}
       </importFetcher.Form>
       {importFetcher.data?.importPreview && (importFetcher.data.importPreview.fileName+":"+importFetcher.data.importPreview.fileSize)===csvFileKey && <div role="status" style={{marginTop:12,padding:12,background:"var(--bc-surface-muted)",borderRadius:8}}>
         <strong>Import preview</strong>
@@ -1188,32 +1198,32 @@ export default function CampaignCenter() {
     {(syncFetcher.data?.message || data.syncJob) && <p role="status">{syncFetcher.data?.message || ("Last sync: " + data.syncJob?.status + " · " + (data.syncJob?.customersProcessed ?? 0).toLocaleString("en-IN") + " customers · " + (data.syncJob?.ordersProcessed ?? 0).toLocaleString("en-IN") + " orders")}</p>}
     {syncFetcher.data?.error && <p role="alert" style={{color:"var(--bc-danger)"}}>{syncFetcher.data.error}</p>}
     {data.syncJob?.lastError && !syncFetcher.data?.error && <p role="alert" style={{color:"var(--bc-danger)"}}>{data.syncJob.lastError}</p>}{typeof fetcher.data?.success === "string" && <p role="status">{fetcher.data.success}</p>}{fetcher.data?.error && <p role="alert" style={{color:"var(--bc-danger)"}}>{fetcher.data.error}</p>}
-    <Form method="get" onSubmit={()=>{setSelected([]);setSelectAllMatching(false)}} style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(180px,1fr))",gap:10,marginBottom:16,padding:14,border:"1px solid var(--bc-border)",borderRadius:8,background:"var(--bc-surface)"}}>
+    <Form method="get" onSubmit={()=>{setSelected([]);setSelectAllMatching(false)}} className="bc-card"><div className="bc-filter-grid">
       <div style={{gridColumn:"1 / -1"}}><AudienceAutocompleteField kind="customer" label="Search customers" name="q" value={query} onChange={setQuery} placeholder="Name, email, phone or order number" inputStyle={inputStyle}/></div>
-      <label>Minimum orders<input name="minOrders" type="number" min="0" value={minOrders} onChange={e=>setMinOrders(e.target.value)} placeholder="e.g. 2" style={{...inputStyle,marginTop:6}}/></label>
-      <label>Maximum orders<input name="maxOrders" type="number" min="0" value={maxOrders} onChange={e=>setMaxOrders(e.target.value)} placeholder="Any" style={{...inputStyle,marginTop:6}}/></label>
-      <label>Minimum lifetime spend<input name="minSpend" type="number" min="0" value={minSpend} onChange={e=>setMinSpend(e.target.value)} placeholder="Amount in INR" style={{...inputStyle,marginTop:6}}/></label>
-      <label>Last order<select name="lastOrderDays" value={lastOrderDays} onChange={e=>setLastOrderDays(e.target.value)} style={{...inputStyle,marginTop:6}}>
+      <label>Minimum orders<input className="bc-input" name="minOrders" type="number" min="0" value={minOrders} onChange={e=>setMinOrders(e.target.value)} placeholder="e.g. 2"/></label>
+      <label>Maximum orders<input className="bc-input" name="maxOrders" type="number" min="0" value={maxOrders} onChange={e=>setMaxOrders(e.target.value)} placeholder="Any"/></label>
+      <label>Minimum lifetime spend<input className="bc-input" name="minSpend" type="number" min="0" value={minSpend} onChange={e=>setMinSpend(e.target.value)} placeholder="Amount in INR"/></label>
+      <label>Last order<select className="bc-input" name="lastOrderDays" value={lastOrderDays} onChange={e=>setLastOrderDays(e.target.value)}>
         <option value="">Any time</option><option value="30">Last 30 days</option><option value="60">Last 60 days</option><option value="90">Last 90 days</option><option value="180">Last 180 days</option><option value="365">Last 365 days</option>
       </select></label>
       <AudienceAutocompleteField kind="product" label="Purchased product" name="productQuery" value={productQuery} onChange={setProductQuery} placeholder="Start typing a product title" inputStyle={inputStyle}/>
       <AudienceAutocompleteField kind="collection" label="Purchased collection" name="collectionQuery" value={collectionQuery} onChange={setCollectionQuery} placeholder="Start typing a collection title" inputStyle={inputStyle}/>
       <label style={{display:"flex",gap:8,alignItems:"center"}}><input type="checkbox" checked={orderedOnly} onChange={e=>setOrderedOnly(e.target.checked)}/> Customers who have ordered</label>
       <input type="hidden" name="ordered" value={String(orderedOnly)}/>
-      <div style={{display:"flex",gap:8,alignItems:"end"}}><button type="submit" className="bc-progress-button" aria-busy={navigation.state !== "idle"} style={{...style,background:"var(--bc-primary)",borderColor:"var(--bc-primary)",color:"var(--bc-primary-contrast)"}} disabled={navigation.state !== "idle"}>{navigation.state === "idle" ? "Apply filters" : "Applying…"}</button><Link to="/app/campaigns" onClick={()=>{setQuery("");setOrderedOnly(true);setMinOrders("");setMaxOrders("");setMinSpend("");setLastOrderDays("");setProductQuery("");setCollectionQuery("");setSelected([]);setSelectAllMatching(false);}} style={{...style,textDecoration:"none"}}>Clear filters</Link></div>
+      <div style={{display:"flex",gap:8,alignItems:"end"}}><button type="submit" className="bc-button bc-button-primary bc-progress-button" aria-busy={navigation.state !== "idle"} disabled={navigation.state !== "idle"}>{navigation.state === "idle" ? "Apply filters" : "Applying…"}</button><Link className="bc-button" to="/app/campaigns" onClick={()=>{setQuery("");setOrderedOnly(true);setMinOrders("");setMaxOrders("");setMinSpend("");setLastOrderDays("");setProductQuery("");setCollectionQuery("");setSelected([]);setSelectAllMatching(false);}}>Clear filters</Link></div>
       <div style={{gridColumn:"1 / -1",fontSize:12,color:"var(--bc-muted)"}}>Product and collection filters use synced Shopify line-item IDs, titles and collections. Partial matches ignore uppercase/lowercase. Orders available through Shopify&apos;s standard access or the historic CSV data are included where their line-item details support the selected filter.</div>
-    </Form>
+    </div></Form>
     <fetcher.Form method="post" onSubmit={e=>{if((selectAllMatching&&dirtyFilters)||!window.confirm("Save a campaign for the selected audience? Only recipients with verified WhatsApp opt-in are eligible.")){e.preventDefault();return;}}}>
       <input type="hidden" name="intent" value="create-campaign"/><input type="hidden" name="selectAllMatching" value={String(selectAllMatching)}/><input type="hidden" name="audienceSearch" value={query}/><input type="hidden" name="orderedOnly" value={String(orderedOnly)}/>
       <input type="hidden" name="minOrders" value={minOrders}/><input type="hidden" name="maxOrders" value={maxOrders}/><input type="hidden" name="minSpend" value={minSpend}/><input type="hidden" name="lastOrderDays" value={lastOrderDays}/><input type="hidden" name="productQuery" value={productQuery}/><input type="hidden" name="collectionQuery" value={collectionQuery}/>
       {selected.map(id=><input key={id} type="hidden" name="customerId" value={id}/>)}
-      <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center",marginBottom:10}}><button type="button" style={style} onClick={()=>{setSelected(data.customers.map(c=>c.id));setSelectAllMatching(true)}}>Select all matching ({data.customerCount} customers)</button><span style={{fontSize:13,color:"var(--bc-muted)"}}>{data.eligibleCount} Shopify WhatsApp subscribers</span><button type="button" style={style} onClick={()=>{setSelected([]);setSelectAllMatching(false)}}>Clear selection</button><strong>{selectAllMatching?data.customerCount:selected.length} selected</strong></div>
-      {data.nextCursor && <div style={{display:"flex",justifyContent:"flex-end",marginBottom:10}}><Link to={`?${nextPageParams.toString()}`} style={{...style,textDecoration:"none"}}>Next {AUDIENCE_PAGE_SIZE} customers →</Link></div>}
-      <div style={{overflowX:"auto",border:"1px solid var(--bc-border)",borderRadius:8,marginBottom:20}}><table style={{borderCollapse:"collapse",width:"100%",minWidth:900}}><thead><tr>{["Select","Customer","Email","Phone","Orders","Latest order","WhatsApp consent"].map(x=><th key={x} style={{padding:10,textAlign:"left",background:"var(--bc-surface-muted)"}}>{x}</th>)}</tr></thead><tbody>{data.customers.map(c=><tr key={c.id} style={{borderTop:"1px solid var(--bc-border)"}}><td style={{padding:10}}><input type="checkbox" checked={selectAllMatching||selected.includes(c.id)} disabled={selectAllMatching} onChange={e=>{setSelectAllMatching(false);setSelected(old=>e.target.checked?[...new Set([...old,c.id])]:old.filter(id=>id!==c.id))}}/></td><td style={{padding:10}}>{[c.firstName,c.lastName].filter(Boolean).join(" ")||"Unnamed"}</td><td style={{padding:10}}>{c.email||"—"}</td><td style={{padding:10}}>{c.phone||"—"}</td><td style={{padding:10}}>{c.numberOfOrders}</td><td style={{padding:10}}>{c.latestOrder?.orderName||"—"}</td><td style={{padding:10}}><strong>{c.whatsappOptOutAt ? "Suppressed" : c.whatsappConsentState}</strong><div style={{fontSize:12,color:"var(--bc-muted)"}}>{c.whatsappConsentUpdatedAt ? indiaTime(c.whatsappConsentUpdatedAt,true) : "No Shopify consent record"}</div></td></tr>)}</tbody></table></div>
-      <h2>Create campaign</h2><div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(260px,1fr))",gap:12}}>
-      <label>Campaign name<input name="name" value={name} onChange={e=>setName(e.target.value)} style={{...style,width:"100%",marginTop:6}}/></label>
-      <label>Approved template<select name="templateId" value={chosenTemplate} onChange={e=>{setChosenTemplate(e.target.value);setVariableMapping({});setCustomMapping({});}} style={{...style,width:"100%",marginTop:6}}>{data.templates.map(t=><option key={t.id} value={t.id}>{t.name} · {t.language}</option>)}</select></label>
-      <label>Schedule in IST (blank = queue now)<input type="datetime-local" name="scheduledAt" value={scheduledAt} onChange={e=>setScheduledAt(e.target.value)} style={{...style,width:"100%",marginTop:6}}/></label>
+      <div className="bc-toolbar" style={{marginBottom:10}}><div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center"}}><button type="button" className="bc-button" onClick={()=>{setSelected(data.customers.map(c=>c.id));setSelectAllMatching(true)}}>Select all matching ({data.customerCount} customers)</button><span style={{fontSize:13,color:"var(--bc-muted)"}}>{data.eligibleCount} Shopify WhatsApp subscribers</span><button type="button" className="bc-button" onClick={()=>{setSelected([]);setSelectAllMatching(false)}}>Clear selection</button><strong>{selectAllMatching?data.customerCount:selected.length} selected</strong></div>{data.nextCursor && <Link className="bc-button" to={`?${nextPageParams.toString()}`}>Next {AUDIENCE_PAGE_SIZE} customers →</Link>}</div>
+      <div className="bc-table-wrap" style={{marginBottom:20}}><table style={{minWidth:900}}><thead><tr>{["Select","Customer","Email","Phone","Orders","Latest order","WhatsApp consent"].map(x=><th key={x}>{x}</th>)}</tr></thead><tbody>{data.customers.map(c=><tr key={c.id}><td><input type="checkbox" checked={selectAllMatching||selected.includes(c.id)} disabled={selectAllMatching} onChange={e=>{setSelectAllMatching(false);setSelected(old=>e.target.checked?[...new Set([...old,c.id])]:old.filter(id=>id!==c.id))}}/></td><td>{[c.firstName,c.lastName].filter(Boolean).join(" ")||"Unnamed"}</td><td>{c.email||"—"}</td><td>{c.phone||"—"}</td><td>{c.numberOfOrders}</td><td>{c.latestOrder?.orderName||"—"}</td><td><span className={`wa-pill ${c.whatsappOptOutAt ? "wa-badge-danger" : c.whatsappConsentState === "SUBSCRIBED" ? "wa-badge-live" : ""}`}>{c.whatsappOptOutAt ? "Opted out" : c.whatsappConsentState === "SUBSCRIBED" ? "Subscribed" : c.whatsappConsentState === "NEVER_SUBSCRIBED" ? "Not subscribed" : c.whatsappConsentState}</span><div style={{fontSize:12,color:"var(--bc-muted)",marginTop:3}}>{c.whatsappConsentUpdatedAt ? indiaTime(c.whatsappConsentUpdatedAt,true) : "No Shopify consent record"}</div></td></tr>)}</tbody></table></div>
+      <div className="bc-card">
+      <h2 style={{margin:0,fontSize:16}}>Create campaign</h2><div className="bc-filter-grid" style={{gridTemplateColumns:"repeat(auto-fit,minmax(250px,1fr))"}}>
+      <label>Campaign name<input className="bc-input" name="name" value={name} onChange={e=>setName(e.target.value)}/></label>
+      <label>Approved template<select className="bc-input" name="templateId" value={chosenTemplate} onChange={e=>{setChosenTemplate(e.target.value);setVariableMapping({});setCustomMapping({});}}>{data.templates.map(t=><option key={t.id} value={t.id}>{t.name} · {t.language}</option>)}</select></label>
+      <label>Schedule in IST (blank = queue now)<input className="bc-input" type="datetime-local" name="scheduledAt" value={scheduledAt} onChange={e=>setScheduledAt(e.target.value)}/></label>
       {requirements?.header?.format==="IMAGE"&&<div style={{display:"grid",gap:8}}>
         <label>Image header<input name="mediaUrl" value={mediaUrl} onChange={e=>setMediaUrl(e.target.value)} placeholder="Paste a public HTTPS image URL" style={{...inputStyle,marginTop:6}}/></label>
         <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}><button type="button" style={style} onClick={pickShopifyImage} disabled={imagePickerBusy || imageFetcher.state!=="idle"}>{imagePickerBusy || imageFetcher.state!=="idle" ? "Opening Shopify Files…" : "Choose from Shopify Files"}</button><small style={{color:"var(--bc-muted)"}}>Uses your store&apos;s native Files picker</small></div>
@@ -1254,28 +1264,29 @@ export default function CampaignCenter() {
         </div>
       </div>}
       {selectAllMatching&&dirtyFilters&&<p role="alert">Apply the changed filters and select the audience again before saving.</p>}
-      <button className="bc-progress-button" aria-busy={fetcher.state!=="idle"} style={{...style,marginTop:16,background:"var(--bc-primary)",borderColor:"var(--bc-primary)",color:"var(--bc-primary-contrast)"}} disabled={navigation.state!=="idle"||(selectAllMatching&&dirtyFilters)||(!selectAllMatching&&!selected.length)||!template||Boolean(requirements?.unsupported)||fetcher.state!=="idle"}>{fetcher.state!=="idle" ? "Saving campaign…" : "Save / schedule campaign"}</button>
+      <button className="bc-button bc-button-primary bc-progress-button bc-magnetic" onPointerMove={magneticMove} onPointerLeave={resetMotion} aria-busy={fetcher.state!=="idle"} style={{marginTop:12}} disabled={navigation.state!=="idle"||(selectAllMatching&&dirtyFilters)||(!selectAllMatching&&!selected.length)||!template||Boolean(requirements?.unsupported)||fetcher.state!=="idle"}><span>{fetcher.state!=="idle" ? "Saving campaign…" : "Save / schedule campaign"}</span></button>
+      </div>
     </fetcher.Form>
     {controlFetcher.data?.success && <p role="status" style={{color:"var(--bc-success)"}}>{controlFetcher.data.success}</p>}
     {controlFetcher.data?.error && <p role="alert" style={{color:"var(--bc-danger)"}}>{controlFetcher.data.error}</p>}
-    <h2 style={{marginTop:32}}>Campaign management</h2>
-    <p style={{fontSize:12,color:"var(--bc-muted)"}}>Pause stops the worker from claiming more recipients. Delete removes the campaign and its recipient/queue records; actual WhatsApp messages remain in Message Logs and Inbox for an auditable communication history.</p>
-    <div style={{overflowX:"auto"}}><table style={{width:"100%",borderCollapse:"collapse",minWidth:980}}><thead><tr>{["Campaign","Status","Audience","Schedule","Recipient states","Controls"].map(x=><th key={x} style={{padding:10,textAlign:"left",background:"var(--bc-surface-muted)"}}>{x}</th>)}</tr></thead><tbody>{data.campaigns.map(c=><tr key={c.id} style={{borderTop:"1px solid var(--bc-border)",verticalAlign:"top"}}>
-      <td style={{padding:10}}><Link to={"/app/logs?source=campaign&campaignId="+encodeURIComponent(c.id)}>{c.name}</Link><div style={{fontSize:12,color:"var(--bc-muted)"}}>{c.templateName} · {c.templateLanguage}</div></td>
-      <td style={{padding:10}}>{c.status}</td>
-      <td style={{padding:10}}>{c.audienceCount}</td>
-      <td style={{padding:10}}>{c.scheduledAt?indiaTime(c.scheduledAt):"Immediate"}</td>
-      <td style={{padding:10}}><strong>Est. spend {c.spend}</strong>
-        <div>Sent {c.sent} · Delivered {c.delivered} · Read {c.counts.READ??0}</div>
-        <div>Failed {c.counts.FAILED??0} · Queued {c.counts.QUEUED??0} · Review {c.counts.NEEDS_REVIEW??0}</div></td>
-      <td style={{padding:10,minWidth:240}}>
+    <h2 style={{margin:0}}>Campaign management</h2>
+    <p style={{fontSize:12,color:"var(--bc-muted)",margin:0}}>Pause stops the worker from claiming more recipients. Delete removes the campaign and its recipient/queue records; actual WhatsApp messages remain in Message Logs and Inbox for an auditable communication history.</p>
+    <div className="bc-table-wrap"><table style={{minWidth:980}}><thead><tr>{["Campaign","Status","Audience","Schedule","Recipient states","Controls"].map(x=><th key={x}>{x}</th>)}</tr></thead><tbody>{data.campaigns.map(c=><tr key={c.id} style={{verticalAlign:"top"}}>
+      <td><Link to={"/app/logs?source=campaign&campaignId="+encodeURIComponent(c.id)}>{c.name}</Link><div style={{fontSize:12,color:"var(--bc-muted)"}}>{c.templateName} · {c.templateLanguage}</div></td>
+      <td><span className={`wa-pill ${["SENT","COMPLETED"].includes(c.status) ? "wa-badge-live" : c.status === "FAILED" ? "wa-badge-danger" : ["QUEUED","SCHEDULED","PAUSED"].includes(c.status) ? "wa-badge-warn" : ""}`}>{c.status}</span></td>
+      <td>{c.audienceCount}</td>
+      <td>{c.scheduledAt?indiaTime(c.scheduledAt):"Immediate"}</td>
+      <td><strong>Est. spend {c.spend}</strong>
+        <div className="wa-inline-stats"><span>Sent <strong>{c.sent}</strong></span><span>Delivered <strong>{c.delivered}</strong></span><span>Read <strong>{c.counts.READ??0}</strong></span></div>
+        <div className="wa-inline-stats"><span>Failed <strong>{c.counts.FAILED??0}</strong></span><span>Queued <strong>{c.counts.QUEUED??0}</strong></span><span>Review <strong>{c.counts.NEEDS_REVIEW??0}</strong></span></div></td>
+      <td style={{minWidth:240}}>
         <div style={{display:"flex",gap:6,flexWrap:"wrap",marginBottom:8}}>
-          <button type="button" style={style} onClick={()=>reuseCampaign(c)}>Duplicate</button>
-          {data.campaignSendingEnabled && ["DRAFT","QUEUED","SCHEDULED","PAUSED","SENDING"].includes(c.status) && Number(c.counts.QUEUED ?? 0) > 0 && <button type="button" style={{...style,background:"var(--bc-primary)",color:"var(--bc-primary-contrast)",borderColor:"var(--bc-primary)"}} disabled={controlFetcher.state!=="idle"} onClick={()=>setPendingCampaignAction({intent:"send-now",campaignId:c.id,campaignName:c.name,queuedCount:Number(c.counts.QUEUED ?? 0),scheduledAt:c.scheduledAt})}>{c.status==="SENDING"?"Resume queued":"Send now"}</button>}
-          {["QUEUED","SCHEDULED","SENDING"].includes(c.status) && <controlFetcher.Form method="post"><input type="hidden" name="intent" value="pause-campaign"/><input type="hidden" name="campaignId" value={c.id}/><button type="submit" style={style} disabled={controlFetcher.state!=="idle"}>Pause</button></controlFetcher.Form>}
-          {c.status==="PAUSED" && <controlFetcher.Form method="post"><input type="hidden" name="intent" value="resume-campaign"/><input type="hidden" name="campaignId" value={c.id}/><button type="submit" style={style} disabled={controlFetcher.state!=="idle"}>Resume</button></controlFetcher.Form>}
-          {["QUEUED","SCHEDULED","SENDING","PAUSED","PREPARING"].includes(c.status) && <button type="button" style={style} disabled={controlFetcher.state!=="idle"} onClick={()=>setPendingCampaignAction({intent:"cancel-campaign",campaignId:c.id,campaignName:c.name})}>Cancel</button>}
-          <button type="button" style={{...style,color:"var(--bc-danger)",borderColor:"var(--bc-danger-border)"}} disabled={controlFetcher.state!=="idle"} onClick={()=>setPendingCampaignAction({intent:"delete-campaign",campaignId:c.id,campaignName:c.name})}>Delete</button>
+          <button type="button" className="bc-button" onClick={()=>reuseCampaign(c)}>Duplicate</button>
+          {data.campaignSendingEnabled && ["DRAFT","QUEUED","SCHEDULED","PAUSED","SENDING"].includes(c.status) && Number(c.counts.QUEUED ?? 0) > 0 && <button type="button" className="bc-button bc-button-primary" disabled={controlFetcher.state!=="idle"} onClick={()=>setPendingCampaignAction({intent:"send-now",campaignId:c.id,campaignName:c.name,queuedCount:Number(c.counts.QUEUED ?? 0),scheduledAt:c.scheduledAt})}>{c.status==="SENDING"?"Resume queued":"Send now"}</button>}
+          {["QUEUED","SCHEDULED","SENDING"].includes(c.status) && <controlFetcher.Form method="post"><input type="hidden" name="intent" value="pause-campaign"/><input type="hidden" name="campaignId" value={c.id}/><button type="submit" className="bc-button bc-progress-button" aria-busy={controlFetcher.state!=="idle"} disabled={controlFetcher.state!=="idle"}>Pause</button></controlFetcher.Form>}
+          {c.status==="PAUSED" && <controlFetcher.Form method="post"><input type="hidden" name="intent" value="resume-campaign"/><input type="hidden" name="campaignId" value={c.id}/><button type="submit" className="bc-button bc-progress-button" aria-busy={controlFetcher.state!=="idle"} disabled={controlFetcher.state!=="idle"}>Resume</button></controlFetcher.Form>}
+          {["QUEUED","SCHEDULED","SENDING","PAUSED","PREPARING"].includes(c.status) && <button type="button" className="bc-button" disabled={controlFetcher.state!=="idle"} onClick={()=>setPendingCampaignAction({intent:"cancel-campaign",campaignId:c.id,campaignName:c.name})}>Cancel</button>}
+          <button type="button" className="bc-button bc-button-danger" disabled={controlFetcher.state!=="idle"} onClick={()=>setPendingCampaignAction({intent:"delete-campaign",campaignId:c.id,campaignName:c.name})}>Delete</button>
         </div>
         {["QUEUED","SCHEDULED","PAUSED"].includes(c.status) && <details>
           <summary style={{cursor:"pointer",fontSize:12,color:"var(--bc-link)"}}>Edit name / schedule</summary>
@@ -1357,7 +1368,7 @@ export default function CampaignCenter() {
         </section>
       </div>
     )}
-  </div></s-page>;
+  </section></s-page>;
 }
 
 

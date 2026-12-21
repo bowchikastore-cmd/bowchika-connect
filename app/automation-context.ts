@@ -243,11 +243,18 @@ const CONSENT_ATTRIBUTE_KEYS = new Set([
   "order_updates_on_whatsapp",
   "notify_on_whatsapp",
   "checkout_whatsapp_opt_in",
+  "razorpay_whatsapp_opt_in",
+  "razorpay_whatsapp_consent",
+  "rzp_whatsapp_opt_in",
+  "rzp_whatsapp_consent",
+  "whatsapp_transactional_consent",
 ]);
 
 const CONSENT_TIMESTAMP_ATTRIBUTE_KEYS = new Set([
   "whatsapp_order_updates_at",
   "whatsapp_opt_in_at",
+  "razorpay_whatsapp_opt_in_at",
+  "whatsapp_consent_at",
   "consent_timestamp",
 ]);
 
@@ -314,6 +321,18 @@ export function extractOrderPermissionSignal(input: {
   for (const attr of attributes) {
     const rawKey = typeof attr?.key === "string" ? attr.key : typeof attr?.name === "string" ? attr.name : "";
     const normKey = rawKey.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+    if (
+      normKey === "whatsapp_consent_unverified_fallback" ||
+      normKey === "whatsapp_consent_revocation_pending" ||
+      normKey === "whatsapp_consent_sync_failed"
+    ) {
+      return {
+        status: "DENIED",
+        source: "CHECKOUT_ATTRIBUTE",
+        evidence: `attr:${normKey}`,
+        at: revokedTimestamp ?? orderTimestamp,
+      };
+    }
     if (!normKey || !CONSENT_ATTRIBUTE_KEYS.has(normKey)) continue;
     const val = typeof attr?.value === "boolean"
       ? String(attr.value)

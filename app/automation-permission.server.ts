@@ -25,7 +25,7 @@ export async function recordTransactionalPermission(db: Db, input: RecordPermiss
   if (!phoneNumber) return null;
   const grantedAt = input.grantedAt ?? new Date();
 
-  const [existing, suppression] = await Promise.all([
+  const [existing, suppression, customerRevoked] = await Promise.all([
     db.whatsAppTransactionalPermission.findUnique({
       where: { shop_phoneNumber: { shop: input.shop, phoneNumber } },
     }),
@@ -33,6 +33,13 @@ export async function recordTransactionalPermission(db: Db, input: RecordPermiss
       where: { shop_phoneNumber: { shop: input.shop, phoneNumber } },
       select: { lastOptOutAt: true },
     }),
+    input.customerId
+      ? db.whatsAppTransactionalPermission.findFirst({
+          where: { shop: input.shop, customerId: input.customerId, revokedAt: { not: null } },
+          orderBy: { revokedAt: "desc" },
+          select: { revokedAt: true },
+        })
+      : Promise.resolve(null),
   ]);
 
   // Never override a more recent opt-out or revocation with an older grant event.
@@ -40,6 +47,9 @@ export async function recordTransactionalPermission(db: Db, input: RecordPermiss
     return existing;
   }
   if (existing?.revokedAt && existing.revokedAt.getTime() >= grantedAt.getTime()) {
+    return existing;
+  }
+  if (customerRevoked?.revokedAt && customerRevoked.revokedAt.getTime() >= grantedAt.getTime()) {
     return existing;
   }
   if (existing && !existing.revokedAt && existing.grantedAt.getTime() >= grantedAt.getTime()) {
@@ -166,24 +176,54 @@ export async function readTransactionalPermissionState(
   db: Db,
   shop: string,
   phoneNumber: string | null | undefined,
+  customerId?: string | null,
 ): Promise<{
   transactionalPermission: StoredTransactionalPermission | null;
   suppression: { lastOptOutAt: Date } | null;
 }> {
   const normalized = normalizeOrderPhoneCandidate(phoneNumber, "India", "INR");
-  if (!normalized) return { transactionalPermission: null, suppression: null };
-  const [perm, suppression] = await Promise.all([
-    db.whatsAppTransactionalPermission.findUnique({
-      where: { shop_phoneNumber: { shop, phoneNumber: normalized } },
-      select: { grantedAt: true, revokedAt: true, source: true, evidence: true },
-    }),
-    db.whatsAppContactSuppression.findUnique({
-      where: { shop_phoneNumber: { shop, phoneNumber: normalized } },
-      select: { lastOptOutAt: true },
-    }),
+  if (!normalized && !customerId) return { transactionalPermission: null, suppression: null };
+  const [perm, suppression, customerRevoked] = await Promise.all([
+    normalized
+      ? db.whatsAppTransactionalPermission.findUnique({
+          where: { shop_phoneNumber: { shop, phoneNumber: normalized } },
+          select: { grantedAt: true, revokedAt: true, source: true, evidence: true },
+        })
+      : Promise.resolve(null),
+    normalized
+      ? db.whatsAppContactSuppression.findUnique({
+          where: { shop_phoneNumber: { shop, phoneNumber: normalized } },
+          select: { lastOptOutAt: true },
+        })
+      : Promise.resolve(null),
+    customerId
+      ? db.whatsAppTransactionalPermission.findFirst({
+          where: { shop, customerId, revokedAt: { not: null } },
+          orderBy: { revokedAt: "desc" },
+          select: { grantedAt: true, revokedAt: true, source: true, evidence: true },
+        })
+      : Promise.resolve(null),
   ]);
+
+  let transactionalPermission: StoredTransactionalPermission | null = perm;
+  if (customerRevoked?.revokedAt) {
+    if (!transactionalPermission) {
+      transactionalPermission = customerRevoked;
+    } else if (
+      !transactionalPermission.revokedAt ||
+      customerRevoked.revokedAt > transactionalPermission.revokedAt
+    ) {
+      transactionalPermission = {
+        ...transactionalPermission,
+        revokedAt: customerRevoked.revokedAt,
+        source: customerRevoked.source ?? transactionalPermission.source,
+        evidence: customerRevoked.evidence ?? transactionalPermission.evidence,
+      };
+    }
+  }
+
   return {
-    transactionalPermission: perm,
+    transactionalPermission,
     suppression,
   };
 }
@@ -219,16 +259,11 @@ export async function processVerifiedAppProxyConsent(
   }
 
   const rawPhone = typeof input.body.phoneNumber === "string"
-    ? input.body.phoneNumber
+    ? input.body.phoneNumber.trim()
     : typeof input.body.phone === "string"
-      ? input.body.phone
+      ? input.body.phone.trim()
       : "";
   const country = typeof input.body.country === "string" ? input.body.country : "IN";
-  const phoneNumber = normalizeOrderPhoneCandidate(rawPhone, country, "INR");
-  if (!phoneNumber) {
-    return { status: 400, payload: { error: "Invalid customer phone number" } };
-  }
-
   const consent = input.body.consent;
   if (typeof consent !== "boolean") {
     return { status: 400, payload: { error: "Explicit consent boolean is required" } };
@@ -239,7 +274,71 @@ export async function processVerifiedAppProxyConsent(
     return { status: 403, payload: { error: "Customer identifier does not match signed-in Shopify session" } };
   }
 
+  const now = new Date();
+  let effectiveAt = now;
+  if (typeof input.body.revokedAt === "string" && !consent) {
+    const parsedRevoked = new Date(input.body.revokedAt);
+    if (Number.isFinite(parsedRevoked.getTime()) && parsedRevoked.getTime() <= now.getTime() + 60_000) {
+      effectiveAt = parsedRevoked;
+    }
+  }
+
+  const cartToken =
+    typeof input.body.cartToken === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(input.body.cartToken.trim())
+      ? input.body.cartToken.trim()
+      : null;
+
   const verifiedPhones = await deps.lookupCustomerPhones(shop, customerGid);
+
+  // When a signed-in buyer revokes consent without submitting an inline cart phone (e.g. cart drawer
+  // direct checkout link fallback during a /cart/update.js outage), fail closed across all verified
+  // phones for that customer AND record a customer-scoped sentinel in case a new phone is entered at checkout.
+  if (!consent && !rawPhone) {
+    const targets = [...verifiedPhones];
+    const source = "STOREFRONT_CHECKOUT_REVOCATION";
+    const evidence = cartToken
+      ? `proxy:revoked:verified_customer:${cartToken}`
+      : "proxy:revoked:verified_customer";
+    for (const phone of targets) {
+      await revokeTransactionalPermission(deps.db, {
+        shop,
+        phoneNumber: phone,
+        customerId: customerGid,
+        source,
+        evidence,
+        revokedAt: effectiveAt,
+      });
+    }
+    const sentinelPhone = `customer:${customerGid}`;
+    await deps.db.whatsAppTransactionalPermission.upsert({
+      where: { shop_phoneNumber: { shop, phoneNumber: sentinelPhone } },
+      create: {
+        shop,
+        phoneNumber: sentinelPhone,
+        customerId: customerGid,
+        source,
+        evidence,
+        grantedAt: effectiveAt,
+        revokedAt: effectiveAt,
+      },
+      update: {
+        customerId: customerGid,
+        source,
+        evidence,
+        revokedAt: effectiveAt,
+      },
+    });
+    return {
+      status: 200,
+      payload: { ok: true, revokedPhones: targets, customerId: customerGid, granted: false },
+    };
+  }
+
+  const phoneNumber = normalizeOrderPhoneCandidate(rawPhone, country, "INR");
+  if (!phoneNumber) {
+    return { status: 400, payload: { error: "Invalid customer phone number" } };
+  }
+
   if (!verifiedPhones.has(phoneNumber)) {
     return {
       status: 403,
@@ -260,7 +359,7 @@ export async function processVerifiedAppProxyConsent(
       orderId,
       source,
       evidence: `proxy:${source.toLowerCase()}:verified_customer`,
-      grantedAt: new Date(),
+      grantedAt: now,
     });
   } else {
     await revokeTransactionalPermission(deps.db, {
@@ -270,7 +369,7 @@ export async function processVerifiedAppProxyConsent(
       orderId,
       source,
       evidence: "proxy:revoked:verified_customer",
-      revokedAt: new Date(),
+      revokedAt: effectiveAt,
     });
   }
 

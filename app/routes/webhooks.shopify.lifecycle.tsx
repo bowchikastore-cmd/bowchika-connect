@@ -73,12 +73,17 @@ function extractHints(topic: string, payload: unknown): LifecycleEventHints | un
   const shippingName = shipping && typeof shipping.name === "string" ? shipping.name.trim() : "";
   const customerName = [first, last].filter(Boolean).join(" ").trim() || shippingName || null;
   const ordersCount = customer && typeof customer.orders_count === "number" ? customer.orders_count : null;
-  const noteAttributes = Array.isArray(payload.note_attributes)
-    ? payload.note_attributes.filter(isRecord).map((a) => ({
-        name: typeof a.name === "string" ? a.name : typeof a.key === "string" ? a.key : "",
-        value: a.value,
-      }))
-    : [];
+  const parseAttrList = (raw: unknown) =>
+    Array.isArray(raw)
+      ? raw.filter(isRecord).map((a) => ({
+          name: typeof a.name === "string" ? a.name : typeof a.key === "string" ? a.key : "",
+          value: a.value,
+        }))
+      : isRecord(raw)
+        ? Object.entries(raw).map(([name, value]) => ({ name, value }))
+        : [];
+  const noteAttributes = parseAttrList(payload.note_attributes);
+  const customAttributes = parseAttrList(payload.custom_attributes);
   const lineItemProperties = Array.isArray(payload.line_items)
     ? payload.line_items.filter(isRecord).flatMap((item) =>
         Array.isArray(item.properties)
@@ -89,7 +94,7 @@ function extractHints(topic: string, payload: unknown): LifecycleEventHints | un
           : [],
       )
     : [];
-  const mergedAttributes = [...noteAttributes, ...lineItemProperties];
+  const mergedAttributes = [...noteAttributes, ...customAttributes, ...lineItemProperties];
   const tags = typeof payload.tags === "string" || Array.isArray(payload.tags) ? (payload.tags as string | string[]) : null;
   const orderCreatedAt = typeof payload.created_at === "string" ? payload.created_at : null;
   const permissionSignal: OrderPermissionSignal | null =
