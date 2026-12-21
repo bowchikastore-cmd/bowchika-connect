@@ -206,7 +206,6 @@ export async function auditAbandonedCheckouts(db: Db, shop: string) {
     bySourceRaw,
     byStageRaw,
     tokenGroups,
-    openIdentifiableWithPhone,
   ] = await Promise.all([
     db.shopifyAbandonedCheckoutMirror.count({ where: baseActive }),
     db.shopifyAbandonedCheckoutMirror.count({ where: { ...baseActive, isIdentifiable: true } }),
@@ -242,8 +241,36 @@ export async function auditAbandonedCheckouts(db: Db, shop: string) {
       where: { ...baseActive, checkoutToken: { not: null } },
       _count: { _all: true },
     }),
-    db.shopifyAbandonedCheckoutMirror.findMany({
-      where: { ...baseActive, completedAt: null, expiredAt: null, customerPhone: { not: null } },
+  ]);
+
+  let eligibleForWhatsAppRecovery = 0;
+  let suppressedCount = 0;
+  let transactionalOnlyCount = 0;
+  let missingMarketingConsentCount = 0;
+
+  // Keyset-paginated chunked scan across ALL open identifiable checkouts with phone numbers so counts never omit records.
+  type AuditChunkRow = {
+    id: string;
+    customerId: string | null;
+    customerPhone: string | null;
+    customerEmail: string | null;
+    completedAt: Date | null;
+    expiredAt: Date | null;
+    deletedAt: Date | null;
+  };
+  let cursorId: string | null = null;
+  const chunkSize = 500;
+  for (;;) {
+    const chunk: AuditChunkRow[] = await db.shopifyAbandonedCheckoutMirror.findMany({
+      where: {
+        ...baseActive,
+        completedAt: null,
+        expiredAt: null,
+        customerPhone: { not: null },
+        ...(cursorId ? { id: { gt: cursorId } } : {}),
+      },
+      orderBy: [{ id: "asc" }],
+      take: chunkSize,
       select: {
         id: true,
         customerId: true,
@@ -253,61 +280,59 @@ export async function auditAbandonedCheckouts(db: Db, shop: string) {
         expiredAt: true,
         deletedAt: true,
       },
-      take: 2000,
-    }),
-  ]);
-
-  const customerIds = [...new Set(openIdentifiableWithPhone.map((c) => c.customerId).filter((v): v is string => Boolean(v)))];
-  const phones = [...new Set(openIdentifiableWithPhone.map((c) => c.customerPhone).filter((v): v is string => Boolean(v)))];
-  const [customers, suppressions, permissions] = await Promise.all([
-    customerIds.length
-      ? db.shopifyCustomerMirror.findMany({
-          where: { shop, id: { in: customerIds } },
-          select: {
-            id: true,
-            whatsappOptIn: true,
-            whatsappConsentState: true,
-            whatsappConsentUpdatedAt: true,
-            whatsappConsentCollectedFrom: true,
-            whatsappConsentOptInLevel: true,
-            whatsappOptOutAt: true,
-          },
-        })
-      : [],
-    phones.length
-      ? db.whatsAppContactSuppression.findMany({
-          where: { shop, phoneNumber: { in: phones } },
-          select: { phoneNumber: true, reason: true, lastOptOutAt: true },
-        })
-      : [],
-    phones.length
-      ? db.whatsAppTransactionalPermission.findMany({
-          where: { shop, phoneNumber: { in: phones } },
-          select: { phoneNumber: true, scope: true, source: true, evidence: true, grantedAt: true, revokedAt: true },
-        })
-      : [],
-  ]);
-
-  const custById = new Map(customers.map((c) => [c.id, c]));
-  const suppByPhone = new Map(suppressions.map((s) => [s.phoneNumber, s]));
-  const permByPhone = new Map(permissions.map((p) => [p.phoneNumber, p]));
-
-  let eligibleForWhatsAppRecovery = 0;
-  let suppressedCount = 0;
-  let transactionalOnlyCount = 0;
-  let missingMarketingConsentCount = 0;
-
-  for (const row of openIdentifiableWithPhone) {
-    const summary = classifyCheckoutConsent({
-      checkout: row,
-      customer: row.customerId ? custById.get(row.customerId) ?? null : null,
-      suppression: row.customerPhone ? suppByPhone.get(row.customerPhone) ?? null : null,
-      transactionalPermission: row.customerPhone ? permByPhone.get(row.customerPhone) ?? null : null,
     });
-    if (summary.eligibleForWhatsAppRecovery) eligibleForWhatsAppRecovery++;
-    else missingMarketingConsentCount++;
-    if (summary.badge === "REVOKED_OR_OPTED_OUT") suppressedCount++;
-    else if (summary.badge === "TRANSACTIONAL_ONLY") transactionalOnlyCount++;
+    if (!chunk.length) break;
+
+    const customerIds = [...new Set(chunk.map((c) => c.customerId).filter((v): v is string => Boolean(v)))];
+    const phones = [...new Set(chunk.map((c) => c.customerPhone).filter((v): v is string => Boolean(v)))];
+    const [customers, suppressions, permissions] = await Promise.all([
+      customerIds.length
+        ? db.shopifyCustomerMirror.findMany({
+            where: { shop, id: { in: customerIds } },
+            select: {
+              id: true,
+              whatsappOptIn: true,
+              whatsappConsentState: true,
+              whatsappConsentUpdatedAt: true,
+              whatsappConsentCollectedFrom: true,
+              whatsappConsentOptInLevel: true,
+              whatsappOptOutAt: true,
+            },
+          })
+        : [],
+      phones.length
+        ? db.whatsAppContactSuppression.findMany({
+            where: { shop, phoneNumber: { in: phones } },
+            select: { phoneNumber: true, reason: true, lastOptOutAt: true },
+          })
+        : [],
+      phones.length
+        ? db.whatsAppTransactionalPermission.findMany({
+            where: { shop, phoneNumber: { in: phones } },
+            select: { phoneNumber: true, scope: true, source: true, evidence: true, grantedAt: true, revokedAt: true },
+          })
+        : [],
+    ]);
+
+    const custById = new Map(customers.map((c) => [c.id, c]));
+    const suppByPhone = new Map(suppressions.map((s) => [s.phoneNumber, s]));
+    const permByPhone = new Map(permissions.map((p) => [p.phoneNumber, p]));
+
+    for (const row of chunk) {
+      const summary = classifyCheckoutConsent({
+        checkout: row,
+        customer: row.customerId ? custById.get(row.customerId) ?? null : null,
+        suppression: row.customerPhone ? suppByPhone.get(row.customerPhone) ?? null : null,
+        transactionalPermission: row.customerPhone ? permByPhone.get(row.customerPhone) ?? null : null,
+      });
+      if (summary.eligibleForWhatsAppRecovery) eligibleForWhatsAppRecovery++;
+      else missingMarketingConsentCount++;
+      if (summary.badge === "REVOKED_OR_OPTED_OUT") suppressedCount++;
+      else if (summary.badge === "TRANSACTIONAL_ONLY") transactionalOnlyCount++;
+    }
+
+    if (chunk.length < chunkSize) break;
+    cursorId = chunk[chunk.length - 1].id;
   }
 
   const recoveredRevenue =
@@ -537,7 +562,49 @@ function matchesConsentFilter(
   return true;
 }
 
-export async function listAbandonedCheckouts(db: Db, shop: string, filters: CheckoutManagerFilters = {}) {
+async function scanAllConsentFilteredCheckouts(
+  db: Db,
+  shop: string,
+  filters: CheckoutManagerFilters,
+  chunkSize = 250,
+) {
+  const where = buildCheckoutWhere(shop, filters);
+  const orderBy = buildCheckoutOrderBy(filters.sortBy, filters.sortDir);
+  const consentFilter = filters.consent ?? "ALL";
+  const safeChunkSize = Math.max(1, Math.min(500, Math.floor(chunkSize)));
+  const matched: Awaited<ReturnType<typeof enrichCheckoutRows>> = [];
+  let cursorId: string | null = null;
+  let scanned = 0;
+  const hardCeiling = 50_000;
+
+  type MirrorRow = Prisma.ShopifyAbandonedCheckoutMirrorGetPayload<object>;
+  while (scanned < hardCeiling) {
+    const chunk: MirrorRow[] = await db.shopifyAbandonedCheckoutMirror.findMany({
+      where,
+      orderBy,
+      ...(cursorId ? { cursor: { id: cursorId }, skip: 1 } : {}),
+      take: safeChunkSize,
+    });
+    if (!chunk.length) break;
+    scanned += chunk.length;
+    const enriched = await enrichCheckoutRows(db, shop, chunk);
+    for (const item of enriched) {
+      if (matchesConsentFilter(item.consent, consentFilter)) {
+        matched.push(item);
+      }
+    }
+    if (chunk.length < safeChunkSize) break;
+    cursorId = chunk[chunk.length - 1].id;
+  }
+
+  return matched;
+}
+
+export async function listAbandonedCheckouts(
+  db: Db,
+  shop: string,
+  filters: CheckoutManagerFilters & { _scanChunkSize?: number } = {},
+) {
   const page = Math.max(1, Math.floor(filters.page ?? 1));
   const pageSize = Math.min(50, Math.max(1, Math.floor(filters.pageSize ?? 25)));
   const where = buildCheckoutWhere(shop, filters);
@@ -564,22 +631,16 @@ export async function listAbandonedCheckouts(db: Db, shop: string, filters: Chec
     };
   }
 
-  // Bounded batch evaluation when filtering by cross-table consent status.
-  const maxScan = 2000;
-  const candidateRows = await db.shopifyAbandonedCheckoutMirror.findMany({
-    where,
-    orderBy,
-    take: maxScan,
-  });
-  const enriched = await enrichCheckoutRows(db, shop, candidateRows);
-  const filtered = enriched.filter((r) => matchesConsentFilter(r.consent, consentFilter));
-  const start = (page - 1) * pageSize;
+  const filtered = await scanAllConsentFilteredCheckouts(db, shop, filters, filters._scanChunkSize ?? 250);
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const start = (safePage - 1) * pageSize;
   return {
     items: filtered.slice(start, start + pageSize),
     totalFiltered: filtered.length,
-    page,
+    page: safePage,
     pageSize,
-    totalPages: Math.max(1, Math.ceil(filtered.length / pageSize)),
+    totalPages,
   };
 }
 
@@ -707,10 +768,10 @@ export async function getAbandonedCheckoutDetail(db: Db, shop: string, checkoutI
 export async function exportAbandonedCheckoutsCsv(
   db: Db,
   shop: string,
-  filters: CheckoutManagerFilters,
+  filters: CheckoutManagerFilters & { _scanChunkSize?: number },
   visibleColumns?: CheckoutColumnId[],
 ) {
-  const { items } = await listAbandonedCheckouts(db, shop, { ...filters, page: 1, pageSize: 2000 });
+  const items = await scanAllConsentFilteredCheckouts(db, shop, filters, filters._scanChunkSize ?? 250);
   const chosen = new Set<CheckoutColumnId>(
     visibleColumns?.length ? visibleColumns : CHECKOUT_COLUMNS.map((c) => c.id),
   );
@@ -769,15 +830,12 @@ export async function exportAbandonedCheckoutsCsv(
 const CUSTOMER_WHATSAPP_CONSENT_MUTATION = `#graphql
 mutation BowchikaCustomerWhatsAppConsentUpdate($input: CustomerWhatsAppMarketingConsentUpdateInput!) {
   customerWhatsAppMarketingConsentUpdate(input: $input) {
-    customer {
-      id
-      defaultPhoneNumber {
-        phoneNumber
-        whatsAppMarketingConsent {
-          state
-          marketingOptInLevel
-          updatedAt
-        }
+    customerPhoneNumber {
+      phoneNumber
+      whatsAppMarketingConsent {
+        state
+        optInLevel
+        updatedAt
       }
     }
     userErrors {
@@ -790,20 +848,38 @@ mutation BowchikaCustomerWhatsAppConsentUpdate($input: CustomerWhatsAppMarketing
 
 async function syncShopifyMarketingConsent(
   admin: Admin | null | undefined,
-  input: { customerId: string | null; phoneNumber: string; state: "SUBSCRIBED" | "UNSUBSCRIBED" },
-): Promise<{ status: "SYNCED" | "SKIPPED_NO_CUSTOMER" | "SCOPE_REQUIRED" | "ERROR"; error: string | null; state: string | null }> {
+  input: {
+    customerId: string | null;
+    phoneNumber: string;
+    state: "SUBSCRIBED" | "UNSUBSCRIBED";
+    occurredAt: Date;
+  },
+): Promise<{
+  status: "SYNCED" | "SKIPPED_NO_CUSTOMER" | "SCOPE_REQUIRED" | "ERROR";
+  error: string | null;
+  state: string | null;
+  confirmedAt: Date | null;
+  optInLevel: string | null;
+}> {
   if (!admin || !input.customerId) {
-    return { status: "SKIPPED_NO_CUSTOMER", error: "No linked Shopify customer ID or Admin API client.", state: null };
+    return {
+      status: "SKIPPED_NO_CUSTOMER",
+      error: "No linked Shopify customer ID or Admin API client; marketing consent remains unconfirmed.",
+      state: null,
+      confirmedAt: null,
+      optInLevel: null,
+    };
   }
   try {
+    const optInLevel = input.state === "SUBSCRIBED" ? "CONFIRMED_OPT_IN" : "UNKNOWN";
     const response = await admin.graphql(CUSTOMER_WHATSAPP_CONSENT_MUTATION, {
       variables: {
         input: {
           customerId: input.customerId,
-          phoneNumber: input.phoneNumber,
           whatsAppMarketingConsent: {
-            marketingState: input.state,
-            marketingOptInLevel: "CONFIRMED_OPT_IN",
+            state: input.state,
+            optInLevel,
+            updatedAt: input.occurredAt.toISOString(),
           },
         },
       },
@@ -813,10 +889,12 @@ async function syncShopifyMarketingConsent(
       errors?: Array<{ message?: string; extensions?: { code?: string } }>;
       data?: {
         customerWhatsAppMarketingConsentUpdate?: {
-          customer?: {
-            id?: string;
-            defaultPhoneNumber?: {
-              whatsAppMarketingConsent?: { state?: string } | null;
+          customerPhoneNumber?: {
+            phoneNumber?: string | null;
+            whatsAppMarketingConsent?: {
+              state?: string | null;
+              optInLevel?: string | null;
+              updatedAt?: string | null;
             } | null;
           } | null;
           userErrors?: Array<{ message?: string; code?: string }>;
@@ -824,12 +902,16 @@ async function syncShopifyMarketingConsent(
       };
     };
 
-    const accessDenied = body.errors?.some((e) => e.extensions?.code === "ACCESS_DENIED" || /access denied/i.test(e.message ?? ""));
+    const accessDenied = body.errors?.some(
+      (e) => e.extensions?.code === "ACCESS_DENIED" || /access denied/i.test(e.message ?? ""),
+    );
     if (accessDenied) {
       return {
         status: "SCOPE_REQUIRED",
         error: "Shopify denied customerWhatsAppMarketingConsentUpdate (write_customers scope required).",
         state: null,
+        confirmedAt: null,
+        optInLevel: null,
       };
     }
     const payload = body.data?.customerWhatsAppMarketingConsentUpdate;
@@ -838,6 +920,8 @@ async function syncShopifyMarketingConsent(
         status: "ERROR",
         error: body.errors?.[0]?.message ?? "Shopify WhatsApp marketing consent update failed.",
         state: null,
+        confirmedAt: null,
+        optInLevel: null,
       };
     }
     if (payload.userErrors?.length) {
@@ -845,16 +929,129 @@ async function syncShopifyMarketingConsent(
         status: "ERROR",
         error: payload.userErrors.map((e) => e.message).filter(Boolean).join("; ") || "Shopify rejected consent update.",
         state: null,
+        confirmedAt: null,
+        optInLevel: null,
       };
     }
-    const resultingState = payload.customer?.defaultPhoneNumber?.whatsAppMarketingConsent?.state ?? input.state;
-    return { status: "SYNCED", error: null, state: resultingState };
+    const returnedPhoneProfile = payload.customerPhoneNumber;
+    const returnedPhone = returnedPhoneProfile?.phoneNumber
+      ? normalizeE164Phone(returnedPhoneProfile.phoneNumber)
+      : null;
+    const returnedConsent = returnedPhoneProfile?.whatsAppMarketingConsent;
+    const resultingState = returnedConsent?.state ?? null;
+
+    if (!returnedPhoneProfile || !returnedPhone || returnedPhone !== input.phoneNumber) {
+      return {
+        status: "ERROR",
+        error: returnedPhone
+          ? "Shopify customerPhoneNumber did not match the checkout phone number; failed closed."
+          : "Shopify did not return a confirmed customerPhoneNumber profile; failed closed.",
+        state: null,
+        confirmedAt: null,
+        optInLevel: null,
+      };
+    }
+    if (resultingState !== input.state) {
+      return {
+        status: "ERROR",
+        error: `Shopify returned unexpected WhatsApp consent state (${resultingState ?? "null"}) instead of ${input.state}.`,
+        state: resultingState,
+        confirmedAt: null,
+        optInLevel: returnedConsent?.optInLevel ?? null,
+      };
+    }
+    const parsedUpdatedAt = returnedConsent?.updatedAt ? new Date(returnedConsent.updatedAt) : null;
+    const confirmedAt =
+      parsedUpdatedAt && Number.isFinite(parsedUpdatedAt.getTime()) ? parsedUpdatedAt : input.occurredAt;
+    return {
+      status: "SYNCED",
+      error: null,
+      state: resultingState,
+      confirmedAt,
+      optInLevel: returnedConsent?.optInLevel ?? optInLevel,
+    };
   } catch (err) {
     return {
       status: "ERROR",
       error: err instanceof Error ? err.message.slice(0, 400) : "Shopify consent sync request failed.",
       state: null,
+      confirmedAt: null,
+      optInLevel: null,
     };
+  }
+}
+
+async function resolveVerifiedConsentTarget(
+  db: Db,
+  input: {
+    shop: string;
+    phoneNumber: string;
+    customerId?: string | null;
+    checkoutId?: string | null;
+  },
+): Promise<{ phoneNumber: string; customerId: string | null; checkoutId: string | null }> {
+  const normalizedPhone = normalizeE164Phone(input.phoneNumber);
+  if (!normalizedPhone) throw new Error("Valid customer phone number is required.");
+
+  let verifiedCustomerId = input.customerId?.trim() || null;
+  let verifiedCheckoutId = input.checkoutId?.trim() || null;
+
+  if (verifiedCheckoutId) {
+    const checkout = await db.shopifyAbandonedCheckoutMirror.findFirst({
+      where: { shop: input.shop, id: verifiedCheckoutId, deletedAt: null },
+      select: {
+        id: true,
+        customerId: true,
+        customerPhone: true,
+        shippingPhone: true,
+        billingPhone: true,
+      },
+    });
+    if (!checkout) {
+      throw new Error("Referenced checkout record does not exist or has been deleted.");
+    }
+    const checkoutPhones = [checkout.customerPhone, checkout.shippingPhone, checkout.billingPhone]
+      .filter((v): v is string => Boolean(v));
+    if (!checkoutPhones.includes(normalizedPhone)) {
+      throw new Error("Phone number does not match the verified checkout record.");
+    }
+    if (verifiedCustomerId && checkout.customerId && verifiedCustomerId !== checkout.customerId) {
+      throw new Error("Customer ID does not match the verified checkout record.");
+    }
+    verifiedCustomerId = checkout.customerId ?? verifiedCustomerId;
+    verifiedCheckoutId = checkout.id;
+  }
+
+  if (verifiedCustomerId) {
+    const customer = await db.shopifyCustomerMirror.findUnique({
+      where: { shop_id: { shop: input.shop, id: verifiedCustomerId } },
+      select: { id: true, phone: true },
+    });
+    if (!customer) {
+      throw new Error("Referenced Shopify customer record was not found.");
+    }
+    const custPhone = customer.phone ? normalizeE164Phone(customer.phone) : null;
+    if (custPhone && custPhone !== normalizedPhone) {
+      throw new Error("Customer phone number on file does not match the submitted phone number.");
+    }
+  }
+
+  return {
+    phoneNumber: normalizedPhone,
+    customerId: verifiedCustomerId,
+    checkoutId: verifiedCheckoutId,
+  };
+}
+
+function assertValidConsentTimestamp(occurredAt: Date, now = new Date()) {
+  if (!Number.isFinite(occurredAt.getTime())) {
+    throw new Error("Valid consent timestamp is required.");
+  }
+  if (occurredAt.getTime() > now.getTime() + 5 * 60_000) {
+    throw new Error("Consent timestamp cannot be in the future.");
+  }
+  if (occurredAt.getTime() < now.getTime() - 365 * 86_400_000) {
+    throw new Error("Consent timestamp is older than the 365-day verification window.");
   }
 }
 
@@ -877,111 +1074,242 @@ export async function recordVerifiedCheckoutConsent(db: PrismaClient, input: Rec
   if (!input.recipientConfirmed) {
     throw new Error("Explicit recipient confirmation is required before recording consent.");
   }
-  const phoneNumber = normalizeE164Phone(input.phoneNumber);
-  if (!phoneNumber) throw new Error("Valid customer phone number is required.");
+  if (input.scope !== "ORDER_UPDATES" && input.scope !== "MARKETING_RECOVERY") {
+    throw new Error("Record transactional (ORDER_UPDATES) and marketing (MARKETING_RECOVERY) consents separately.");
+  }
   const staffIdentity = input.staffIdentity.trim().slice(0, 120);
   const source = input.source.trim().slice(0, 80);
   const evidence = input.evidence.trim().slice(0, 240);
-  if (!staffIdentity) throw new Error("Staff identity is required to audit verified consent.");
+  if (!staffIdentity) throw new Error("Authenticated staff identity is required to audit verified consent.");
   if (!source) throw new Error("Consent source is required.");
   if (!evidence) throw new Error("Consent evidence reference is required.");
-  const occurredAt = input.occurredAt ?? new Date();
+  const now = new Date();
+  const occurredAt = input.occurredAt ?? now;
+  assertValidConsentTimestamp(occurredAt, now);
 
-  const [suppression, existingPerm] = await Promise.all([
-    db.whatsAppContactSuppression.findUnique({ where: { shop_phoneNumber: { shop: input.shop, phoneNumber } } }),
-    db.whatsAppTransactionalPermission.findUnique({ where: { shop_phoneNumber: { shop: input.shop, phoneNumber } } }),
+  const target = await resolveVerifiedConsentTarget(db, {
+    shop: input.shop,
+    phoneNumber: input.phoneNumber,
+    customerId: input.customerId,
+    checkoutId: input.checkoutId,
+  });
+
+  const [preSuppression, prePerm, preCustomer, latestAudit] = await Promise.all([
+    db.whatsAppContactSuppression.findUnique({
+      where: { shop_phoneNumber: { shop: input.shop, phoneNumber: target.phoneNumber } },
+    }),
+    db.whatsAppTransactionalPermission.findUnique({
+      where: { shop_phoneNumber: { shop: input.shop, phoneNumber: target.phoneNumber } },
+    }),
+    target.customerId
+      ? db.shopifyCustomerMirror.findUnique({
+          where: { shop_id: { shop: input.shop, id: target.customerId } },
+          select: { whatsappOptOutAt: true },
+        })
+      : null,
+    db.whatsAppConsentAuditEvent.findFirst({
+      where: { shop: input.shop, phoneNumber: target.phoneNumber, scope: { in: [input.scope, "ALL"] } },
+      orderBy: [{ occurredAt: "desc" }],
+      select: { occurredAt: true, action: true },
+    }),
   ]);
 
-  if (suppression && suppression.lastOptOutAt.getTime() >= occurredAt.getTime()) {
+  if (preSuppression && preSuppression.lastOptOutAt.getTime() >= occurredAt.getTime()) {
     throw new Error("Cannot record older consent over a newer customer STOP/opt-out suppression.");
   }
-  if (existingPerm?.revokedAt && existingPerm.revokedAt.getTime() >= occurredAt.getTime()) {
+  if (prePerm?.revokedAt && prePerm.revokedAt.getTime() >= occurredAt.getTime()) {
     throw new Error("Cannot record older consent over a newer consent revocation.");
+  }
+  if (preCustomer?.whatsappOptOutAt && preCustomer.whatsappOptOutAt.getTime() >= occurredAt.getTime()) {
+    throw new Error("Cannot record older consent over a newer Shopify WhatsApp opt-out.");
+  }
+  if (latestAudit && latestAudit.occurredAt.getTime() >= occurredAt.getTime()) {
+    throw new Error("Stale consent timestamp: a newer consent or revocation event is already recorded.");
   }
 
   let shopifySyncStatus: "SYNCED" | "SKIPPED_NO_CUSTOMER" | "SCOPE_REQUIRED" | "ERROR" | "NOT_APPLICABLE" = "NOT_APPLICABLE";
   let shopifySyncError: string | null = null;
+  let confirmedAt = occurredAt;
+  let optInLevel = "CONFIRMED_OPT_IN";
 
-  if (input.scope === "MARKETING_RECOVERY" || input.scope === "ALL") {
+  if (input.scope === "MARKETING_RECOVERY") {
     const syncRes = await syncShopifyMarketingConsent(input.admin, {
-      customerId: input.customerId ?? null,
-      phoneNumber,
+      customerId: target.customerId,
+      phoneNumber: target.phoneNumber,
       state: "SUBSCRIBED",
+      occurredAt,
     });
     shopifySyncStatus = syncRes.status;
     shopifySyncError = syncRes.error;
+    if (syncRes.confirmedAt) confirmedAt = syncRes.confirmedAt;
+    if (syncRes.optInLevel) optInLevel = syncRes.optInLevel;
   }
 
-  return db.$transaction(async (tx) => {
-    // Only clear an older suppression if Shopify marketing sync confirmed SUBSCRIBED OR scope is transactional-only after opt-out time.
-    if (suppression && suppression.lastOptOutAt.getTime() < occurredAt.getTime()) {
-      const allowedClear =
-        input.scope === "ORDER_UPDATES" || shopifySyncStatus === "SYNCED";
-      if (allowedClear) {
+  return db.$transaction(
+    async (tx) => {
+      // Re-verify inside Serializable transaction to guard against concurrent opt-outs/revocations mid-flight.
+      const [suppression, existingPerm, currentCustomer, currentAudit] = await Promise.all([
+        tx.whatsAppContactSuppression.findUnique({
+          where: { shop_phoneNumber: { shop: input.shop, phoneNumber: target.phoneNumber } },
+        }),
+        tx.whatsAppTransactionalPermission.findUnique({
+          where: { shop_phoneNumber: { shop: input.shop, phoneNumber: target.phoneNumber } },
+        }),
+        target.customerId
+          ? tx.shopifyCustomerMirror.findUnique({
+              where: { shop_id: { shop: input.shop, id: target.customerId } },
+              select: { whatsappOptOutAt: true },
+            })
+          : null,
+        tx.whatsAppConsentAuditEvent.findFirst({
+          where: { shop: input.shop, phoneNumber: target.phoneNumber, scope: { in: [input.scope, "ALL"] } },
+          orderBy: [{ occurredAt: "desc" }],
+          select: { occurredAt: true },
+        }),
+      ]);
+
+      if (suppression && suppression.lastOptOutAt.getTime() >= occurredAt.getTime()) {
+        throw new Error("Cannot record older consent over a newer customer STOP/opt-out suppression.");
+      }
+      if (existingPerm?.revokedAt && existingPerm.revokedAt.getTime() >= occurredAt.getTime()) {
+        throw new Error("Cannot record older consent over a newer consent revocation.");
+      }
+      if (currentCustomer?.whatsappOptOutAt && currentCustomer.whatsappOptOutAt.getTime() >= occurredAt.getTime()) {
+        throw new Error("Cannot record older consent over a newer Shopify WhatsApp opt-out.");
+      }
+      if (currentAudit && currentAudit.occurredAt.getTime() >= occurredAt.getTime()) {
+        throw new Error("Concurrent consent change detected; refresh and verify the latest state.");
+      }
+
+      if (input.scope === "ORDER_UPDATES") {
+        // NEVER clear global STOP/opt-out suppression based only on transactional consent!
+        await recordTransactionalPermission(tx, {
+          shop: input.shop,
+          phoneNumber: target.phoneNumber,
+          customerId: target.customerId,
+          orderId: input.orderId ?? null,
+          source,
+          evidence: `${staffIdentity}: ${evidence}`.slice(0, 120),
+          grantedAt: occurredAt,
+        });
+
+        const audit = await tx.whatsAppConsentAuditEvent.create({
+          data: {
+            shop: input.shop,
+            phoneNumber: target.phoneNumber,
+            customerId: target.customerId,
+            checkoutId: target.checkoutId,
+            orderId: input.orderId ?? null,
+            scope: "ORDER_UPDATES",
+            action: "GRANTED",
+            source,
+            staffIdentity,
+            evidence,
+            shopifySyncStatus: "NOT_APPLICABLE",
+            shopifySyncError: null,
+            occurredAt,
+          },
+        });
+        if (target.checkoutId) {
+          await tx.shopifyCheckoutHistoryEvent.create({
+            data: {
+              shop: input.shop,
+              checkoutId: target.checkoutId,
+              eventType: "CONSENT_UPDATED",
+              source,
+              payloadSummary: JSON.stringify({ action: "GRANTED", scope: "ORDER_UPDATES", staffIdentity }),
+              occurredAt,
+            },
+          });
+        }
+        return { granted: true, audit, shopifySyncStatus: "NOT_APPLICABLE" as const, shopifySyncError: null };
+      }
+
+      // Marketing recovery consent fails closed unless Shopify confirmed SUBSCRIBED for matching customerPhoneNumber.
+      if (shopifySyncStatus !== "SYNCED" || !target.customerId) {
+        const audit = await tx.whatsAppConsentAuditEvent.create({
+          data: {
+            shop: input.shop,
+            phoneNumber: target.phoneNumber,
+            customerId: target.customerId,
+            checkoutId: target.checkoutId,
+            orderId: input.orderId ?? null,
+            scope: "MARKETING_RECOVERY",
+            action: "SHOPIFY_SYNC_FAILED",
+            source,
+            staffIdentity,
+            evidence,
+            shopifySyncStatus,
+            shopifySyncError,
+            occurredAt,
+          },
+        });
+        if (target.checkoutId) {
+          await tx.shopifyCheckoutHistoryEvent.create({
+            data: {
+              shop: input.shop,
+              checkoutId: target.checkoutId,
+              eventType: "CONSENT_UPDATED",
+              source,
+              payloadSummary: JSON.stringify({ action: "SHOPIFY_SYNC_FAILED", scope: "MARKETING_RECOVERY", shopifySyncStatus, staffIdentity }),
+              occurredAt,
+            },
+          });
+        }
+        return { granted: false, audit, shopifySyncStatus, shopifySyncError };
+      }
+
+      // Only clear an older STOP suppression after Shopify confirmed verified MARKETING opt-in with strictly newer timestamp.
+      if (suppression && suppression.lastOptOutAt.getTime() < confirmedAt.getTime()) {
         await tx.whatsAppContactSuppression.deleteMany({
-          where: { shop: input.shop, phoneNumber, lastOptOutAt: { lt: occurredAt } },
+          where: { shop: input.shop, phoneNumber: target.phoneNumber, lastOptOutAt: { lt: confirmedAt } },
         });
       }
-    }
 
-    if (input.scope === "ORDER_UPDATES" || input.scope === "ALL") {
-      await recordTransactionalPermission(tx, {
-        shop: input.shop,
-        phoneNumber,
-        customerId: input.customerId ?? null,
-        orderId: input.orderId ?? null,
-        source,
-        evidence: `${staffIdentity}: ${evidence}`.slice(0, 120),
-        grantedAt: occurredAt,
-      });
-    }
-
-    if ((input.scope === "MARKETING_RECOVERY" || input.scope === "ALL") && shopifySyncStatus === "SYNCED" && input.customerId) {
       await tx.shopifyCustomerMirror.updateMany({
-        where: { shop: input.shop, id: input.customerId },
+        where: { shop: input.shop, id: target.customerId },
         data: {
           whatsappOptIn: true,
           whatsappConsentState: "SUBSCRIBED",
-          whatsappConsentUpdatedAt: occurredAt,
+          whatsappConsentUpdatedAt: confirmedAt,
           whatsappConsentCollectedFrom: source,
-          whatsappConsentOptInLevel: "CONFIRMED_OPT_IN",
+          whatsappConsentOptInLevel: optInLevel,
         },
       });
-    }
 
-    const audit = await tx.whatsAppConsentAuditEvent.create({
-      data: {
-        shop: input.shop,
-        phoneNumber,
-        customerId: input.customerId ?? null,
-        checkoutId: input.checkoutId ?? null,
-        orderId: input.orderId ?? null,
-        scope: input.scope,
-        action: shopifySyncStatus === "ERROR" || shopifySyncStatus === "SCOPE_REQUIRED" ? "SHOPIFY_SYNC_FAILED" : "GRANTED",
-        source,
-        staffIdentity,
-        evidence,
-        shopifySyncStatus,
-        shopifySyncError,
-        occurredAt,
-      },
-    });
-
-    if (input.checkoutId) {
-      await tx.shopifyCheckoutHistoryEvent.create({
+      const audit = await tx.whatsAppConsentAuditEvent.create({
         data: {
           shop: input.shop,
-          checkoutId: input.checkoutId,
-          eventType: "CONSENT_UPDATED",
+          phoneNumber: target.phoneNumber,
+          customerId: target.customerId,
+          checkoutId: target.checkoutId,
+          orderId: input.orderId ?? null,
+          scope: "MARKETING_RECOVERY",
+          action: "GRANTED",
           source,
-          payloadSummary: JSON.stringify({ action: "GRANTED", scope: input.scope, shopifySyncStatus, staffIdentity }),
-          occurredAt,
+          staffIdentity,
+          evidence,
+          shopifySyncStatus: "SYNCED",
+          shopifySyncError: null,
+          occurredAt: confirmedAt,
         },
       });
-    }
-
-    return { audit, shopifySyncStatus, shopifySyncError };
-  });
+      if (target.checkoutId) {
+        await tx.shopifyCheckoutHistoryEvent.create({
+          data: {
+            shop: input.shop,
+            checkoutId: target.checkoutId,
+            eventType: "CONSENT_UPDATED",
+            source,
+            payloadSummary: JSON.stringify({ action: "GRANTED", scope: "MARKETING_RECOVERY", shopifySyncStatus: "SYNCED", staffIdentity }),
+            occurredAt: confirmedAt,
+          },
+        });
+      }
+      return { granted: true, audit, shopifySyncStatus: "SYNCED" as const, shopifySyncError: null };
+    },
+    { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+  );
 }
 
 export type RevokeConsentInput = {
@@ -999,131 +1327,144 @@ export type RevokeConsentInput = {
 };
 
 export async function revokeCheckoutConsent(db: PrismaClient, input: RevokeConsentInput) {
-  const phoneNumber = normalizeE164Phone(input.phoneNumber);
-  if (!phoneNumber) throw new Error("Valid customer phone number is required.");
   const staffIdentity = input.staffIdentity.trim().slice(0, 120);
   const source = input.source.trim().slice(0, 80) || "MERCHANT_REVOCATION";
   const evidence = input.evidence.trim().slice(0, 240);
-  if (!staffIdentity) throw new Error("Staff identity is required to audit consent revocation.");
+  if (!staffIdentity) throw new Error("Authenticated staff identity is required to audit consent revocation.");
   if (!evidence) throw new Error("Revocation reason or evidence reference is required.");
-  const occurredAt = input.occurredAt ?? new Date();
+  const now = new Date();
+  const occurredAt = input.occurredAt ?? now;
+  assertValidConsentTimestamp(occurredAt, now);
+
+  const target = await resolveVerifiedConsentTarget(db, {
+    shop: input.shop,
+    phoneNumber: input.phoneNumber,
+    customerId: input.customerId,
+    checkoutId: input.checkoutId,
+  });
 
   let shopifySyncStatus: "SYNCED" | "SKIPPED_NO_CUSTOMER" | "SCOPE_REQUIRED" | "ERROR" | "NOT_APPLICABLE" = "NOT_APPLICABLE";
   let shopifySyncError: string | null = null;
   if (input.scope === "MARKETING_RECOVERY" || input.scope === "ALL") {
     const syncRes = await syncShopifyMarketingConsent(input.admin, {
-      customerId: input.customerId ?? null,
-      phoneNumber,
+      customerId: target.customerId,
+      phoneNumber: target.phoneNumber,
       state: "UNSUBSCRIBED",
+      occurredAt,
     });
     shopifySyncStatus = syncRes.status;
     shopifySyncError = syncRes.error;
   }
 
-  return db.$transaction(async (tx) => {
-    if (input.scope === "ORDER_UPDATES" || input.scope === "ALL") {
-      await revokeTransactionalPermission(tx, {
-        shop: input.shop,
-        phoneNumber,
-        customerId: input.customerId ?? null,
-        orderId: input.orderId ?? null,
-        source,
-        evidence: `${staffIdentity}: ${evidence}`.slice(0, 120),
-        revokedAt: occurredAt,
-      });
-    }
-
-    let cancelledJobs = 0;
-    if (input.scope === "MARKETING_RECOVERY" || input.scope === "ALL") {
-      const existingSuppression = await tx.whatsAppContactSuppression.findUnique({
-        where: { shop_phoneNumber: { shop: input.shop, phoneNumber } },
-        select: { lastOptOutAt: true },
-      });
-      if (!existingSuppression || existingSuppression.lastOptOutAt.getTime() < occurredAt.getTime()) {
-        await tx.whatsAppContactSuppression.upsert({
-          where: { shop_phoneNumber: { shop: input.shop, phoneNumber } },
-          create: {
-            shop: input.shop,
-            phoneNumber,
-            reason: "MERCHANT_REVOKE",
-            lastOptOutAt: occurredAt,
-          },
-          update: {
-            reason: "MERCHANT_REVOKE",
-            lastOptOutAt: occurredAt,
-          },
-        });
-      }
-
-      if (input.customerId) {
-        await tx.shopifyCustomerMirror.updateMany({
-          where: { shop: input.shop, id: input.customerId },
-          data: {
-            whatsappOptIn: false,
-            whatsappConsentState: "UNSUBSCRIBED",
-            whatsappOptOutAt: occurredAt,
-          },
-        });
-      }
-
-      await tx.whatsAppCampaignRecipient.updateMany({
-        where: { shop: input.shop, phoneNumber, status: "QUEUED" },
-        data: { status: "SKIPPED", error: "Consent revoked." },
-      });
-
-      const jobCancel = await tx.automationTestJob.updateMany({
-        where: {
+  return db.$transaction(
+    async (tx) => {
+      if (input.scope === "ORDER_UPDATES" || input.scope === "ALL") {
+        await revokeTransactionalPermission(tx, {
           shop: input.shop,
-          status: "QUEUED",
-          OR: [
-            { recipientPhone: phoneNumber },
-            ...(input.customerId ? [{ customerId: input.customerId }] : []),
-            ...(input.checkoutId ? [{ checkoutId: input.checkoutId }] : []),
-          ],
-          ...(input.scope === "MARKETING_RECOVERY" ? { trigger: { in: ["ABANDONED_CHECKOUT", "REPEAT_PURCHASE", "WIN_BACK", "VIP_APPRECIATION"] } } : {}),
-        },
-        data: {
-          status: "CANCELLED",
-          reason: "Consent revoked",
-          finishedAt: occurredAt,
-        },
-      });
-      cancelledJobs = jobCancel.count;
-    }
-
-    const audit = await tx.whatsAppConsentAuditEvent.create({
-      data: {
-        shop: input.shop,
-        phoneNumber,
-        customerId: input.customerId ?? null,
-        checkoutId: input.checkoutId ?? null,
-        orderId: input.orderId ?? null,
-        scope: input.scope,
-        action: "REVOKED",
-        source,
-        staffIdentity,
-        evidence,
-        shopifySyncStatus,
-        shopifySyncError,
-        occurredAt,
-      },
-    });
-
-    if (input.checkoutId) {
-      await tx.shopifyCheckoutHistoryEvent.create({
-        data: {
-          shop: input.shop,
-          checkoutId: input.checkoutId,
-          eventType: cancelledJobs > 0 ? "REMINDER_CANCELLED" : "CONSENT_UPDATED",
+          phoneNumber: target.phoneNumber,
+          customerId: target.customerId,
+          orderId: input.orderId ?? null,
           source,
-          payloadSummary: JSON.stringify({ action: "REVOKED", scope: input.scope, cancelledJobs, shopifySyncStatus }),
+          evidence: `${staffIdentity}: ${evidence}`.slice(0, 120),
+          revokedAt: occurredAt,
+        });
+      }
+
+      let cancelledJobs = 0;
+      if (input.scope === "MARKETING_RECOVERY" || input.scope === "ALL") {
+        const existingSuppression = await tx.whatsAppContactSuppression.findUnique({
+          where: { shop_phoneNumber: { shop: input.shop, phoneNumber: target.phoneNumber } },
+          select: { lastOptOutAt: true },
+        });
+        if (!existingSuppression || existingSuppression.lastOptOutAt.getTime() < occurredAt.getTime()) {
+          await tx.whatsAppContactSuppression.upsert({
+            where: { shop_phoneNumber: { shop: input.shop, phoneNumber: target.phoneNumber } },
+            create: {
+              shop: input.shop,
+              phoneNumber: target.phoneNumber,
+              reason: "MERCHANT_REVOKE",
+              lastOptOutAt: occurredAt,
+            },
+            update: {
+              reason: "MERCHANT_REVOKE",
+              lastOptOutAt: occurredAt,
+            },
+          });
+        }
+
+        if (target.customerId) {
+          await tx.shopifyCustomerMirror.updateMany({
+            where: { shop: input.shop, id: target.customerId },
+            data: {
+              whatsappOptIn: false,
+              whatsappConsentState: "UNSUBSCRIBED",
+              whatsappOptOutAt: occurredAt,
+            },
+          });
+        }
+
+        await tx.whatsAppCampaignRecipient.updateMany({
+          where: { shop: input.shop, phoneNumber: target.phoneNumber, status: "QUEUED" },
+          data: { status: "SKIPPED", error: "Consent revoked." },
+        });
+
+        const jobCancel = await tx.automationTestJob.updateMany({
+          where: {
+            shop: input.shop,
+            status: "QUEUED",
+            OR: [
+              { recipientPhone: target.phoneNumber },
+              ...(target.customerId ? [{ customerId: target.customerId }] : []),
+              ...(target.checkoutId ? [{ checkoutId: target.checkoutId }] : []),
+            ],
+            ...(input.scope === "MARKETING_RECOVERY"
+              ? { trigger: { in: ["ABANDONED_CHECKOUT", "REPEAT_PURCHASE", "WIN_BACK", "VIP_APPRECIATION"] } }
+              : {}),
+          },
+          data: {
+            status: "CANCELLED",
+            reason: "Consent revoked",
+            finishedAt: occurredAt,
+          },
+        });
+        cancelledJobs = jobCancel.count;
+      }
+
+      const audit = await tx.whatsAppConsentAuditEvent.create({
+        data: {
+          shop: input.shop,
+          phoneNumber: target.phoneNumber,
+          customerId: target.customerId,
+          checkoutId: target.checkoutId,
+          orderId: input.orderId ?? null,
+          scope: input.scope,
+          action: "REVOKED",
+          source,
+          staffIdentity,
+          evidence,
+          shopifySyncStatus,
+          shopifySyncError,
           occurredAt,
         },
       });
-    }
 
-    return { audit, cancelledJobs, shopifySyncStatus, shopifySyncError };
-  });
+      if (target.checkoutId) {
+        await tx.shopifyCheckoutHistoryEvent.create({
+          data: {
+            shop: input.shop,
+            checkoutId: target.checkoutId,
+            eventType: cancelledJobs > 0 ? "REMINDER_CANCELLED" : "CONSENT_UPDATED",
+            source,
+            payloadSummary: JSON.stringify({ action: "REVOKED", scope: input.scope, cancelledJobs, shopifySyncStatus }),
+            occurredAt,
+          },
+        });
+      }
+
+      return { audit, cancelledJobs, shopifySyncStatus, shopifySyncError };
+    },
+    { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+  );
 }
 
 export async function saveCheckoutRetentionSettings(
@@ -1131,23 +1472,40 @@ export async function saveCheckoutRetentionSettings(
   shop: string,
   input: { abandonedCheckoutRetentionDays: number; anonymousSessionRetentionDays: number },
 ) {
-  const abandonedCheckoutRetentionDays = Math.min(730, Math.max(7, Math.floor(input.abandonedCheckoutRetentionDays)));
-  const anonymousSessionRetentionDays = Math.min(365, Math.max(1, Math.floor(input.anonymousSessionRetentionDays)));
+  if (!Number.isFinite(input.abandonedCheckoutRetentionDays) || !Number.isFinite(input.anonymousSessionRetentionDays)) {
+    throw new Error("Retention days must be valid integers.");
+  }
+  const checkoutDays = Math.floor(input.abandonedCheckoutRetentionDays);
+  const anonDays = Math.floor(input.anonymousSessionRetentionDays);
+  if (checkoutDays < 7 || checkoutDays > 730) {
+    throw new Error("Identifiable checkout retention must be between 7 and 730 days.");
+  }
+  if (anonDays < 1 || anonDays > 365) {
+    throw new Error("Anonymous session retention must be between 1 and 365 days.");
+  }
+  if (anonDays > checkoutDays) {
+    throw new Error("Anonymous session retention cannot exceed identifiable checkout retention.");
+  }
   return db.whatsAppDeliverySettings.upsert({
     where: { shop },
     create: {
       shop,
-      abandonedCheckoutRetentionDays,
-      anonymousSessionRetentionDays,
+      abandonedCheckoutRetentionDays: checkoutDays,
+      anonymousSessionRetentionDays: anonDays,
     },
     update: {
-      abandonedCheckoutRetentionDays,
-      anonymousSessionRetentionDays,
+      abandonedCheckoutRetentionDays: checkoutDays,
+      anonymousSessionRetentionDays: anonDays,
     },
   });
 }
 
-export async function runCheckoutRetentionSweep(db: PrismaClient, shop: string, now = new Date()) {
+export async function runCheckoutRetentionSweep(
+  db: PrismaClient,
+  shop: string,
+  now = new Date(),
+  options?: { batchSize?: number; maxBatches?: number },
+) {
   const settings = await db.whatsAppDeliverySettings.findUnique({
     where: { shop },
     select: { abandonedCheckoutRetentionDays: true, anonymousSessionRetentionDays: true },
@@ -1156,52 +1514,73 @@ export async function runCheckoutRetentionSweep(db: PrismaClient, shop: string, 
   const anonDays = settings?.anonymousSessionRetentionDays ?? 30;
   const checkoutCutoff = new Date(now.getTime() - checkoutDays * 86_400_000);
   const anonCutoff = new Date(now.getTime() - anonDays * 86_400_000);
+  const batchSize = Math.max(1, Math.min(250, Math.floor(options?.batchSize ?? 250)));
+  const maxBatches = Math.max(1, Math.min(10, Math.floor(options?.maxBatches ?? 4)));
 
-  return db.$transaction(async (tx) => {
-    const expiredOpen = await tx.shopifyAbandonedCheckoutMirror.findMany({
-      where: {
-        shop,
-        deletedAt: null,
-        completedAt: null,
-        expiredAt: null,
-        OR: [
-          { anonymousSession: true, abandonedAt: { lt: anonCutoff } },
-          { abandonedAt: { lt: checkoutCutoff } },
-        ],
-      },
-      select: { id: true },
-      take: 500,
-    });
-    const expiredIds = expiredOpen.map((c) => c.id);
-    if (expiredIds.length) {
-      await tx.shopifyAbandonedCheckoutMirror.updateMany({
-        where: { shop, id: { in: expiredIds } },
-        data: { expiredAt: now },
-      });
-      await tx.automationTestJob.updateMany({
-        where: { shop, checkoutId: { in: expiredIds }, status: "QUEUED" },
-        data: { status: "CANCELLED", reason: "Checkout expired by retention policy", finishedAt: now },
-      });
-      await tx.shopifyCheckoutHistoryEvent.createMany({
-        data: expiredIds.map((checkoutId) => ({
+  let expiredCount = 0;
+  let purgedAnonymousCount = 0;
+  let hasMore = false;
+
+  for (let i = 0; i < maxBatches; i++) {
+    const res = await db.$transaction(async (tx) => {
+      const expiredOpen = await tx.shopifyAbandonedCheckoutMirror.findMany({
+        where: {
           shop,
-          checkoutId,
-          eventType: "EXPIRED",
-          source: "RETENTION_POLICY",
-          payloadSummary: JSON.stringify({ checkoutDays, anonDays }),
-          occurredAt: now,
-        })),
+          deletedAt: null,
+          completedAt: null,
+          expiredAt: null,
+          OR: [
+            { anonymousSession: true, abandonedAt: { lt: anonCutoff } },
+            { abandonedAt: { lt: checkoutCutoff } },
+          ],
+        },
+        select: { id: true },
+        orderBy: [{ abandonedAt: "asc" }, { id: "asc" }],
+        take: batchSize,
       });
-    }
-    const purgedAnon = await tx.shopifyAbandonedCheckoutMirror.deleteMany({
-      where: {
-        shop,
-        anonymousSession: true,
-        expiredAt: { not: null, lt: anonCutoff },
-      },
+      const expiredIds = expiredOpen.map((c) => c.id);
+      if (expiredIds.length) {
+        await tx.shopifyAbandonedCheckoutMirror.updateMany({
+          where: { shop, id: { in: expiredIds } },
+          data: { expiredAt: now },
+        });
+        await tx.automationTestJob.updateMany({
+          where: { shop, checkoutId: { in: expiredIds }, status: "QUEUED" },
+          data: { status: "CANCELLED", reason: "Checkout expired by retention policy", finishedAt: now },
+        });
+        await tx.shopifyCheckoutHistoryEvent.createMany({
+          data: expiredIds.map((checkoutId) => ({
+            shop,
+            checkoutId,
+            eventType: "EXPIRED",
+            source: "RETENTION_POLICY",
+            payloadSummary: JSON.stringify({ checkoutDays, anonDays }),
+            occurredAt: now,
+          })),
+        });
+      }
+      // Only hard-purge anonymous sessions that are already expired AND past the identifiable sync cutoff so webhooks don't resurrect them.
+      const purgedAnon = await tx.shopifyAbandonedCheckoutMirror.deleteMany({
+        where: {
+          shop,
+          anonymousSession: true,
+          expiredAt: { not: null },
+          abandonedAt: { lt: checkoutCutoff },
+        },
+      });
+      return { expiredInBatch: expiredIds.length, purgedInBatch: purgedAnon.count };
     });
-    return { expiredCount: expiredIds.length, purgedAnonymousCount: purgedAnon.count };
-  });
+
+    expiredCount += res.expiredInBatch;
+    purgedAnonymousCount += res.purgedInBatch;
+    if (res.expiredInBatch < batchSize) {
+      hasMore = false;
+      break;
+    }
+    if (i === maxBatches - 1) hasMore = true;
+  }
+
+  return { expiredCount, purgedAnonymousCount, hasMore };
 }
 
 export async function deleteCheckoutCustomerData(
@@ -1212,94 +1591,150 @@ export async function deleteCheckoutCustomerData(
     customerId?: string | null;
     phoneNumber?: string | null;
     email?: string | null;
+    confirmDelete: boolean;
     staffIdentity: string;
     reason?: string | null;
     now?: Date;
   },
 ) {
+  if (!input.confirmDelete) {
+    throw new Error("Explicit deletion confirmation is required.");
+  }
+  const staffIdentity = input.staffIdentity.trim().slice(0, 120);
+  if (!staffIdentity) {
+    throw new Error("Authenticated staff identity is required to delete customer data.");
+  }
   const now = input.now ?? new Date();
-  const phone = input.phoneNumber ? normalizeE164Phone(input.phoneNumber) : null;
-  const email = input.email?.trim().toLowerCase() || null;
-  if (!input.checkoutId && !input.customerId && !phone && !email) {
+  let phone = input.phoneNumber ? normalizeE164Phone(input.phoneNumber) : null;
+  let email = input.email?.trim().toLowerCase() || null;
+  let customerId = input.customerId?.trim() || null;
+  const checkoutId = input.checkoutId?.trim() || null;
+  if (!checkoutId && !customerId && !phone && !email) {
     throw new Error("Specify a checkout ID, customer ID, phone, or email for data deletion.");
   }
 
-  return db.$transaction(async (tx) => {
-    const targets = await tx.shopifyAbandonedCheckoutMirror.findMany({
-      where: {
-        shop,
-        deletedAt: null,
-        OR: [
-          ...(input.checkoutId ? [{ id: input.checkoutId }] : []),
-          ...(input.customerId ? [{ customerId: input.customerId }] : []),
-          ...(phone ? [{ customerPhone: phone }] : []),
-          ...(email ? [{ customerEmail: email }] : []),
-        ],
-      },
-      select: { id: true },
-      take: 200,
-    });
-    const targetIds = targets.map((t) => t.id);
+  return db.$transaction(
+    async (tx) => {
+      // If checkoutId is supplied, derive verified identities strictly from that checkout record server-side.
+      if (checkoutId) {
+        const checkout = await tx.shopifyAbandonedCheckoutMirror.findFirst({
+          where: { shop, id: checkoutId, deletedAt: null },
+          select: { id: true, customerId: true, customerPhone: true, customerEmail: true },
+        });
+        if (!checkout) {
+          throw new Error("Checkout record not found or already deleted.");
+        }
+        customerId = checkout.customerId;
+        phone = checkout.customerPhone;
+        email = checkout.customerEmail;
+      }
 
-    if (targetIds.length) {
-      await tx.shopifyAbandonedCheckoutMirror.updateMany({
-        where: { shop, id: { in: targetIds } },
+      const targets = await tx.shopifyAbandonedCheckoutMirror.findMany({
+        where: {
+          shop,
+          deletedAt: null,
+          ...(checkoutId
+            ? { id: checkoutId }
+            : {
+                OR: [
+                  ...(customerId ? [{ customerId }] : []),
+                  ...(phone ? [{ customerPhone: phone }] : []),
+                  ...(email ? [{ customerEmail: email }] : []),
+                ],
+              }),
+        },
+        select: { id: true },
+        take: 250,
+      });
+      const targetIds = targets.map((t) => t.id);
+
+      if (targetIds.length) {
+        await tx.shopifyAbandonedCheckoutMirror.updateMany({
+          where: { shop, id: { in: targetIds } },
+          data: {
+            checkoutToken: null,
+            customerId: null,
+            customerEmail: null,
+            customerPhone: null,
+            customerName: null,
+            shippingPhone: null,
+            billingPhone: null,
+            abandonedCheckoutUrl: null,
+            lineItemsJson: "[]",
+            isIdentifiable: false,
+            anonymousSession: false,
+            deletedAt: now,
+          },
+        });
+        await tx.shopifyCheckoutHistoryEvent.deleteMany({
+          where: { shop, checkoutId: { in: targetIds } },
+        });
+      }
+
+      const cancelledJobs = await tx.automationTestJob.updateMany({
+        where: {
+          shop,
+          trigger: "ABANDONED_CHECKOUT",
+          ...(checkoutId
+            ? { checkoutId }
+            : {
+                OR: [
+                  ...(targetIds.length ? [{ checkoutId: { in: targetIds } }] : []),
+                  ...(customerId ? [{ customerId }] : []),
+                  ...(phone ? [{ recipientPhone: phone }] : []),
+                ],
+              }),
+        },
         data: {
+          recipientPhone: null,
+          recipientName: null,
           customerId: null,
-          customerEmail: null,
-          customerPhone: null,
-          customerName: null,
-          shippingPhone: null,
-          billingPhone: null,
-          abandonedCheckoutUrl: null,
-          lineItemsJson: "[]",
-          isIdentifiable: false,
-          anonymousSession: false,
-          deletedAt: now,
+          status: "CANCELLED",
+          reason: input.reason?.trim() || `Customer checkout data deleted (${staffIdentity})`,
+          finishedAt: now,
         },
       });
-      await tx.shopifyCheckoutHistoryEvent.deleteMany({
-        where: { shop, checkoutId: { in: targetIds } },
+
+      // Preserve STOP / REVOKED compliance records by anonymizing evidence/customer links instead of deleting suppression safety.
+      const redactedOptOuts = await tx.whatsAppConsentAuditEvent.updateMany({
+        where: {
+          shop,
+          action: { in: ["STOP_OPTOUT", "REVOKED"] },
+          OR: [
+            ...(targetIds.length ? [{ checkoutId: { in: targetIds } }] : []),
+            ...(!checkoutId && customerId ? [{ customerId }] : []),
+            ...(!checkoutId && phone ? [{ phoneNumber: phone }] : []),
+          ],
+        },
+        data: {
+          customerId: null,
+          checkoutId: null,
+          staffIdentity: "REDACTED_GDPR",
+          evidence: "REDACTED_GDPR_OPTOUT_PRESERVED",
+        },
       });
-    }
 
-    const cancelledJobs = await tx.automationTestJob.updateMany({
-      where: {
-        shop,
-        trigger: "ABANDONED_CHECKOUT",
-        OR: [
-          ...(targetIds.length ? [{ checkoutId: { in: targetIds } }] : []),
-          ...(input.customerId ? [{ customerId: input.customerId }] : []),
-          ...(phone ? [{ recipientPhone: phone }] : []),
-        ],
-      },
-      data: {
-        recipientPhone: null,
-        recipientName: null,
-        customerId: null,
-        status: "CANCELLED",
-        reason: input.reason?.trim() || `Customer checkout data deleted (${input.staffIdentity})`,
-        finishedAt: now,
-      },
-    });
+      const deletedAudit = await tx.whatsAppConsentAuditEvent.deleteMany({
+        where: {
+          shop,
+          action: { notIn: ["STOP_OPTOUT", "REVOKED"] },
+          OR: [
+            ...(targetIds.length ? [{ checkoutId: { in: targetIds } }] : []),
+            ...(!checkoutId && customerId ? [{ customerId }] : []),
+            ...(!checkoutId && phone ? [{ phoneNumber: phone }] : []),
+          ],
+        },
+      });
 
-    const deletedAudit = await tx.whatsAppConsentAuditEvent.deleteMany({
-      where: {
-        shop,
-        OR: [
-          ...(targetIds.length ? [{ checkoutId: { in: targetIds } }] : []),
-          ...(input.customerId ? [{ customerId: input.customerId }] : []),
-          ...(phone ? [{ phoneNumber: phone }] : []),
-        ],
-      },
-    });
-
-    return {
-      scrubbedCheckouts: targetIds.length,
-      scrubbedJobs: cancelledJobs.count,
-      deletedAuditEvents: deletedAudit.count,
-    };
-  });
+      return {
+        scrubbedCheckouts: targetIds.length,
+        scrubbedJobs: cancelledJobs.count,
+        deletedAuditEvents: deletedAudit.count,
+        redactedOptOutEvents: redactedOptOuts.count,
+      };
+    },
+    { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+  );
 }
 
 export async function readAbandonedCheckoutWorkflowSummary(db: Db, shop: string) {

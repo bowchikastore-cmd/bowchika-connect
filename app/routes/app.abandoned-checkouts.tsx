@@ -18,7 +18,11 @@ import {
   runCheckoutRetentionSweep,
   saveCheckoutRetentionSettings,
 } from "../abandoned-checkouts-manager.server";
-import { syncAbandonedCheckoutsBatch } from "../abandoned-checkout.server";
+import {
+  deduplicateAndEnrichCheckoutMirrorsBatch,
+  reconcileHistoricalAbandonedCheckoutsBatch,
+  syncAbandonedCheckoutsBatch,
+} from "../abandoned-checkout.server";
 import prisma from "../db.server";
 import { indiaTime } from "../india-time";
 import { authenticate } from "../shopify.server";
@@ -27,6 +31,20 @@ import { useVisibleRefresh } from "../use-visible-refresh";
 
 const VALID_COLUMNS = new Set<string>(CHECKOUT_COLUMNS.map((c) => c.id));
 const COL_STORAGE_KEY = "bowchika.abandonedColumns.v1";
+
+function authenticatedStaffActor(
+  session: { shop: string; id: string; onlineAccessInfo?: { associated_user?: { id?: number; email?: string; first_name?: string; last_name?: string } } },
+  operatorNote?: string | null,
+): string {
+  const user = session.onlineAccessInfo?.associated_user;
+  const base = user?.email
+    ? `shopify-staff:${user.email}`
+    : user?.id
+      ? `shopify-user:${user.id}@${session.shop}`
+      : `shopify-admin:${session.shop}#${session.id.slice(-8)}`;
+  const note = operatorNote?.trim().slice(0, 60);
+  return note ? `${base} (${note})`.slice(0, 120) : base.slice(0, 120);
+}
 
 function parseNumberParam(raw: string | null): number | null {
   if (!raw || !raw.trim()) return null;
@@ -111,7 +129,19 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     }),
     prisma.shopifyAbandonedCheckoutSyncState.findUnique({
       where: { shop: session.shop },
-      select: { lastRunAt: true, lastCompletedAt: true, lastError: true, cursor: true },
+      select: {
+        lastRunAt: true,
+        lastCompletedAt: true,
+        lastError: true,
+        cursor: true,
+        backfillCursor: true,
+        backfillCompletedAt: true,
+        backfillSyncedCount: true,
+        dedupeCursorId: true,
+        dedupeCompletedAt: true,
+        dedupeMergedCount: true,
+        dedupeEnrichedCount: true,
+      },
     }),
     readAbandonedCheckoutWorkflowSummary(prisma, session.shop),
   ]);
@@ -167,8 +197,16 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
           lastCompletedAt: syncState.lastCompletedAt?.toISOString() ?? null,
           lastError: syncState.lastError,
           hasCursor: Boolean(syncState.cursor),
+          backfillCompletedAt: syncState.backfillCompletedAt?.toISOString() ?? null,
+          backfillSyncedCount: syncState.backfillSyncedCount,
+          hasBackfillCursor: Boolean(syncState.backfillCursor),
+          dedupeCompletedAt: syncState.dedupeCompletedAt?.toISOString() ?? null,
+          dedupeMergedCount: syncState.dedupeMergedCount,
+          dedupeEnrichedCount: syncState.dedupeEnrichedCount,
+          hasDedupeCursor: Boolean(syncState.dedupeCursorId),
         }
       : null,
+    authenticatedActor: authenticatedStaffActor(session),
     workflows,
   };
 };
@@ -179,16 +217,45 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   const intent = String(formData.get("intent") ?? "");
 
   if (intent === "sync-checkouts") {
-    // Reconcile Shopify checkout data only (mode: null keeps automated sending OFF).
+    // Reconcile recent Shopify checkout data (mode: null keeps automated sending OFF).
     const res = await syncAbandonedCheckoutsBatch(prisma, session.shop, admin, {
       mode: null,
       force: true,
-      maxPages: 4,
+      maxPages: 2,
     });
     if (res.error) return Response.json({ ok: false, error: res.error }, { status: 502 });
     return {
       ok: true,
       notice: `Reconciled ${res.synced} Shopify checkout records.${res.hasMore ? " Additional pages remain queued." : ""}${res.restrictedRecoveryUrl ? " Recovery links unavailable without Protected Customer Data permission." : ""}`,
+    };
+  }
+
+  if (intent === "backfill-checkouts") {
+    const reset = formData.get("reset") === "true";
+    const res = await reconcileHistoricalAbandonedCheckoutsBatch(prisma, session.shop, admin, {
+      maxPages: 2,
+      reset,
+    });
+    if (res.error) return Response.json({ ok: false, error: res.error }, { status: 502 });
+    return {
+      ok: true,
+      notice: res.alreadyCompleted
+        ? "Historical Shopify backfill is already complete. Run 'Reset & Restart Backfill' to scan history again."
+        : `Historical backfill synced ${res.synced} record(s) with sending OFF.${res.hasMore ? " More historical pages remain queued — click Continue Historical Backfill or let background sync finish." : " Historical backfill complete."}`,
+    };
+  }
+
+  if (intent === "dedupe-checkouts") {
+    const reset = formData.get("reset") === "true";
+    const res = await deduplicateAndEnrichCheckoutMirrorsBatch(prisma, session.shop, {
+      batchSize: 25,
+      reset,
+    });
+    return {
+      ok: true,
+      notice: res.alreadyCompleted
+        ? "Mirror deduplication & enrichment already complete."
+        : `Scanned ${res.scanned} checkout record(s): merged ${res.merged} duplicate(s), enriched ${res.enriched} contact record(s).${res.hasMore ? " More records remain — run another batch or let background sync finish." : " Mirror deduplication complete."}`,
     };
   }
 
@@ -211,28 +278,37 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       if (!Number.isFinite(occurredAt.getTime())) {
         return Response.json({ ok: false, error: "Invalid consent timestamp." }, { status: 400 });
       }
+      const staffIdentity = authenticatedStaffActor(session, String(formData.get("staffIdentity") ?? ""));
+      const scopeRaw = String(formData.get("scope") ?? "MARKETING_RECOVERY");
+      const scope = scopeRaw === "ORDER_UPDATES" ? "ORDER_UPDATES" : "MARKETING_RECOVERY";
       const res = await recordVerifiedCheckoutConsent(prisma, {
         shop: session.shop,
         phoneNumber: String(formData.get("phoneNumber") ?? ""),
         customerId: String(formData.get("customerId") ?? "").trim() || null,
         checkoutId: String(formData.get("checkoutId") ?? "").trim() || null,
-        scope: (String(formData.get("scope") ?? "MARKETING_RECOVERY") as "MARKETING_RECOVERY" | "ORDER_UPDATES" | "ALL"),
+        scope,
         source: String(formData.get("source") ?? ""),
-        staffIdentity: String(formData.get("staffIdentity") ?? ""),
+        staffIdentity,
         evidence: String(formData.get("evidence") ?? ""),
         recipientConfirmed: formData.get("recipientConfirmed") === "on" || formData.get("recipientConfirmed") === "true",
         occurredAt,
         admin,
       });
-      const syncHint =
-        res.shopifySyncStatus === "SYNCED"
-          ? "Synced with Shopify Customer WhatsApp Marketing Consent."
-          : res.shopifySyncStatus === "NOT_APPLICABLE"
-            ? "Transactional permission recorded locally."
-            : res.shopifySyncError || `Shopify marketing sync status: ${res.shopifySyncStatus}.`;
+      if (!res.granted) {
+        return Response.json(
+          {
+            ok: false,
+            error: `Marketing consent was NOT granted (failed closed): ${res.shopifySyncError || res.shopifySyncStatus}. Audit event recorded.`,
+          },
+          { status: 422 },
+        );
+      }
       return {
         ok: true,
-        notice: `Verified consent audit recorded. ${syncHint}`,
+        notice:
+          scope === "ORDER_UPDATES"
+            ? "Verified transactional WhatsApp permission recorded locally (marketing status & suppressions unchanged)."
+            : "Verified marketing consent confirmed by Shopify customerPhoneNumber and recorded.",
       };
     } catch (err) {
       return Response.json(
@@ -249,6 +325,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       if (!Number.isFinite(occurredAt.getTime())) {
         return Response.json({ ok: false, error: "Invalid revocation timestamp." }, { status: 400 });
       }
+      const staffIdentity = authenticatedStaffActor(session, String(formData.get("staffIdentity") ?? ""));
       const res = await revokeCheckoutConsent(prisma, {
         shop: session.shop,
         phoneNumber: String(formData.get("phoneNumber") ?? ""),
@@ -256,7 +333,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         checkoutId: String(formData.get("checkoutId") ?? "").trim() || null,
         scope: (String(formData.get("scope") ?? "ALL") as "MARKETING_RECOVERY" | "ORDER_UPDATES" | "ALL"),
         source: String(formData.get("source") ?? "MERCHANT_REVOCATION"),
-        staffIdentity: String(formData.get("staffIdentity") ?? ""),
+        staffIdentity,
         evidence: String(formData.get("evidence") ?? ""),
         occurredAt,
         admin,
@@ -274,43 +351,53 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   }
 
   if (intent === "save-retention") {
-    const checkoutDays = Number(formData.get("abandonedCheckoutRetentionDays") ?? 90);
-    const anonDays = Number(formData.get("anonymousSessionRetentionDays") ?? 30);
-    await saveCheckoutRetentionSettings(prisma, session.shop, {
-      abandonedCheckoutRetentionDays: Number.isFinite(checkoutDays) ? checkoutDays : 90,
-      anonymousSessionRetentionDays: Number.isFinite(anonDays) ? anonDays : 30,
-    });
-    return { ok: true, notice: "Retention policy saved." };
+    try {
+      const checkoutDays = Number(formData.get("abandonedCheckoutRetentionDays"));
+      const anonDays = Number(formData.get("anonymousSessionRetentionDays"));
+      await saveCheckoutRetentionSettings(prisma, session.shop, {
+        abandonedCheckoutRetentionDays: checkoutDays,
+        anonymousSessionRetentionDays: anonDays,
+      });
+      return { ok: true, notice: "Retention policy saved." };
+    } catch (err) {
+      return Response.json(
+        { ok: false, error: err instanceof Error ? err.message : "Invalid retention policy values." },
+        { status: 400 },
+      );
+    }
   }
 
   if (intent === "run-retention-sweep") {
     const swept = await runCheckoutRetentionSweep(prisma, session.shop);
     return {
       ok: true,
-      notice: `Retention sweep complete: ${swept.expiredCount} expired checkout(s) archived, ${swept.purgedAnonymousCount} expired anonymous session(s) purged.`,
+      notice: `Retention sweep complete: ${swept.expiredCount} expired checkout(s) archived, ${swept.purgedAnonymousCount} expired anonymous session(s) purged.${swept.hasMore ? " More old records remain; run again to continue." : ""}`,
     };
   }
 
   if (intent === "delete-customer-data") {
-    if (formData.get("confirmDelete") !== "on" && formData.get("confirmDelete") !== "true") {
-      return Response.json({ ok: false, error: "Confirm customer data deletion before proceeding." }, { status: 400 });
+    try {
+      const confirmDelete = formData.get("confirmDelete") === "on" || formData.get("confirmDelete") === "true";
+      const staffIdentity = authenticatedStaffActor(session, String(formData.get("staffIdentity") ?? ""));
+      const res = await deleteCheckoutCustomerData(prisma, session.shop, {
+        checkoutId: String(formData.get("checkoutId") ?? "").trim() || null,
+        customerId: String(formData.get("customerId") ?? "").trim() || null,
+        phoneNumber: String(formData.get("phoneNumber") ?? "").trim() || null,
+        email: String(formData.get("email") ?? "").trim() || null,
+        confirmDelete,
+        staffIdentity,
+        reason: String(formData.get("reason") ?? "").trim() || null,
+      });
+      return {
+        ok: true,
+        notice: `Deleted PII from ${res.scrubbedCheckouts} checkout record(s), scrubbed ${res.scrubbedJobs} job(s), removed ${res.deletedAuditEvents} non-opt-out audit event(s) (opt-out suppressions preserved).`,
+      };
+    } catch (err) {
+      return Response.json(
+        { ok: false, error: err instanceof Error ? err.message : "Could not delete customer checkout data." },
+        { status: 400 },
+      );
     }
-    const staffIdentity = String(formData.get("staffIdentity") ?? "").trim();
-    if (!staffIdentity) {
-      return Response.json({ ok: false, error: "Staff identity is required to audit deletion." }, { status: 400 });
-    }
-    const res = await deleteCheckoutCustomerData(prisma, session.shop, {
-      checkoutId: String(formData.get("checkoutId") ?? "").trim() || null,
-      customerId: String(formData.get("customerId") ?? "").trim() || null,
-      phoneNumber: String(formData.get("phoneNumber") ?? "").trim() || null,
-      email: String(formData.get("email") ?? "").trim() || null,
-      staffIdentity,
-      reason: String(formData.get("reason") ?? "").trim() || null,
-    });
-    return {
-      ok: true,
-      notice: `Deleted PII from ${res.scrubbedCheckouts} checkout record(s), scrubbed ${res.scrubbedJobs} job(s), removed ${res.deletedAuditEvents} audit event(s).`,
-    };
   }
 
   return Response.json({ ok: false, error: "Unsupported action." }, { status: 400 });
@@ -579,8 +666,66 @@ export default function AbandonedCheckoutsManagerPage() {
                 <span>Sources: {Object.entries(data.audit.bySource).map(([k, v]) => `${k}: ${v}`).join(" · ") || "None"}</span>
                 <span>Stages: {Object.entries(data.audit.byStage).map(([k, v]) => `${k}: ${v}`).join(" · ") || "None"}</span>
               </div>
+              <div className="wa-inline-stats">
+                <span>
+                  Historical Backfill:{" "}
+                  <strong>
+                    {data.syncState?.backfillCompletedAt
+                      ? `Completed (${indiaTime(data.syncState.backfillCompletedAt)}, ${data.syncState.backfillSyncedCount} synced)`
+                      : data.syncState?.hasBackfillCursor
+                        ? `In progress (${data.syncState.backfillSyncedCount} synced)`
+                        : "Not started"}
+                  </strong>
+                </span>
+                <span>
+                  Dedupe &amp; Enrichment:{" "}
+                  <strong>
+                    {data.syncState?.dedupeCompletedAt
+                      ? `Completed (${data.syncState.dedupeMergedCount} merged, ${data.syncState.dedupeEnrichedCount} enriched)`
+                      : data.syncState?.hasDedupeCursor
+                        ? `In progress (${data.syncState.dedupeMergedCount} merged, ${data.syncState.dedupeEnrichedCount} enriched)`
+                        : "Pending"}
+                  </strong>
+                </span>
+              </div>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <actionFetcher.Form method="post">
+                  <input type="hidden" name="intent" value="backfill-checkouts" />
+                  <button type="submit" className="bc-button" disabled={actionFetcher.state !== "idle"}>
+                    {data.syncState?.backfillCompletedAt
+                      ? "Backfill Complete"
+                      : data.syncState?.hasBackfillCursor
+                        ? "Continue Historical Backfill"
+                        : "Run Historical Backfill"}
+                  </button>
+                </actionFetcher.Form>
+                {data.syncState?.backfillCompletedAt && (
+                  <actionFetcher.Form method="post">
+                    <input type="hidden" name="intent" value="backfill-checkouts" />
+                    <input type="hidden" name="reset" value="true" />
+                    <button type="submit" className="bc-button" disabled={actionFetcher.state !== "idle"}>
+                      Reset &amp; Re-sync History
+                    </button>
+                  </actionFetcher.Form>
+                )}
+                <actionFetcher.Form method="post">
+                  <input type="hidden" name="intent" value="dedupe-checkouts" />
+                  <button type="submit" className="bc-button" disabled={actionFetcher.state !== "idle"}>
+                    {data.syncState?.dedupeCompletedAt ? "Dedupe Complete" : "Run Dedupe & Contact Enrich (25/batch)"}
+                  </button>
+                </actionFetcher.Form>
+                {data.syncState?.dedupeCompletedAt && (
+                  <actionFetcher.Form method="post">
+                    <input type="hidden" name="intent" value="dedupe-checkouts" />
+                    <input type="hidden" name="reset" value="true" />
+                    <button type="submit" className="bc-button" disabled={actionFetcher.state !== "idle"}>
+                      Re-run Mirror Dedupe
+                    </button>
+                  </actionFetcher.Form>
+                )}
+              </div>
               <small>
-                Missing contact fields and sources are reported honestly and never fabricated. Fastrr-specific fields are not implemented.
+                Background backfill &amp; deduplication never schedule WhatsApp messages. Missing contact fields and sources are reported honestly and never fabricated. Fastrr-specific fields are not implemented.
               </small>
             </section>
           )}
@@ -1029,9 +1174,8 @@ export default function AbandonedCheckoutsManagerPage() {
                             <label>
                               Consent scope
                               <select className="bc-input" name="scope" defaultValue="MARKETING_RECOVERY">
-                                <option value="MARKETING_RECOVERY">Marketing &amp; Abandoned Recovery</option>
+                                <option value="MARKETING_RECOVERY">Marketing &amp; Abandoned Recovery (requires Shopify confirm)</option>
                                 <option value="ORDER_UPDATES">Transactional Order Updates only</option>
-                                <option value="ALL">Both Order Updates &amp; Marketing</option>
                               </select>
                             </label>
                             <label>
@@ -1047,8 +1191,8 @@ export default function AbandonedCheckoutsManagerPage() {
                               <input className="bc-input" type="datetime-local" name="occurredAt" defaultValue={nowLocalInput} required />
                             </label>
                             <label>
-                              Staff identity
-                              <input className="bc-input" type="text" name="staffIdentity" placeholder="e.g. Owner / agent email" required />
+                              Operator note ({data.authenticatedActor})
+                              <input className="bc-input" type="text" name="staffIdentity" placeholder="Optional staff note" />
                             </label>
                           </div>
                           <label style={{ display: "grid", gap: 4, fontSize: 12 }}>
@@ -1086,8 +1230,8 @@ export default function AbandonedCheckoutsManagerPage() {
                               <input className="bc-input" type="datetime-local" name="occurredAt" defaultValue={nowLocalInput} required />
                             </label>
                             <label>
-                              Staff identity
-                              <input className="bc-input" type="text" name="staffIdentity" placeholder="Staff name or email" required />
+                              Operator note ({data.authenticatedActor})
+                              <input className="bc-input" type="text" name="staffIdentity" placeholder="Optional staff note" />
                             </label>
                           </div>
                           <label style={{ display: "grid", gap: 4, fontSize: 12 }}>
@@ -1193,8 +1337,8 @@ export default function AbandonedCheckoutsManagerPage() {
                     </label>
                     <div className="bc-ac-filter-grid">
                       <label>
-                        Staff identity
-                        <input className="bc-input" type="text" name="staffIdentity" placeholder="Staff email" required />
+                        Operator note ({data.authenticatedActor})
+                        <input className="bc-input" type="text" name="staffIdentity" placeholder="Optional staff note" />
                       </label>
                       <label>
                         Deletion reason

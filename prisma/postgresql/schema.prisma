@@ -364,16 +364,23 @@ model AutomationTestJob {
 }
 
 model ShopifyAbandonedCheckoutSyncState {
-  shop              String    @id
-  cursor            String?
-  windowSince       DateTime?
-  leaseToken        String?
-  leaseExpiresAt    DateTime?
-  consecutiveErrors Int       @default(0)
-  nextAttemptAt     DateTime?
-  lastError         String?
-  lastRunAt         DateTime?
-  lastCompletedAt   DateTime?
+  shop                String    @id
+  cursor              String?
+  windowSince         DateTime?
+  leaseToken          String?
+  leaseExpiresAt      DateTime?
+  consecutiveErrors   Int       @default(0)
+  nextAttemptAt       DateTime?
+  lastError           String?
+  lastRunAt           DateTime?
+  lastCompletedAt     DateTime?
+  backfillCursor      String?
+  backfillCompletedAt DateTime?
+  backfillSyncedCount Int       @default(0)
+  dedupeCursorId      String?
+  dedupeCompletedAt   DateTime?
+  dedupeMergedCount   Int       @default(0)
+  dedupeEnrichedCount Int       @default(0)
 }
 
 model AutomationRetentionState {

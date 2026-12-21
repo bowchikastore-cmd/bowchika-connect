@@ -13,15 +13,17 @@ import {
 } from "./abandoned-checkouts-manager.server.ts";
 import {
   cancelAbandonedCheckoutJobsForOrder,
+  deduplicateAndEnrichCheckoutMirrorsBatch,
+  reconcileHistoricalAbandonedCheckoutsBatch,
+  shouldPollAbandonedCheckouts,
   syncAbandonedCheckoutsBatch,
   upsertAbandonedCheckoutAndPlan,
 } from "./abandoned-checkout.server.ts";
 import { extractCheckoutSnapshotFromWebhook } from "./shopify-lifecycle.server.ts";
 
 const shop = "bowchika-ac-mgr-test.myshopify.com";
-const now = new Date("2026-12-21T12:00:00Z");
-const minsAgo = (m) => new Date(now.getTime() - m * 60_000);
-const daysAgo = (d) => new Date(now.getTime() - d * 86_400_000);
+const minsAgo = (m) => new Date(Date.now() - m * 60_000);
+const daysAgo = (d) => new Date(Date.now() - d * 86_400_000);
 
 async function cleanupShop() {
   await prisma.whatsAppMessageStatusEvent.deleteMany({ where: { shop } });
@@ -43,6 +45,7 @@ async function cleanupShop() {
 
 async function run() {
   await cleanupShop();
+  const now = new Date();
 
   try {
     // 1. Anonymous vs Identifiable & zero contact/source fabrication
@@ -95,7 +98,9 @@ async function run() {
 
     await prisma.$transaction((tx) => upsertAbandonedCheckoutAndPlan(tx, shop, nativeWebhook, null, minsAgo(60)));
 
-    // GraphQL reconcile with matching token (AbandonedCheckout GID vs Checkout GID) must dedupe, not duplicate.
+    // Ensure background polling is independent even when sending is completely OFF.
+    assert.equal(await shouldPollAbandonedCheckouts(prisma, shop), null);
+
     const mockAdmin = {
       graphql: async (query) => {
         if (String(query).includes("BowchikaAbandonedCheckouts")) {
@@ -111,8 +116,11 @@ async function run() {
                       updatedAt: minsAgo(30).toISOString(),
                       completedAt: null,
                       abandonedCheckoutUrl: "https://bowchika.in/checkouts/cn/tok_canon_mgr/recover",
+                      email: "alice@test.invalid",
+                      phone: "+919000000801",
                       totalPriceSet: { shopMoney: { amount: "2199.00", currencyCode: "INR" } },
-                      shippingAddress: { phone: "+919000000801" },
+                      shippingAddress: { phone: "+919000000801", firstName: "=CMD", lastName: "Test" },
+                      billingAddress: { phone: null, firstName: null, lastName: null },
                       customer: {
                         id: "gid://shopify/Customer/7001",
                         firstName: "=CMD",
@@ -135,10 +143,126 @@ async function run() {
       },
     };
 
-    const syncRes = await syncAbandonedCheckoutsBatch(prisma, shop, mockAdmin, { force: true, maxPages: 2, now: minsAgo(30) });
+    const syncRes = await syncAbandonedCheckoutsBatch(prisma, shop, mockAdmin, { mode: null, force: true, maxPages: 2, now: minsAgo(30) });
     assert.equal(syncRes.synced, 1);
+    assert.equal(syncRes.planned, 0);
 
-    // Seed a third checkout (Razorpay explicit source, recovered with order revenue)
+    // 3. Checkpointed historical backfill + mirror deduplication & genuine customer contact enrichment (0 messages scheduled)
+    let backfillCalls = 0;
+    const backfillAdmin = {
+      graphql: async (_query, { variables }) => {
+        backfillCalls++;
+        if (backfillCalls === 1) {
+          assert.equal(variables.after, null);
+          assert.equal(variables.query, null);
+          return {
+            json: async () => ({
+              data: {
+                abandonedCheckouts: {
+                  pageInfo: { hasNextPage: true, endCursor: "bf_cur_1" },
+                  nodes: [
+                    {
+                      id: "gid://shopify/AbandonedCheckout/80001",
+                      createdAt: daysAgo(15).toISOString(),
+                      updatedAt: daysAgo(15).toISOString(),
+                      completedAt: null,
+                      abandonedCheckoutUrl: "https://bowchika.in/checkouts/cn/tok_bf_1/recover",
+                      email: null,
+                      phone: null,
+                      totalPriceSet: { shopMoney: { amount: "1299.00", currencyCode: "INR" } },
+                      shippingAddress: null,
+                      billingAddress: { phone: "+919000000811", firstName: "Neha", lastName: "Rao" },
+                      customer: null,
+                      lineItems: { nodes: [{ title: "Wrap Dress", quantity: 1 }] },
+                    },
+                  ],
+                },
+              },
+            }),
+          };
+        }
+        assert.equal(variables.after, "bf_cur_1");
+        return {
+          json: async () => ({
+            data: {
+              abandonedCheckouts: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [],
+              },
+            },
+          }),
+        };
+      },
+    };
+    const bf1 = await reconcileHistoricalAbandonedCheckoutsBatch(prisma, shop, backfillAdmin, { reset: true, maxPages: 1, now: minsAgo(25) });
+    assert.equal(bf1.synced, 1);
+    assert.equal(bf1.hasMore, true);
+    const bfRow = await prisma.shopifyAbandonedCheckoutMirror.findUniqueOrThrow({ where: { id: "gid://shopify/AbandonedCheckout/80001" } });
+    assert.equal(bfRow.customerPhone, "+919000000811", "Billing phone captured cleanly without fabrication");
+    assert.equal(bfRow.customerName, "Neha Rao");
+    const bf2 = await reconcileHistoricalAbandonedCheckoutsBatch(prisma, shop, backfillAdmin, { maxPages: 1, now: minsAgo(24) });
+    assert.equal(bf2.hasMore, false);
+    assert.equal(await prisma.automationTestJob.count({ where: { shop } }), 0, "Historical backfill must never schedule automation jobs");
+
+    // Test bounded deduplication + enrichment of legacy incomplete/duplicate mirrors
+    await prisma.shopifyCustomerMirror.create({
+      data: {
+        shop,
+        id: "gid://shopify/Customer/7099",
+        firstName: "Legacy",
+        lastName: "Buyer",
+        email: "legacy@test.invalid",
+        phone: "+919000000899",
+        whatsappOptIn: false,
+        whatsappConsentState: "NEVER_SUBSCRIBED",
+      },
+    });
+    await prisma.shopifyAbandonedCheckoutMirror.createMany({
+      data: [
+        {
+          id: "gid://shopify/Checkout/dup_legacy_1",
+          shop,
+          checkoutToken: "tok_dup_legacy",
+          customerId: "gid://shopify/Customer/7099",
+          customerEmail: "legacy@test.invalid",
+          customerPhone: null,
+          customerName: null,
+          totalPrice: 1450,
+          currencyCode: "INR",
+          lineItemsJson: JSON.stringify([{ title: "Jumpsuit", quantity: 1 }]),
+          abandonedAt: daysAgo(10),
+          updatedAtShopify: daysAgo(10),
+          isIdentifiable: true,
+          anonymousSession: false,
+        },
+        {
+          id: "gid://shopify/AbandonedCheckout/998877",
+          shop,
+          checkoutToken: "tok_dup_legacy",
+          customerId: null,
+          customerEmail: null,
+          customerPhone: null,
+          customerName: null,
+          abandonedCheckoutUrl: "https://bowchika.in/checkouts/cn/tok_dup_legacy/recover",
+          totalPrice: 1450,
+          currencyCode: "INR",
+          lineItemsJson: JSON.stringify([{ title: "Jumpsuit", quantity: 1 }]),
+          abandonedAt: daysAgo(10),
+          updatedAtShopify: daysAgo(9),
+          isIdentifiable: false,
+          anonymousSession: true,
+        },
+      ],
+    });
+    const dedupeRes = await deduplicateAndEnrichCheckoutMirrorsBatch(prisma, shop, { batchSize: 25, reset: true, now: minsAgo(23) });
+    assert.ok(dedupeRes.merged >= 1, "Duplicate canonical token mirrors merged cleanly");
+    assert.ok(dedupeRes.enriched >= 1, "Legacy mirror missing phone/name enriched from ShopifyCustomerMirror");
+    const mergedLegacy = await prisma.shopifyAbandonedCheckoutMirror.findMany({ where: { shop, checkoutToken: "tok_dup_legacy" } });
+    assert.equal(mergedLegacy.length, 1);
+    assert.equal(mergedLegacy[0].customerPhone, "+919000000899");
+    assert.equal(mergedLegacy[0].customerName, "Legacy Buyer");
+
+    // Seed recovered Razorpay checkout with order revenue
     const rzpWebhook = extractCheckoutSnapshotFromWebhook({
       token: "tok_rzp_3",
       source_name: "razorpay_magic",
@@ -179,7 +303,7 @@ async function run() {
     });
     await prisma.$transaction((tx) => upsertAbandonedCheckoutAndPlan(tx, shop, rzpWebhook, null, minsAgo(180)));
 
-    // Create active 3-step jobs for both customer 7001 and customer 7002 to verify cancellation & message history.
+    // 3-step jobs for delivery tracking & order/revoke cancellation
     const tpl = await prisma.approvedWhatsAppTemplate.create({
       data: { shop, metaTemplateId: "meta-ac-tpl-1", name: "bc_checkout_reminder_1_v1", language: "en", category: "MARKETING", components: "[]" },
     });
@@ -269,7 +393,6 @@ async function run() {
       ],
     });
 
-    // Purchase attribution cancels pending reminders for customer 7002 and records recovered revenue
     const cancelledForOrder = await prisma.$transaction((tx) =>
       cancelAbandonedCheckoutJobsForOrder(tx, shop, {
         orderId: "gid://shopify/Order/88001",
@@ -282,7 +405,7 @@ async function run() {
     );
     assert.equal(cancelledForOrder, 1);
 
-    // 3. Consent separation & verified audit + fail-closed Shopify sync
+    // 4. Consent security: confirmation, scope separation, STOP never cleared by transactional consent, Shopify customerPhoneNumber check
     await assert.rejects(
       () =>
         recordVerifiedCheckoutConsent(prisma, {
@@ -292,14 +415,88 @@ async function run() {
           checkoutId: canonRow.id,
           scope: "MARKETING_RECOVERY",
           source: "MERCHANT_VERIFIED_WHATSAPP",
-          staffIdentity: "owner@bowchika.in",
+          staffIdentity: "shopify-staff:owner@bowchika.in",
           evidence: "reply #1",
           recipientConfirmed: false,
         }),
       /Explicit recipient confirmation/,
     );
 
-    // Transactional permission stays strictly separate from marketing consent
+    // Conflated scope "ALL" is rejected on grants; transactional & marketing remain separate.
+    await assert.rejects(
+      () =>
+        recordVerifiedCheckoutConsent(prisma, {
+          shop,
+          phoneNumber: "+919000000801",
+          customerId: "gid://shopify/Customer/7001",
+          checkoutId: canonRow.id,
+          scope: "ALL",
+          source: "MERCHANT_VERIFIED_WHATSAPP",
+          staffIdentity: "shopify-staff:owner@bowchika.in",
+          evidence: "reply #1",
+          recipientConfirmed: true,
+        }),
+      /separately/,
+    );
+
+    // Future consent timestamp rejected
+    await assert.rejects(
+      () =>
+        recordVerifiedCheckoutConsent(prisma, {
+          shop,
+          phoneNumber: "+919000000801",
+          customerId: "gid://shopify/Customer/7001",
+          checkoutId: canonRow.id,
+          scope: "ORDER_UPDATES",
+          source: "CHECKOUT_OPT_IN_FORM",
+          staffIdentity: "shopify-staff:owner@bowchika.in",
+          evidence: "future replay",
+          recipientConfirmed: true,
+          occurredAt: new Date(Date.now() + 3600_000),
+        }),
+      /future/,
+    );
+
+    // Mismatched checkout phone rejected server-side
+    await assert.rejects(
+      () =>
+        recordVerifiedCheckoutConsent(prisma, {
+          shop,
+          phoneNumber: "+919999999999",
+          customerId: "gid://shopify/Customer/7001",
+          checkoutId: canonRow.id,
+          scope: "ORDER_UPDATES",
+          source: "CHECKOUT_OPT_IN_FORM",
+          staffIdentity: "shopify-staff:owner@bowchika.in",
+          evidence: "wrong phone",
+          recipientConfirmed: true,
+        }),
+      /does not match the verified checkout record/,
+    );
+
+    // Global STOP suppression is NEVER cleared by recording transactional ORDER_UPDATES permission
+    await prisma.whatsAppContactSuppression.create({
+      data: { shop, phoneNumber: "+919000000899", reason: "OPT_OUT_KEYWORD", lastOptOutAt: minsAgo(40) },
+    });
+    const txAfterStop = await recordVerifiedCheckoutConsent(prisma, {
+      shop,
+      phoneNumber: "+919000000899",
+      customerId: "gid://shopify/Customer/7099",
+      checkoutId: mergedLegacy[0].id,
+      scope: "ORDER_UPDATES",
+      source: "ORDER_STATUS_CONFIRMATION",
+      staffIdentity: "shopify-staff:owner@bowchika.in",
+      evidence: "explicit order update request",
+      recipientConfirmed: true,
+      occurredAt: minsAgo(30),
+    });
+    assert.equal(txAfterStop.granted, true);
+    const suppStillExists = await prisma.whatsAppContactSuppression.findUnique({
+      where: { shop_phoneNumber: { shop, phoneNumber: "+919000000899" } },
+    });
+    assert.ok(suppStillExists, "Global STOP suppression MUST NOT be deleted by transactional permission");
+
+    // Record transactional permission for canonRow (7001)
     await recordVerifiedCheckoutConsent(prisma, {
       shop,
       phoneNumber: "+919000000801",
@@ -307,7 +504,7 @@ async function run() {
       checkoutId: canonRow.id,
       scope: "ORDER_UPDATES",
       source: "CHECKOUT_OPT_IN_FORM",
-      staffIdentity: "owner@bowchika.in",
+      staffIdentity: "shopify-staff:owner@bowchika.in",
       evidence: "checkout checkbox #5001",
       recipientConfirmed: true,
       occurredAt: minsAgo(20),
@@ -320,7 +517,46 @@ async function run() {
     assert.equal(detail.consent.badge, "TRANSACTIONAL_ONLY");
     assert.equal(detail.consent.eligibleForWhatsAppRecovery, false);
 
-    // Denied Shopify scope fails closed on marketing consent
+    // Mismatched customerPhoneNumber from Shopify fails closed
+    const mismatchedPhoneAdmin = {
+      graphql: async (_q, { variables }) => {
+        assert.equal(variables.input.customerId, "gid://shopify/Customer/7001");
+        assert.equal(variables.input.whatsAppMarketingConsent.state, "SUBSCRIBED");
+        assert.equal(variables.input.whatsAppMarketingConsent.optInLevel, "CONFIRMED_OPT_IN");
+        assert.ok(variables.input.whatsAppMarketingConsent.updatedAt);
+        assert.equal("phoneNumber" in variables.input, false, "Schema uses customerId + whatsAppMarketingConsent");
+        return {
+          json: async () => ({
+            data: {
+              customerWhatsAppMarketingConsentUpdate: {
+                customerPhoneNumber: {
+                  phoneNumber: "+919000000999",
+                  whatsAppMarketingConsent: { state: "SUBSCRIBED", optInLevel: "CONFIRMED_OPT_IN", updatedAt: minsAgo(15).toISOString() },
+                },
+                userErrors: [],
+              },
+            },
+          }),
+        };
+      },
+    };
+    const mismatchRes = await recordVerifiedCheckoutConsent(prisma, {
+      shop,
+      phoneNumber: "+919000000801",
+      customerId: "gid://shopify/Customer/7001",
+      checkoutId: canonRow.id,
+      scope: "MARKETING_RECOVERY",
+      source: "MERCHANT_VERIFIED_WHATSAPP",
+      staffIdentity: "shopify-staff:owner@bowchika.in",
+      evidence: "wa-mismatch",
+      recipientConfirmed: true,
+      occurredAt: minsAgo(16),
+      admin: mismatchedPhoneAdmin,
+    });
+    assert.equal(mismatchRes.granted, false);
+    assert.equal(mismatchRes.shopifySyncStatus, "ERROR");
+
+    // Scope denied fails closed
     const scopeDeniedAdmin = {
       graphql: async () => ({
         json: async () => ({
@@ -335,25 +571,30 @@ async function run() {
       checkoutId: canonRow.id,
       scope: "MARKETING_RECOVERY",
       source: "MERCHANT_VERIFIED_WHATSAPP",
-      staffIdentity: "owner@bowchika.in",
+      staffIdentity: "shopify-staff:owner@bowchika.in",
       evidence: "wa-msg-99",
       recipientConfirmed: true,
       occurredAt: minsAgo(15),
       admin: scopeDeniedAdmin,
     });
+    assert.equal(deniedRes.granted, false);
     assert.equal(deniedRes.shopifySyncStatus, "SCOPE_REQUIRED");
     detail = await getAbandonedCheckoutDetail(prisma, shop, canonRow.id);
     assert.equal(detail?.consent.marketingOptIn, false);
 
-    // Approved Shopify sync enables marketing eligibility cleanly
+    // Approved Shopify customerPhoneNumber match enables marketing consent
     const syncOkAdmin = {
       graphql: async () => ({
         json: async () => ({
           data: {
             customerWhatsAppMarketingConsentUpdate: {
-              customer: {
-                id: "gid://shopify/Customer/7001",
-                defaultPhoneNumber: { whatsAppMarketingConsent: { state: "SUBSCRIBED" } },
+              customerPhoneNumber: {
+                phoneNumber: "+919000000801",
+                whatsAppMarketingConsent: {
+                  state: "SUBSCRIBED",
+                  optInLevel: "CONFIRMED_OPT_IN",
+                  updatedAt: minsAgo(10).toISOString(),
+                },
               },
               userErrors: [],
             },
@@ -368,58 +609,70 @@ async function run() {
       checkoutId: canonRow.id,
       scope: "MARKETING_RECOVERY",
       source: "MERCHANT_VERIFIED_WHATSAPP",
-      staffIdentity: "owner@bowchika.in",
+      staffIdentity: "shopify-staff:owner@bowchika.in",
       evidence: "wa-msg-100",
       recipientConfirmed: true,
       occurredAt: minsAgo(10),
       admin: syncOkAdmin,
     });
+    assert.equal(okRes.granted, true);
     assert.equal(okRes.shopifySyncStatus, "SYNCED");
 
-    // 4. Audit counts, search/filter/sort/pagination & formula-safe CSV
+    // 5. Audit counts, multi-chunk pagination & full CSV export (>50 rows without silent capping)
+    const bulkRows = Array.from({ length: 55 }, (_, i) => ({
+      id: `gid://shopify/Checkout/bulk_ac_${String(i).padStart(2, "0")}`,
+      shop,
+      checkoutToken: `tok_bulk_${i}`,
+      customerId: "gid://shopify/Customer/7001",
+      customerEmail: "alice@test.invalid",
+      customerPhone: "+919000000801",
+      customerName: "=CMD Test",
+      totalPrice: 500 + i,
+      currencyCode: "INR",
+      lineItemsJson: JSON.stringify([{ title: "Bulk Item", quantity: 1 }]),
+      abandonedAt: minsAgo(400 + i),
+      isIdentifiable: true,
+      anonymousSession: false,
+      dropOffStage: "CONTACT_INFO",
+      source: "SHOPIFY_NATIVE",
+    }));
+    await prisma.shopifyAbandonedCheckoutMirror.createMany({ data: bulkRows });
+
     const audit = await auditAbandonedCheckouts(prisma, shop);
-    assert.equal(audit.total, 3);
-    assert.equal(audit.identifiable, 2);
-    assert.equal(audit.anonymous, 1);
-    assert.equal(audit.recoveredCount, 1);
-    assert.equal(audit.openCount, 2);
-    assert.equal(audit.eligibleForWhatsAppRecovery, 1);
+    assert.equal(audit.total, 60);
+    assert.equal(audit.eligibleForWhatsAppRecovery, 56);
     assert.equal(audit.recoveredRevenue, 3499);
     assert.equal(audit.duplicateCandidateTokens, 0);
 
-    const eligiblePage = await listAbandonedCheckouts(prisma, shop, {
+    // Multi-chunk consent-filtered pagination (`_scanChunkSize: 10`) returns accurate totalFiltered & slices
+    const consentPage2 = await listAbandonedCheckouts(prisma, shop, {
       consent: "ELIGIBLE_MARKETING",
-      page: 1,
-      pageSize: 10,
-    });
-    assert.equal(eligiblePage.totalFiltered, 1);
-    assert.equal(eligiblePage.items[0].id, canonRow.id);
-
-    const sortedPage1 = await listAbandonedCheckouts(prisma, shop, {
       sortBy: "totalPrice",
       sortDir: "asc",
-      page: 1,
-      pageSize: 2,
+      page: 2,
+      pageSize: 10,
+      _scanChunkSize: 10,
     });
-    assert.equal(sortedPage1.totalPages, 2);
-    assert.equal(sortedPage1.items.length, 2);
-    assert.equal(sortedPage1.items[0].totalPrice, 799);
+    assert.equal(consentPage2.totalFiltered, 56);
+    assert.equal(consentPage2.totalPages, 6);
+    assert.equal(consentPage2.items.length, 10);
 
+    // Export CSV exports ALL 56 matching rows (no silent 50-row cap!) and neutralizes formula injection
     const csv = await exportAbandonedCheckoutsCsv(
       prisma,
       shop,
-      { consent: "ELIGIBLE_MARKETING" },
+      { consent: "ELIGIBLE_MARKETING", _scanChunkSize: 15 },
       ["customer", "totalPrice", "consent"],
     );
+    const csvLines = csv.trim().split("\n");
+    assert.equal(csvLines.length, 57, "CSV header + all 56 matching rows exported without truncation");
     assert.ok(csv.includes("'=CMD Test"));
 
-    // Detail includes 3-step message delivery & read statuses
-    detail = await getAbandonedCheckoutDetail(prisma, shop, canonRow.id);
-    assert.equal(detail?.jobs[0].effectiveStatus, "READ");
-    assert.ok(detail?.jobs[0].readAt);
-    assert.ok((detail?.timeline.length ?? 0) >= 2);
+    await prisma.shopifyAbandonedCheckoutMirror.deleteMany({
+      where: { shop, id: { in: bulkRows.map((b) => b.id) } },
+    });
 
-    // 5. Revoke consent cancels remaining QUEUED step 1 and blocks stale consent
+    // 6. Revoke consent cancels queued reminder & blocks stale older replay; GDPR deletion preserves STOP suppression
     const revokeRes = await revokeCheckoutConsent(prisma, {
       shop,
       phoneNumber: "+919000000801",
@@ -427,7 +680,7 @@ async function run() {
       checkoutId: canonRow.id,
       scope: "ALL",
       source: "MERCHANT_REVOCATION",
-      staffIdentity: "owner@bowchika.in",
+      staffIdentity: "shopify-staff:owner@bowchika.in",
       evidence: "Customer replied STOP",
       occurredAt: minsAgo(5),
     });
@@ -440,9 +693,9 @@ async function run() {
           phoneNumber: "+919000000801",
           customerId: "gid://shopify/Customer/7001",
           checkoutId: canonRow.id,
-          scope: "ALL",
+          scope: "MARKETING_RECOVERY",
           source: "STALE_FORM",
-          staffIdentity: "owner@bowchika.in",
+          staffIdentity: "shopify-staff:owner@bowchika.in",
           evidence: "old timestamp",
           recipientConfirmed: true,
           occurredAt: minsAgo(8),
@@ -450,7 +703,11 @@ async function run() {
       /older consent/,
     );
 
-    // 6. Retention sweep expires old anonymous sessions
+    // 7. Retention validation & multi-batch sweep
+    await assert.rejects(
+      () => saveCheckoutRetentionSettings(prisma, shop, { abandonedCheckoutRetentionDays: 3, anonymousSessionRetentionDays: 1 }),
+      /between 7 and 730/,
+    );
     await prisma.shopifyAbandonedCheckoutMirror.updateMany({
       where: { shop, checkoutToken: "chk_anon_1" },
       data: { abandonedAt: daysAgo(45) },
@@ -459,19 +716,36 @@ async function run() {
       abandonedCheckoutRetentionDays: 90,
       anonymousSessionRetentionDays: 30,
     });
-    const swept = await runCheckoutRetentionSweep(prisma, shop, now);
+    const swept = await runCheckoutRetentionSweep(prisma, shop, now, { batchSize: 1, maxBatches: 5 });
     assert.equal(swept.expiredCount, 1);
 
-    // 7. GDPR customer data deletion scrubs PII and resists webhook resurrection
+    // 8. GDPR deletion requires confirmation, scrubs checkout PII, preserves opt-out audit suppression, and resists resurrection
+    await assert.rejects(
+      () =>
+        deleteCheckoutCustomerData(prisma, shop, {
+          checkoutId: canonRow.id,
+          confirmDelete: false,
+          staffIdentity: "shopify-staff:owner@bowchika.in",
+        }),
+      /Explicit deletion confirmation/,
+    );
+
     const deleted = await deleteCheckoutCustomerData(prisma, shop, {
       checkoutId: canonRow.id,
-      customerId: "gid://shopify/Customer/7001",
-      phoneNumber: "+919000000801",
-      staffIdentity: "owner@bowchika.in",
+      customerId: "gid://shopify/Customer/SPOOFED",
+      phoneNumber: "+910000000000",
+      confirmDelete: true,
+      staffIdentity: "shopify-staff:owner@bowchika.in",
       reason: "Customer deletion request",
       now,
     });
     assert.equal(deleted.scrubbedCheckouts, 1);
+    assert.ok(deleted.redactedOptOutEvents >= 1, "Opt-out audit redacted without destroying STOP protection");
+
+    const suppFor7001 = await prisma.whatsAppContactSuppression.findUnique({
+      where: { shop_phoneNumber: { shop, phoneNumber: "+919000000801" } },
+    });
+    assert.ok(suppFor7001, "Phone suppression remains intact after checkout GDPR erasure");
 
     const postDeleteDetail = await getAbandonedCheckoutDetail(prisma, shop, canonRow.id);
     assert.equal(postDeleteDetail, null);

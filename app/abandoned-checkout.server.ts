@@ -23,8 +23,11 @@ query BowchikaAbandonedCheckouts($after: String, $query: String) {
       updatedAt
       completedAt
       abandonedCheckoutUrl
+      email
+      phone
       totalPriceSet { shopMoney { amount currencyCode } }
-      shippingAddress { phone }
+      shippingAddress { phone firstName lastName }
+      billingAddress { phone firstName lastName }
       customer {
         id
         firstName
@@ -53,8 +56,11 @@ query BowchikaAbandonedCheckoutsNoUrl($after: String, $query: String) {
       createdAt
       updatedAt
       completedAt
+      email
+      phone
       totalPriceSet { shopMoney { amount currencyCode } }
-      shippingAddress { phone }
+      shippingAddress { phone firstName lastName }
+      billingAddress { phone firstName lastName }
       customer {
         id
         firstName
@@ -80,8 +86,11 @@ type AbandonedCheckoutNode = {
   updatedAt: string;
   completedAt: string | null;
   abandonedCheckoutUrl?: string | null;
+  email?: string | null;
+  phone?: string | null;
   totalPriceSet?: { shopMoney?: { amount: string; currencyCode: string } | null } | null;
-  shippingAddress?: { phone?: string | null } | null;
+  shippingAddress?: { phone?: string | null; firstName?: string | null; lastName?: string | null } | null;
+  billingAddress?: { phone?: string | null; firstName?: string | null; lastName?: string | null } | null;
   customer?: {
     id: string;
     firstName: string | null;
@@ -96,6 +105,52 @@ type AbandonedCheckoutNode = {
   } | null;
   lineItems?: { nodes?: Array<{ title: string; quantity: number }> | null } | null;
 };
+
+function buildSnapshotFromAbandonedNode(node: AbandonedCheckoutNode): NormalizedCheckoutSnapshot {
+  const shippingPhone = node.shippingAddress?.phone ? normalizeE164Phone(node.shippingAddress.phone) : null;
+  const billingPhone = node.billingAddress?.phone ? normalizeE164Phone(node.billingAddress.phone) : null;
+  const phone =
+    (node.phone ? normalizeE164Phone(node.phone) : null) ??
+    (node.customer?.defaultPhoneNumber?.phoneNumber ? normalizeE164Phone(node.customer.defaultPhoneNumber.phoneNumber) : null) ??
+    shippingPhone ??
+    billingPhone ??
+    null;
+  const emailRaw = node.email ?? node.customer?.defaultEmailAddress?.emailAddress ?? "";
+  const email = emailRaw.trim().toLowerCase().slice(0, 200) || null;
+  const name =
+    [node.customer?.firstName, node.customer?.lastName].filter(Boolean).join(" ").trim() ||
+    [node.shippingAddress?.firstName, node.shippingAddress?.lastName].filter(Boolean).join(" ").trim() ||
+    [node.billingAddress?.firstName, node.billingAddress?.lastName].filter(Boolean).join(" ").trim() ||
+    null;
+  const completedAt = node.completedAt ? new Date(node.completedAt) : null;
+  const hasIdentity = Boolean(phone || email);
+  const dropOffStage = completedAt
+    ? "COMPLETED"
+    : !hasIdentity
+      ? "ANONYMOUS"
+      : shippingPhone
+        ? "SHIPPING"
+        : "CONTACT_INFO";
+  return {
+    id: node.id,
+    checkoutToken: extractCanonicalCheckoutToken(node.abandonedCheckoutUrl) || node.id.split("/").pop() || null,
+    customerId: node.customer?.id ?? null,
+    customerEmail: email,
+    customerPhone: phone,
+    customerName: name,
+    shippingPhone,
+    billingPhone,
+    abandonedCheckoutUrl: node.abandonedCheckoutUrl ?? null,
+    totalPrice: Number(node.totalPriceSet?.shopMoney?.amount ?? 0),
+    currencyCode: node.totalPriceSet?.shopMoney?.currencyCode ?? "INR",
+    lineItemsJson: JSON.stringify(node.lineItems?.nodes ?? []),
+    completedAt,
+    createdAtShopify: node.createdAt ? new Date(node.createdAt) : null,
+    updatedAtShopify: node.updatedAt ? new Date(node.updatedAt) : null,
+    source: "SHOPIFY_NATIVE",
+    dropOffStage,
+  };
+}
 
 function extractNumericCheckoutId(id: string): string | null {
   const match = /^gid:\/\/shopify\/(?:AbandonedCheckout|Checkout)\/(\d{1,30})$/.exec(id);
@@ -728,38 +783,7 @@ export async function syncAbandonedCheckoutsBatch(
       const nodes = connection.nodes ?? [];
       const pageInfo = connection.pageInfo;
       for (const node of nodes) {
-        const shippingPhone = node.shippingAddress?.phone ? normalizeE164Phone(node.shippingAddress.phone) : null;
-        const phoneRaw = node.customer?.defaultPhoneNumber?.phoneNumber ?? node.shippingAddress?.phone ?? null;
-        const phone = phoneRaw ? normalizeE164Phone(phoneRaw) : null;
-        const email = node.customer?.defaultEmailAddress?.emailAddress?.trim().toLowerCase() ?? null;
-        const name = [node.customer?.firstName, node.customer?.lastName].filter(Boolean).join(" ").trim() || null;
-        const completedAt = node.completedAt ? new Date(node.completedAt) : null;
-        const hasIdentity = Boolean(phone || email);
-        const dropOffStage = completedAt
-          ? "COMPLETED"
-          : !hasIdentity
-            ? "ANONYMOUS"
-            : shippingPhone
-              ? "SHIPPING"
-              : "CONTACT_INFO";
-        const snapshot: NormalizedCheckoutSnapshot = {
-          id: node.id,
-          checkoutToken: extractCanonicalCheckoutToken(node.abandonedCheckoutUrl) || node.id.split("/").pop() || null,
-          customerId: node.customer?.id ?? null,
-          customerEmail: email,
-          customerPhone: phone,
-          customerName: name,
-          shippingPhone,
-          abandonedCheckoutUrl: node.abandonedCheckoutUrl ?? null,
-          totalPrice: Number(node.totalPriceSet?.shopMoney?.amount ?? 0),
-          currencyCode: node.totalPriceSet?.shopMoney?.currencyCode ?? "INR",
-          lineItemsJson: JSON.stringify(node.lineItems?.nodes ?? []),
-          completedAt,
-          createdAtShopify: node.createdAt ? new Date(node.createdAt) : null,
-          updatedAtShopify: node.updatedAt ? new Date(node.updatedAt) : null,
-          source: "SHOPIFY_NATIVE",
-          dropOffStage,
-        };
+        const snapshot = buildSnapshotFromAbandonedNode(node);
         const res = await db.$transaction(
           (tx) => upsertAbandonedCheckoutAndPlan(tx, shop, snapshot, options?.mode ?? null, now),
           { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
@@ -830,5 +854,468 @@ export async function syncAbandonedCheckoutsBatch(
       busy: false,
       error: msg,
     };
+  }
+}
+
+async function enrichSnapshotFromMirrors(tx: Tx, shop: string, snapshot: NormalizedCheckoutSnapshot): Promise<NormalizedCheckoutSnapshot> {
+  if (snapshot.customerPhone && snapshot.customerEmail && snapshot.customerName && snapshot.customerId) {
+    return snapshot;
+  }
+  let matchedCustomer: { id: string; email: string | null; phone: string | null; firstName: string | null; lastName: string | null } | null = null;
+  if (snapshot.customerId) {
+    matchedCustomer = await tx.shopifyCustomerMirror.findUnique({
+      where: { shop_id: { shop, id: snapshot.customerId } },
+      select: { id: true, email: true, phone: true, firstName: true, lastName: true },
+    });
+  } else if (snapshot.customerEmail) {
+    const byEmail = await tx.shopifyCustomerMirror.findMany({
+      where: { shop, email: snapshot.customerEmail },
+      select: { id: true, email: true, phone: true, firstName: true, lastName: true },
+      take: 2,
+    });
+    if (byEmail.length === 1) matchedCustomer = byEmail[0];
+  } else if (snapshot.customerPhone) {
+    const byPhone = await tx.shopifyCustomerMirror.findMany({
+      where: { shop, phone: snapshot.customerPhone },
+      select: { id: true, email: true, phone: true, firstName: true, lastName: true },
+      take: 2,
+    });
+    if (byPhone.length === 1) matchedCustomer = byPhone[0];
+  }
+  if (!matchedCustomer) return snapshot;
+  const mirroredPhone = matchedCustomer.phone ? normalizeE164Phone(matchedCustomer.phone) : null;
+  const mirroredEmail = matchedCustomer.email?.trim().toLowerCase() || null;
+  const mirroredName = [matchedCustomer.firstName, matchedCustomer.lastName].filter(Boolean).join(" ").trim() || null;
+  return {
+    ...snapshot,
+    customerId: snapshot.customerId ?? matchedCustomer.id,
+    customerPhone: snapshot.customerPhone ?? mirroredPhone,
+    customerEmail: snapshot.customerEmail ?? mirroredEmail,
+    customerName: snapshot.customerName ?? mirroredName,
+  };
+}
+
+/**
+ * Bounded, checkpointed historical Shopify abandonedCheckouts backfill.
+ * Never schedules automation messages (mode is fixed to null) so historical sync is safe while sending is OFF.
+ */
+export async function reconcileHistoricalAbandonedCheckoutsBatch(
+  db: PrismaClient,
+  shop: string,
+  admin: Admin,
+  options?: { maxPages?: number; reset?: boolean; now?: Date },
+) {
+  const now = options?.now ?? new Date();
+  await db.shopifyAbandonedCheckoutSyncState.upsert({
+    where: { shop },
+    create: { shop },
+    update: {},
+  });
+
+  if (options?.reset) {
+    await db.shopifyAbandonedCheckoutSyncState.update({
+      where: { shop },
+      data: {
+        backfillCursor: null,
+        backfillCompletedAt: null,
+        backfillSyncedCount: 0,
+        dedupeCursorId: null,
+        dedupeCompletedAt: null,
+        dedupeMergedCount: 0,
+        dedupeEnrichedCount: 0,
+        consecutiveErrors: 0,
+        nextAttemptAt: null,
+        lastError: null,
+      },
+    });
+  }
+
+  const preState = await db.shopifyAbandonedCheckoutSyncState.findUniqueOrThrow({ where: { shop } });
+  if (preState.backfillCompletedAt && !options?.reset) {
+    return { synced: 0, hasMore: false, alreadyCompleted: true, restrictedRecoveryUrl: false, skippedBackoff: false, busy: false, error: null };
+  }
+  if (!options?.reset && preState.nextAttemptAt && preState.nextAttemptAt > now) {
+    return { synced: 0, hasMore: Boolean(!preState.backfillCompletedAt), alreadyCompleted: false, restrictedRecoveryUrl: false, skippedBackoff: true, busy: false, error: null };
+  }
+
+  const leaseToken = randomUUID();
+  const lease = await db.shopifyAbandonedCheckoutSyncState.updateMany({
+    where: { shop, OR: [{ leaseExpiresAt: null }, { leaseExpiresAt: { lt: now } }] },
+    data: { leaseToken, leaseExpiresAt: new Date(now.getTime() + 120_000), lastRunAt: now },
+  });
+  if (lease.count !== 1) {
+    return { synced: 0, hasMore: Boolean(!preState.backfillCompletedAt), alreadyCompleted: false, restrictedRecoveryUrl: false, skippedBackoff: false, busy: true, error: null };
+  }
+
+  const maxPages = Math.max(1, Math.min(3, Math.floor(options?.maxPages ?? 1) || 1));
+  let after = preState.backfillCursor ?? null;
+  let totalSynced = 0;
+  let hasMore = false;
+  let restrictedRecoveryUrl = false;
+
+  try {
+    for (let page = 0; page < maxPages; page++) {
+      let response = await admin.graphql(abandonedCheckoutsWithUrlQuery, {
+        variables: { after, query: null },
+        signal: AbortSignal.timeout(20_000),
+      });
+      let body = (await response.json()) as {
+        errors?: Array<{ message?: string; extensions?: { code?: string } }>;
+        data?: {
+          abandonedCheckouts?: {
+            nodes?: AbandonedCheckoutNode[];
+            pageInfo?: { hasNextPage: boolean; endCursor: string | null };
+          } | null;
+        };
+      };
+      if (body.errors?.some((e) => e.extensions?.code === "ACCESS_DENIED" || /abandonedCheckoutUrl/i.test(e.message ?? ""))) {
+        restrictedRecoveryUrl = true;
+        response = await admin.graphql(abandonedCheckoutsFallbackQuery, {
+          variables: { after, query: null },
+          signal: AbortSignal.timeout(20_000),
+        });
+        body = (await response.json()) as typeof body;
+      }
+      if (body.errors?.length || !body.data?.abandonedCheckouts) {
+        const msg = body.errors?.some((e) => e.extensions?.code === "ACCESS_DENIED")
+          ? "Shopify denied access to abandonedCheckouts during historical backfill."
+          : "Shopify historical abandonedCheckouts backfill failed.";
+        const nextErrors = preState.consecutiveErrors + 1;
+        const backoffMs = Math.min(3600_000, 60_000 * 2 ** Math.min(6, nextErrors));
+        await db.shopifyAbandonedCheckoutSyncState.updateMany({
+          where: { shop, leaseToken },
+          data: {
+            consecutiveErrors: nextErrors,
+            nextAttemptAt: new Date(now.getTime() + backoffMs),
+            lastError: msg.slice(0, 1000),
+            leaseToken: null,
+            leaseExpiresAt: null,
+          },
+        });
+        return { synced: totalSynced, hasMore: false, alreadyCompleted: false, restrictedRecoveryUrl, skippedBackoff: false, busy: false, error: msg };
+      }
+
+      const connection = body.data.abandonedCheckouts;
+      const nodes = connection.nodes ?? [];
+      const pageInfo = connection.pageInfo;
+      for (const node of nodes) {
+        const rawSnapshot = buildSnapshotFromAbandonedNode(node);
+        await db.$transaction(
+          async (tx) => {
+            const enriched = await enrichSnapshotFromMirrors(tx, shop, rawSnapshot);
+            // Backfill strictly sets mode = null so no reminder messages are ever scheduled.
+            await upsertAbandonedCheckoutAndPlan(tx, shop, enriched, null, now);
+          },
+          { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+        );
+        totalSynced++;
+      }
+
+      hasMore = Boolean(pageInfo?.hasNextPage);
+      const nextCursor = hasMore ? pageInfo?.endCursor ?? null : null;
+      if (hasMore && (!nextCursor || nextCursor === after)) {
+        throw new Error("Shopify abandonedCheckouts historical backfill returned a missing or repeated cursor.");
+      }
+      after = nextCursor;
+      if (!hasMore) break;
+    }
+
+    await db.shopifyAbandonedCheckoutSyncState.updateMany({
+      where: { shop, leaseToken },
+      data: {
+        backfillCursor: hasMore ? after : null,
+        backfillCompletedAt: hasMore ? null : now,
+        backfillSyncedCount: { increment: totalSynced },
+        consecutiveErrors: 0,
+        nextAttemptAt: null,
+        lastError: null,
+        leaseToken: null,
+        leaseExpiresAt: null,
+      },
+    });
+    return { synced: totalSynced, hasMore, alreadyCompleted: false, restrictedRecoveryUrl, skippedBackoff: false, busy: false, error: null };
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : "Historical checkout backfill failed.";
+    const nextErrors = preState.consecutiveErrors + 1;
+    const backoffMs = Math.min(3600_000, 60_000 * 2 ** Math.min(6, nextErrors));
+    await db.shopifyAbandonedCheckoutSyncState.updateMany({
+      where: { shop, leaseToken },
+      data: {
+        consecutiveErrors: nextErrors,
+        nextAttemptAt: new Date(now.getTime() + backoffMs),
+        lastError: msg.slice(0, 1000),
+        leaseToken: null,
+        leaseExpiresAt: null,
+      },
+    });
+    return { synced: totalSynced, hasMore: false, alreadyCompleted: false, restrictedRecoveryUrl, skippedBackoff: false, busy: false, error: msg };
+  }
+}
+
+/**
+ * Bounded keyset-paginated mirror deduplication and genuine customer/order enrichment pass.
+ * Keeps each invocation small enough for Cloudflare Workers Free CPU budget and never schedules messages.
+ */
+export async function deduplicateAndEnrichCheckoutMirrorsBatch(
+  db: PrismaClient,
+  shop: string,
+  options?: { batchSize?: number; reset?: boolean; now?: Date },
+) {
+  const now = options?.now ?? new Date();
+  await db.shopifyAbandonedCheckoutSyncState.upsert({
+    where: { shop },
+    create: { shop },
+    update: {},
+  });
+
+  if (options?.reset) {
+    await db.shopifyAbandonedCheckoutSyncState.update({
+      where: { shop },
+      data: { dedupeCursorId: null, dedupeCompletedAt: null, dedupeMergedCount: 0, dedupeEnrichedCount: 0 },
+    });
+  }
+
+  const preState = await db.shopifyAbandonedCheckoutSyncState.findUniqueOrThrow({ where: { shop } });
+  if (preState.dedupeCompletedAt && !options?.reset) {
+    return { scanned: 0, merged: 0, enriched: 0, hasMore: false, alreadyCompleted: true, busy: false };
+  }
+
+  const leaseToken = randomUUID();
+  const lease = await db.shopifyAbandonedCheckoutSyncState.updateMany({
+    where: { shop, OR: [{ leaseExpiresAt: null }, { leaseExpiresAt: { lt: now } }] },
+    data: { leaseToken, leaseExpiresAt: new Date(now.getTime() + 120_000), lastRunAt: now },
+  });
+  if (lease.count !== 1) {
+    return { scanned: 0, merged: 0, enriched: 0, hasMore: Boolean(!preState.dedupeCompletedAt), alreadyCompleted: false, busy: true };
+  }
+
+  const batchSize = Math.max(1, Math.min(25, Math.floor(options?.batchSize ?? 25) || 25));
+  let merged = 0;
+  let enriched = 0;
+
+  try {
+    const batch = await db.shopifyAbandonedCheckoutMirror.findMany({
+      where: {
+        shop,
+        deletedAt: null,
+        ...(preState.dedupeCursorId ? { id: { gt: preState.dedupeCursorId } } : {}),
+      },
+      orderBy: [{ id: "asc" }],
+      take: batchSize,
+    });
+
+    if (batch.length) {
+      const custIds = [...new Set(batch.map((r) => r.customerId).filter((v): v is string => Boolean(v)))];
+      const emails = [...new Set(batch.map((r) => r.customerEmail?.trim().toLowerCase()).filter((v): v is string => Boolean(v)))];
+      const phones = [...new Set(batch.map((r) => r.customerPhone).filter((v): v is string => Boolean(v)))];
+      const tokens = [...new Set(batch.map((r) => r.checkoutToken || extractCanonicalCheckoutToken(r.abandonedCheckoutUrl)).filter((v): v is string => Boolean(v)))];
+
+      const [customers, siblingDuplicates, recentOrders] = await Promise.all([
+        custIds.length || emails.length || phones.length
+          ? db.shopifyCustomerMirror.findMany({
+              where: {
+                shop,
+                OR: [
+                  ...(custIds.length ? [{ id: { in: custIds } }] : []),
+                  ...(emails.length ? [{ email: { in: emails } }] : []),
+                  ...(phones.length ? [{ phone: { in: phones } }] : []),
+                ],
+              },
+              select: { id: true, email: true, phone: true, firstName: true, lastName: true },
+            })
+          : [],
+        tokens.length
+          ? db.shopifyAbandonedCheckoutMirror.findMany({
+              where: { shop, deletedAt: null, checkoutToken: { in: tokens } },
+              orderBy: [{ updatedAtShopify: "desc" }, { syncedAt: "desc" }, { id: "asc" }],
+            })
+          : [],
+        custIds.length || emails.length || phones.length
+          ? db.shopifyOrderMirror.findMany({
+              where: {
+                shop,
+                OR: [
+                  ...(custIds.length ? [{ customerId: { in: custIds } }] : []),
+                  ...(emails.length ? [{ customerEmail: { in: emails } }] : []),
+                  ...(phones.length ? [{ customerPhone: { in: phones } }] : []),
+                ],
+              },
+              select: { id: true, customerId: true, customerEmail: true, customerPhone: true, customerName: true, totalPrice: true, createdAtShopify: true },
+              orderBy: [{ createdAtShopify: "desc" }],
+              take: 100,
+            })
+          : [],
+      ]);
+
+      const custById = new Map(customers.map((c) => [c.id, c]));
+      const custByEmailCount = new Map<string, typeof customers>();
+      for (const c of customers) {
+        const em = c.email?.trim().toLowerCase();
+        if (!em) continue;
+        const list = custByEmailCount.get(em) ?? [];
+        list.push(c);
+        custByEmailCount.set(em, list);
+      }
+      const deletedDuplicateIds = new Set<string>();
+
+      for (const row of batch) {
+        if (deletedDuplicateIds.has(row.id)) continue;
+        const rowToken = row.checkoutToken || extractCanonicalCheckoutToken(row.abandonedCheckoutUrl);
+        const tokenSiblings = rowToken
+          ? siblingDuplicates.filter(
+              (s) => !deletedDuplicateIds.has(s.id) && (s.checkoutToken === rowToken || extractCanonicalCheckoutToken(s.abandonedCheckoutUrl) === rowToken),
+            )
+          : [row];
+
+        const keeper = tokenSiblings[0] ?? row;
+        const duplicates = tokenSiblings.filter((s) => s.id !== keeper.id);
+
+        await db.$transaction(async (tx) => {
+          const allInGroup = [keeper, ...duplicates];
+          const pickNonEmpty = <T,>(getter: (x: typeof row) => T | null | undefined) => {
+            for (const item of allInGroup) {
+              const v = getter(item);
+              if (v !== null && v !== undefined && v !== "") return v;
+            }
+            return null;
+          };
+
+          let nextCustomerId = pickNonEmpty((x) => x.customerId);
+          let nextEmail = pickNonEmpty((x) => x.customerEmail?.trim().toLowerCase() || null);
+          let nextPhone =
+            pickNonEmpty((x) => x.customerPhone) ??
+            pickNonEmpty((x) => x.shippingPhone) ??
+            pickNonEmpty((x) => x.billingPhone);
+          let nextName = pickNonEmpty((x) => x.customerName);
+          const nextShippingPhone = pickNonEmpty((x) => x.shippingPhone);
+          const nextBillingPhone = pickNonEmpty((x) => x.billingPhone);
+          const nextUrl = pickNonEmpty((x) => x.abandonedCheckoutUrl);
+          let nextCompletedAt = pickNonEmpty((x) => x.completedAt);
+          let nextOrderId = pickNonEmpty((x) => x.recoveryOrderId);
+          let nextRevenue = pickNonEmpty((x) => x.recoveredRevenue);
+
+          // Genuine enrichment from linked ShopifyCustomerMirror (by ID or unambiguous unique email)
+          const matchedCust =
+            (nextCustomerId ? custById.get(nextCustomerId) ?? null : null) ??
+            (nextEmail && (custByEmailCount.get(nextEmail)?.length ?? 0) === 1 ? custByEmailCount.get(nextEmail)![0] : null);
+          if (matchedCust) {
+            nextCustomerId = nextCustomerId ?? matchedCust.id;
+            nextEmail = nextEmail ?? (matchedCust.email?.trim().toLowerCase() || null);
+            nextPhone = nextPhone ?? (matchedCust.phone ? normalizeE164Phone(matchedCust.phone) : null);
+            const fullName = [matchedCust.firstName, matchedCust.lastName].filter(Boolean).join(" ").trim() || null;
+            nextName = nextName ?? fullName;
+          }
+
+          // Genuine enrichment & order recovery attribution from ShopifyOrderMirror
+          const matchedOrder = recentOrders.find(
+            (o) =>
+              o.createdAtShopify &&
+              o.createdAtShopify >= keeper.abandonedAt &&
+              ((nextCustomerId && o.customerId === nextCustomerId) ||
+                (nextPhone && o.customerPhone === nextPhone) ||
+                (nextEmail && o.customerEmail?.toLowerCase() === nextEmail)),
+          );
+          if (matchedOrder) {
+            nextCompletedAt = nextCompletedAt ?? matchedOrder.createdAtShopify ?? now;
+            nextOrderId = nextOrderId ?? matchedOrder.id;
+            nextRevenue = nextRevenue ?? matchedOrder.totalPrice;
+            nextPhone = nextPhone ?? (matchedOrder.customerPhone ? normalizeE164Phone(matchedOrder.customerPhone) : null);
+            nextEmail = nextEmail ?? (matchedOrder.customerEmail?.trim().toLowerCase() || null);
+            nextName = nextName ?? matchedOrder.customerName ?? null;
+          }
+
+          const hasIdentity = Boolean(nextPhone || nextEmail);
+          const mergedStage = resolveDropOffStage(nextCompletedAt, hasIdentity, keeper.dropOffStage, keeper.dropOffStage, Boolean(nextShippingPhone));
+          const mergedSource = allInGroup.reduce((acc, item) => mergeCheckoutSource(item.source, acc), keeper.source);
+
+          const changed =
+            duplicates.length > 0 ||
+            nextCustomerId !== keeper.customerId ||
+            nextEmail !== keeper.customerEmail ||
+            nextPhone !== keeper.customerPhone ||
+            nextName !== keeper.customerName ||
+            nextShippingPhone !== keeper.shippingPhone ||
+            nextBillingPhone !== keeper.billingPhone ||
+            nextUrl !== keeper.abandonedCheckoutUrl ||
+            (nextCompletedAt?.getTime() ?? null) !== (keeper.completedAt?.getTime() ?? null) ||
+            hasIdentity !== keeper.isIdentifiable ||
+            mergedStage !== keeper.dropOffStage ||
+            mergedSource !== keeper.source;
+
+          if (duplicates.length) {
+            const dupIds = duplicates.map((d) => d.id);
+            await tx.shopifyCheckoutHistoryEvent.updateMany({
+              where: { shop, checkoutId: { in: dupIds } },
+              data: { checkoutId: keeper.id },
+            });
+            // Keep existing jobs pointing cleanly to canonical checkout ID when no conflicting unique key exists.
+            await tx.automationTestJob.updateMany({
+              where: { shop, checkoutId: { in: dupIds } },
+              data: { checkoutId: keeper.id, subjectId: keeper.id },
+            });
+            await tx.shopifyAbandonedCheckoutMirror.deleteMany({
+              where: { shop, id: { in: dupIds } },
+            });
+            for (const dupId of dupIds) deletedDuplicateIds.add(dupId);
+            merged += dupIds.length;
+          }
+
+          if (changed) {
+            await tx.shopifyAbandonedCheckoutMirror.update({
+              where: { id: keeper.id },
+              data: {
+                checkoutToken: rowToken,
+                customerId: nextCustomerId,
+                customerEmail: nextEmail,
+                customerPhone: nextPhone,
+                customerName: nextName,
+                shippingPhone: nextShippingPhone,
+                billingPhone: nextBillingPhone,
+                abandonedCheckoutUrl: nextUrl,
+                completedAt: nextCompletedAt,
+                recoveryOrderId: nextOrderId,
+                recoveredRevenue: nextRevenue,
+                recoveryAttributedAt: nextOrderId && !keeper.recoveryAttributedAt ? now : keeper.recoveryAttributedAt,
+                isIdentifiable: hasIdentity,
+                anonymousSession: !hasIdentity,
+                dropOffStage: mergedStage,
+                source: mergedSource,
+                syncedAt: now,
+              },
+            });
+            if (
+              nextPhone !== keeper.customerPhone ||
+              nextEmail !== keeper.customerEmail ||
+              nextName !== keeper.customerName ||
+              nextCustomerId !== keeper.customerId
+            ) {
+              enriched++;
+            }
+          }
+        });
+      }
+    }
+
+    const hasMore = batch.length === batchSize;
+    const nextCursor = hasMore ? batch[batch.length - 1].id : null;
+    await db.shopifyAbandonedCheckoutSyncState.updateMany({
+      where: { shop, leaseToken },
+      data: {
+        dedupeCursorId: nextCursor,
+        dedupeCompletedAt: hasMore ? null : now,
+        dedupeMergedCount: { increment: merged },
+        dedupeEnrichedCount: { increment: enriched },
+        leaseToken: null,
+        leaseExpiresAt: null,
+      },
+    });
+
+    return { scanned: batch.length, merged, enriched, hasMore, alreadyCompleted: false, busy: false };
+  } catch (err) {
+    await db.shopifyAbandonedCheckoutSyncState.updateMany({
+      where: { shop, leaseToken },
+      data: { leaseToken: null, leaseExpiresAt: null, lastError: err instanceof Error ? err.message.slice(0, 1000) : "Dedupe batch failed" },
+    });
+    throw err;
   }
 }
