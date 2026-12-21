@@ -23,8 +23,6 @@ query BowchikaAbandonedCheckouts($after: String, $query: String) {
       updatedAt
       completedAt
       abandonedCheckoutUrl
-      email
-      phone
       totalPriceSet { shopMoney { amount currencyCode } }
       shippingAddress { phone firstName lastName }
       billingAddress { phone firstName lastName }
@@ -56,8 +54,6 @@ query BowchikaAbandonedCheckoutsNoUrl($after: String, $query: String) {
       createdAt
       updatedAt
       completedAt
-      email
-      phone
       totalPriceSet { shopMoney { amount currencyCode } }
       shippingAddress { phone firstName lastName }
       billingAddress { phone firstName lastName }
@@ -80,14 +76,17 @@ query BowchikaAbandonedCheckoutsNoUrl($after: String, $query: String) {
   }
 }`;
 
+export const ABANDONED_CHECKOUT_GRAPHQL_QUERIES = {
+  withUrl: abandonedCheckoutsWithUrlQuery,
+  fallback: abandonedCheckoutsFallbackQuery,
+} as const;
+
 type AbandonedCheckoutNode = {
   id: string;
   createdAt: string;
   updatedAt: string;
   completedAt: string | null;
   abandonedCheckoutUrl?: string | null;
-  email?: string | null;
-  phone?: string | null;
   totalPriceSet?: { shopMoney?: { amount: string; currencyCode: string } | null } | null;
   shippingAddress?: { phone?: string | null; firstName?: string | null; lastName?: string | null } | null;
   billingAddress?: { phone?: string | null; firstName?: string | null; lastName?: string | null } | null;
@@ -110,12 +109,11 @@ function buildSnapshotFromAbandonedNode(node: AbandonedCheckoutNode): Normalized
   const shippingPhone = node.shippingAddress?.phone ? normalizeE164Phone(node.shippingAddress.phone) : null;
   const billingPhone = node.billingAddress?.phone ? normalizeE164Phone(node.billingAddress.phone) : null;
   const phone =
-    (node.phone ? normalizeE164Phone(node.phone) : null) ??
     (node.customer?.defaultPhoneNumber?.phoneNumber ? normalizeE164Phone(node.customer.defaultPhoneNumber.phoneNumber) : null) ??
     shippingPhone ??
     billingPhone ??
     null;
-  const emailRaw = node.email ?? node.customer?.defaultEmailAddress?.emailAddress ?? "";
+  const emailRaw = node.customer?.defaultEmailAddress?.emailAddress ?? "";
   const email = emailRaw.trim().toLowerCase().slice(0, 200) || null;
   const name =
     [node.customer?.firstName, node.customer?.lastName].filter(Boolean).join(" ").trim() ||
@@ -704,6 +702,53 @@ export async function shouldPollAbandonedCheckouts(db: PrismaClient, shop: strin
   return null;
 }
 
+async function fetchAbandonedCheckoutsPage(
+  admin: Admin,
+  variables: { after: string | null; queryFilter: string | null },
+  defaultFailMessage: string,
+) {
+  let restrictedRecoveryUrl = false;
+  let response = await admin.graphql(abandonedCheckoutsWithUrlQuery, {
+    variables: { after: variables.after, query: variables.queryFilter },
+    signal: AbortSignal.timeout(20_000),
+  });
+  let body = (await response.json()) as {
+    errors?: Array<{ message?: string; extensions?: { code?: string } }>;
+    data?: {
+      abandonedCheckouts?: {
+        nodes?: AbandonedCheckoutNode[];
+        pageInfo?: { hasNextPage: boolean; endCursor: string | null };
+      } | null;
+    };
+  };
+
+  if (body.errors?.some((e) => e.extensions?.code === "ACCESS_DENIED" || /abandonedCheckoutUrl/i.test(e.message ?? ""))) {
+    restrictedRecoveryUrl = true;
+    response = await admin.graphql(abandonedCheckoutsFallbackQuery, {
+      variables: { after: variables.after, query: variables.queryFilter },
+      signal: AbortSignal.timeout(20_000),
+    });
+    body = (await response.json()) as typeof body;
+  }
+
+  if (body.errors?.length || !body.data?.abandonedCheckouts) {
+    const denied = Boolean(body.errors?.some((e) => e.extensions?.code === "ACCESS_DENIED"));
+    const gqlMsg = body.errors?.map((e) => e.message).filter(Boolean).join("; ");
+    const msg = denied
+      ? "Shopify denied access to abandonedCheckouts. Ensure read_orders scope and Protected Customer Data approval."
+      : gqlMsg
+        ? `${defaultFailMessage} (${gqlMsg})`.slice(0, 1000)
+        : defaultFailMessage;
+    return { ok: false as const, restrictedRecoveryUrl, denied, error: msg };
+  }
+
+  return {
+    ok: true as const,
+    restrictedRecoveryUrl,
+    connection: body.data.abandonedCheckouts,
+  };
+}
+
 export async function syncAbandonedCheckoutsBatch(
   db: PrismaClient,
   shop: string,
@@ -756,34 +801,13 @@ export async function syncAbandonedCheckoutsBatch(
 
   try {
     for (let page = 0; page < maxPages; page++) {
-      let response = await admin.graphql(abandonedCheckoutsWithUrlQuery, {
-        variables: { after, query: queryFilter },
-        signal: AbortSignal.timeout(20_000),
-      });
-      let body = (await response.json()) as {
-        errors?: Array<{ message?: string; extensions?: { code?: string } }>;
-        data?: {
-          abandonedCheckouts?: {
-            nodes?: AbandonedCheckoutNode[];
-            pageInfo?: { hasNextPage: boolean; endCursor: string | null };
-          } | null;
-        };
-      };
-
-      if (body.errors?.some((e) => e.extensions?.code === "ACCESS_DENIED" || /abandonedCheckoutUrl/i.test(e.message ?? ""))) {
-        restrictedRecoveryUrl = true;
-        response = await admin.graphql(abandonedCheckoutsFallbackQuery, {
-          variables: { after, query: queryFilter },
-          signal: AbortSignal.timeout(20_000),
-        });
-        body = (await response.json()) as typeof body;
-      }
-
-      if (body.errors?.length || !body.data?.abandonedCheckouts) {
-        const denied = body.errors?.some((e) => e.extensions?.code === "ACCESS_DENIED");
-        const msg = denied
-          ? "Shopify denied access to abandonedCheckouts. Ensure read_orders scope and Protected Customer Data approval."
-          : "Shopify abandonedCheckouts query failed.";
+      const pageRes = await fetchAbandonedCheckoutsPage(
+        admin,
+        { after, queryFilter },
+        "Shopify abandonedCheckouts query failed.",
+      );
+      if (pageRes.restrictedRecoveryUrl) restrictedRecoveryUrl = true;
+      if (!pageRes.ok) {
         const nextErrors = preState.consecutiveErrors + 1;
         const backoffMs = Math.min(3600_000, 60_000 * 2 ** Math.min(6, nextErrors));
         await db.shopifyAbandonedCheckoutSyncState.updateMany({
@@ -791,7 +815,7 @@ export async function syncAbandonedCheckoutsBatch(
           data: {
             consecutiveErrors: nextErrors,
             nextAttemptAt: new Date(now.getTime() + backoffMs),
-            lastError: msg.slice(0, 1000),
+            lastError: pageRes.error.slice(0, 1000),
             leaseToken: null,
             leaseExpiresAt: null,
           },
@@ -801,14 +825,14 @@ export async function syncAbandonedCheckoutsBatch(
           planned: totalPlanned,
           hasMore: false,
           restrictedRecoveryUrl,
-          accessDenied: Boolean(denied),
+          accessDenied: pageRes.denied,
           skippedBackoff: false,
           busy: false,
-          error: msg,
+          error: pageRes.error,
         };
       }
 
-      const connection = body.data.abandonedCheckouts;
+      const connection = pageRes.connection;
       const nodes = connection.nodes ?? [];
       const pageInfo = connection.pageInfo;
       for (const node of nodes) {
@@ -984,31 +1008,13 @@ export async function reconcileHistoricalAbandonedCheckoutsBatch(
 
   try {
     for (let page = 0; page < maxPages; page++) {
-      let response = await admin.graphql(abandonedCheckoutsWithUrlQuery, {
-        variables: { after, query: null },
-        signal: AbortSignal.timeout(20_000),
-      });
-      let body = (await response.json()) as {
-        errors?: Array<{ message?: string; extensions?: { code?: string } }>;
-        data?: {
-          abandonedCheckouts?: {
-            nodes?: AbandonedCheckoutNode[];
-            pageInfo?: { hasNextPage: boolean; endCursor: string | null };
-          } | null;
-        };
-      };
-      if (body.errors?.some((e) => e.extensions?.code === "ACCESS_DENIED" || /abandonedCheckoutUrl/i.test(e.message ?? ""))) {
-        restrictedRecoveryUrl = true;
-        response = await admin.graphql(abandonedCheckoutsFallbackQuery, {
-          variables: { after, query: null },
-          signal: AbortSignal.timeout(20_000),
-        });
-        body = (await response.json()) as typeof body;
-      }
-      if (body.errors?.length || !body.data?.abandonedCheckouts) {
-        const msg = body.errors?.some((e) => e.extensions?.code === "ACCESS_DENIED")
-          ? "Shopify denied access to abandonedCheckouts during historical backfill."
-          : "Shopify historical abandonedCheckouts backfill failed.";
+      const pageRes = await fetchAbandonedCheckoutsPage(
+        admin,
+        { after, queryFilter: null },
+        "Shopify historical abandonedCheckouts backfill failed.",
+      );
+      if (pageRes.restrictedRecoveryUrl) restrictedRecoveryUrl = true;
+      if (!pageRes.ok) {
         const nextErrors = preState.consecutiveErrors + 1;
         const backoffMs = Math.min(3600_000, 60_000 * 2 ** Math.min(6, nextErrors));
         await db.shopifyAbandonedCheckoutSyncState.updateMany({
@@ -1016,15 +1022,15 @@ export async function reconcileHistoricalAbandonedCheckoutsBatch(
           data: {
             consecutiveErrors: nextErrors,
             nextAttemptAt: new Date(now.getTime() + backoffMs),
-            lastError: msg.slice(0, 1000),
+            lastError: pageRes.error.slice(0, 1000),
             leaseToken: null,
             leaseExpiresAt: null,
           },
         });
-        return { synced: totalSynced, hasMore: false, alreadyCompleted: false, restrictedRecoveryUrl, skippedBackoff: false, busy: false, error: msg };
+        return { synced: totalSynced, hasMore: false, alreadyCompleted: false, restrictedRecoveryUrl, skippedBackoff: false, busy: false, error: pageRes.error };
       }
 
-      const connection = body.data.abandonedCheckouts;
+      const connection = pageRes.connection;
       const nodes = connection.nodes ?? [];
       const pageInfo = connection.pageInfo;
       for (const node of nodes) {

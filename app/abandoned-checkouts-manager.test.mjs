@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { buildSchema, parse, validate } from "graphql";
 import prisma from "./db.server.ts";
 import {
   auditAbandonedCheckouts,
@@ -12,6 +13,7 @@ import {
   saveCheckoutRetentionSettings,
 } from "./abandoned-checkouts-manager.server.ts";
 import {
+  ABANDONED_CHECKOUT_GRAPHQL_QUERIES,
   applyCheckoutDeduplicationBatch,
   cancelAbandonedCheckoutJobsForOrder,
   enrichCheckoutContactsBatch,
@@ -45,11 +47,136 @@ async function cleanupShop() {
   await prisma.whatsAppDeliverySettings.deleteMany({ where: { shop } });
 }
 
+const shopifyAbandonedCheckoutSchema = buildSchema(`
+  scalar DateTime
+  scalar URL
+  scalar Decimal
+  scalar UnsignedInt64
+
+  enum AbandonedCheckoutSortKeys {
+    CREATED_AT
+    ID
+    RELEVANCE
+  }
+
+  enum CustomerMarketingConsentState {
+    NOT_SUBSCRIBED
+    PENDING
+    SUBSCRIBED
+    UNSUBSCRIBED
+    REDACTED
+    INVALID
+  }
+
+  type PageInfo {
+    hasNextPage: Boolean!
+    hasPreviousPage: Boolean!
+    startCursor: String
+    endCursor: String
+  }
+
+  type MoneyV2 {
+    amount: Decimal!
+    currencyCode: String!
+  }
+
+  type MoneyBag {
+    shopMoney: MoneyV2!
+    presentmentMoney: MoneyV2!
+  }
+
+  type MailingAddress {
+    phone: String
+    firstName: String
+    lastName: String
+    address1: String
+    city: String
+    country: String
+  }
+
+  type CustomerEmailAddress {
+    emailAddress: String
+  }
+
+  type CustomerConsentState {
+    state: CustomerMarketingConsentState
+    updatedAt: DateTime
+  }
+
+  type CustomerPhoneNumber {
+    phoneNumber: String
+    whatsAppMarketingConsent: CustomerConsentState
+  }
+
+  type Customer {
+    id: ID!
+    firstName: String
+    lastName: String
+    numberOfOrders: UnsignedInt64!
+    amountSpent: MoneyV2!
+    defaultEmailAddress: CustomerEmailAddress
+    defaultPhoneNumber: CustomerPhoneNumber
+  }
+
+  type AbandonedCheckoutLineItem {
+    id: ID!
+    title: String!
+    quantity: Int!
+  }
+
+  type AbandonedCheckoutLineItemConnection {
+    nodes: [AbandonedCheckoutLineItem!]!
+  }
+
+  type AbandonedCheckout {
+    id: ID!
+    createdAt: DateTime!
+    updatedAt: DateTime!
+    completedAt: DateTime
+    abandonedCheckoutUrl: URL!
+    totalPriceSet: MoneyBag!
+    shippingAddress: MailingAddress
+    billingAddress: MailingAddress
+    customer: Customer
+    lineItems(first: Int): AbandonedCheckoutLineItemConnection!
+  }
+
+  type AbandonedCheckoutConnection {
+    pageInfo: PageInfo!
+    nodes: [AbandonedCheckout!]!
+  }
+
+  type Query {
+    abandonedCheckouts(
+      first: Int
+      after: String
+      sortKey: AbandonedCheckoutSortKeys
+      query: String
+    ): AbandonedCheckoutConnection!
+  }
+`);
+
 async function run() {
   await cleanupShop();
   const now = new Date();
 
   try {
+    // 0. Validate both production GraphQL queries against Shopify Admin GraphQL schema (catches unsupported top-level email/phone or bad nested fields).
+    for (const [label, querySource] of Object.entries(ABANDONED_CHECKOUT_GRAPHQL_QUERIES)) {
+      const stripped = querySource.replace(/^#graphql\s*/i, "");
+      const ast = parse(stripped);
+      const schemaErrors = validate(shopifyAbandonedCheckoutSchema, ast);
+      assert.deepEqual(
+        schemaErrors.map((e) => e.message),
+        [],
+        `ABANDONED_CHECKOUT_GRAPHQL_QUERIES.${label} must have zero GraphQL schema errors`,
+      );
+      assert.equal(
+        /\n\s*(email|phone)\s*\n/.test(stripped),
+        false,
+        `ABANDONED_CHECKOUT_GRAPHQL_QUERIES.${label} must not request unsupported top-level email/phone fields on AbandonedCheckout`,
+      );
+    }
     // 1. Anonymous vs Identifiable & zero contact/source fabrication
     const anonWebhook = extractCheckoutSnapshotFromWebhook({
       token: "chk_anon_1",
@@ -118,8 +245,6 @@ async function run() {
                       updatedAt: minsAgo(30).toISOString(),
                       completedAt: null,
                       abandonedCheckoutUrl: "https://bowchika.in/checkouts/cn/tok_canon_mgr/recover",
-                      email: "alice@test.invalid",
-                      phone: "+919000000801",
                       totalPriceSet: { shopMoney: { amount: "2199.00", currencyCode: "INR" } },
                       shippingAddress: { phone: "+919000000801", firstName: "=CMD", lastName: "Test" },
                       billingAddress: { phone: null, firstName: null, lastName: null },
@@ -149,6 +274,61 @@ async function run() {
     assert.equal(syncRes.synced, 1);
     assert.equal(syncRes.planned, 0);
 
+    // Verify GraphQL schema/transport error handling, backoff, lease release, and recovery (with fallback URL restriction).
+    const brokenAdmin = {
+      graphql: async () => ({
+        json: async () => ({
+          errors: [{ message: "Field 'email' doesn't exist on type 'AbandonedCheckout'" }],
+        }),
+      }),
+    };
+    const errRes = await syncAbandonedCheckoutsBatch(prisma, shop, brokenAdmin, { mode: null, force: true, maxPages: 1, now: minsAgo(29) });
+    assert.ok(errRes.error && errRes.error.includes("Field 'email'"));
+    const backoffRes = await syncAbandonedCheckoutsBatch(prisma, shop, mockAdmin, { mode: null, maxPages: 1, now: minsAgo(28) });
+    assert.equal(backoffRes.skippedBackoff, true);
+    const accessDeniedUrlAdmin = {
+      graphql: async (query) => {
+        if (!String(query).includes("BowchikaAbandonedCheckoutsNoUrl")) {
+          return {
+            json: async () => ({
+              errors: [{ message: "Access denied for abandonedCheckoutUrl", extensions: { code: "ACCESS_DENIED" } }],
+            }),
+          };
+        }
+        return {
+          json: async () => ({
+            data: {
+              abandonedCheckouts: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [
+                  {
+                    id: "gid://shopify/AbandonedCheckout/999002",
+                    createdAt: minsAgo(40).toISOString(),
+                    updatedAt: minsAgo(27).toISOString(),
+                    completedAt: null,
+                    totalPriceSet: { shopMoney: { amount: "899.00", currencyCode: "INR" } },
+                    shippingAddress: { phone: "+919000000812", firstName: "Tara", lastName: "Roy" },
+                    billingAddress: null,
+                    customer: null,
+                    lineItems: { nodes: [{ title: "Cotton Kurta", quantity: 1 }] },
+                  },
+                ],
+              },
+            },
+          }),
+        };
+      },
+    };
+    const recoveredSync = await syncAbandonedCheckoutsBatch(prisma, shop, accessDeniedUrlAdmin, { mode: null, force: true, maxPages: 1, now: minsAgo(27) });
+    assert.equal(recoveredSync.synced, 1);
+    assert.equal(recoveredSync.restrictedRecoveryUrl, true);
+    assert.equal(recoveredSync.error, null);
+    const fallbackNode = await prisma.shopifyAbandonedCheckoutMirror.findUniqueOrThrow({ where: { id: "gid://shopify/AbandonedCheckout/999002" } });
+    assert.equal(fallbackNode.customerPhone, "+919000000812");
+    assert.equal(fallbackNode.customerName, "Tara Roy");
+    await prisma.shopifyCheckoutHistoryEvent.deleteMany({ where: { shop, checkoutId: "gid://shopify/AbandonedCheckout/999002" } });
+    await prisma.shopifyAbandonedCheckoutMirror.delete({ where: { id: "gid://shopify/AbandonedCheckout/999002" } });
+
     // 3. Checkpointed historical backfill + mirror deduplication & genuine customer contact enrichment (0 messages scheduled)
     let backfillCalls = 0;
     const backfillAdmin = {
@@ -169,8 +349,6 @@ async function run() {
                       updatedAt: daysAgo(15).toISOString(),
                       completedAt: null,
                       abandonedCheckoutUrl: "https://bowchika.in/checkouts/cn/tok_bf_1/recover",
-                      email: null,
-                      phone: null,
                       totalPriceSet: { shopMoney: { amount: "1299.00", currencyCode: "INR" } },
                       shippingAddress: null,
                       billingAddress: { phone: "+919000000811", firstName: "Neha", lastName: "Rao" },
