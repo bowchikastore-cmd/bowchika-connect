@@ -40,6 +40,7 @@ export default function App() {
             <s-link {...workspaceLinkProps}>Dashboard</s-link>
             <s-link href="/app/campaigns">Campaigns</s-link>
             <s-link href="/app/automations">Automations</s-link>
+            <s-link href="/app/abandoned-checkouts">Abandoned Checkouts</s-link>
             <s-link href="/app/inbox">Inbox</s-link>
             <s-link href="/app/logs">Message Logs</s-link>
             <s-link href="/app/settings">Settings</s-link>

@@ -51,6 +51,8 @@ jobs:
         run: node app/theme-palette.test.mjs
       - name: Durable automation simulation regression
         run: npx vite-node app/run-db-regression.mjs automation-test-engine
+      - name: Abandoned checkouts manager regression
+        run: npx vite-node app/run-db-regression.mjs abandoned-checkouts-manager
       - name: Bulk approved templates regression
         run: npx vite-node app/run-db-regression.mjs template-sync
       - name: Build server entry for Worker type resolution
@@ -134,12 +136,16 @@ jobs:
         run: node app/theme-palette.test.mjs
       - name: Durable automation simulation regression
         run: npx vite-node app/run-db-regression.mjs automation-test-engine
+      - name: Abandoned checkouts manager regression
+        run: npx vite-node app/run-db-regression.mjs abandoned-checkouts-manager
       - name: Bulk approved templates regression
         run: npx vite-node app/run-db-regression.mjs template-sync
       - name: Build server entry for Worker type resolution
         run: npm run build
       - name: Typecheck against PostgreSQL generated client
         run: npm run typecheck
+      - name: Abandoned checkouts manager regression against PostgreSQL
+        run: npx vite-node app/run-db-regression.mjs abandoned-checkouts-manager
       - name: WhatsApp safety and webhook tests against PostgreSQL
         run: npx vite-node app/run-db-regression.mjs whatsapp-safety
       - name: Campaign worker dispatch and recovery tests against PostgreSQL

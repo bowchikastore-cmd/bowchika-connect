@@ -3,7 +3,12 @@ import {unauthenticated} from "./shopify.server";
 import {upsertMirrorRows} from "./mirror-sync.server";
 import {normalizeE164Phone} from "./whatsapp-shared";
 import {buildUpdatedAtSearchQuery,getIncrementalSyncSince} from "./shopify-sync.shared";
-import {shouldPollAbandonedCheckouts,syncAbandonedCheckoutsBatch} from "./abandoned-checkout.server";
+import {
+  previewCheckoutDeduplicationBatch,
+  reconcileHistoricalAbandonedCheckoutsBatch,
+  shouldPollAbandonedCheckouts,
+  syncAbandonedCheckoutsBatch,
+} from "./abandoned-checkout.server";
 import {isShipmentReconciliationDue,reconcileActiveShipmentsBatch,shouldReconcileShipments} from "./shipment-reconciliation.server";
 type Admin=Awaited<ReturnType<typeof unauthenticated.admin>>["admin"];
 type SyncIntent="sync"|"sync-incremental"|"sync-next";
@@ -493,17 +498,30 @@ export async function runScheduledShopifySync(shop:string,now=new Date()) {
         if (res.hasMore) dueCount = 1;
       }
     }
+    // Decouple abandoned checkout data collection from automation sending:
+    // keep Shopify mirror & historical backfill synced even while sending is OFF (mode: null).
     const checkoutMode = await shouldPollAbandonedCheckouts(prisma, shop);
-    if (checkoutMode) {
-      const state = await prisma.shopifyAbandonedCheckoutSyncState.findUnique({where:{shop}});
+    const hasShopSession = Boolean(checkoutMode || job || await prisma.session.findFirst({ where: { shop }, select: { id: true } }));
+    if (hasShopSession) {
+      const state = await prisma.shopifyAbandonedCheckoutSyncState.findUnique({ where: { shop } });
       const resumingSweep = Boolean(state?.cursor && state.windowSince);
       const intervalElapsed = !state?.lastCompletedAt || now.getTime() - state.lastCompletedAt.getTime() >= 15 * 60_000;
       const backoffBlocked = Boolean(state?.nextAttemptAt && state.nextAttemptAt > now);
       if (!backoffBlocked && (resumingSweep || intervalElapsed)) {
-        const {admin}=await unauthenticated.admin(shop);
+        const { admin } = await unauthenticated.admin(shop);
         const checkoutSync = await syncAbandonedCheckoutsBatch(prisma, shop, admin, { mode: checkoutMode, maxPages: 1, now });
         if (checkoutSync.synced > 0 || checkoutSync.hasMore) processed = 1;
         if (checkoutSync.hasMore) dueCount = 1;
+      } else if (!backoffBlocked && !state?.backfillCompletedAt) {
+        const { admin } = await unauthenticated.admin(shop);
+        const backfillRes = await reconcileHistoricalAbandonedCheckoutsBatch(prisma, shop, admin, { maxPages: 1, now });
+        if (backfillRes.synced > 0 || backfillRes.hasMore) processed = 1;
+        if (backfillRes.hasMore) dueCount = 1;
+      } else if (!backoffBlocked && !state?.dedupeDryRunAt) {
+        // Non-destructive dry-run scan only; merges remain gated behind merchant review & approval.
+        const dryRunRes = await previewCheckoutDeduplicationBatch(prisma, shop, { batchSize: 25, now });
+        if (dryRunRes.scanned > 0 || dryRunRes.hasMore) processed = 1;
+        if (dryRunRes.hasMore) dueCount = 1;
       }
     }
     return { processed, dueCount };

@@ -32,6 +32,9 @@ export type LifecycleEventHints = {
   customerPhone?: string | null;
   customerEmail?: string | null;
   customerName?: string | null;
+  orderCheckoutId?: string | null;
+  orderCheckoutToken?: string | null;
+  orderTotal?: number | null;
   hasEmail?: boolean | null;
   customerNumberOfOrders?: number | null;
   permissionSignal?: OrderPermissionSignal | null;
@@ -226,9 +229,12 @@ async function captureAndPlanEvent(db:PrismaClient,shop:string,receipt:Receipt,m
     if (event.topic === "ORDERS_CREATE" || event.topic === "ORDERS_PAID") {
       await cancelAbandonedCheckoutJobsForOrder(tx, shop, {
         orderId: event.orderId,
+        checkoutId: hints?.orderCheckoutId,
+        checkoutToken: hints?.orderCheckoutToken,
         customerId: hints?.customerId,
         phone: hints?.customerPhone,
         email: hints?.customerEmail,
+        orderTotal: hints?.orderTotal,
         now,
       });
     }

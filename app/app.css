@@ -1802,3 +1802,24 @@ dialog.bc-dialog::backdrop {
 .wa-table th, .wa-table td { padding:11px 14px; font-size:13px; }
 .wa-inline-stats { display:flex; gap:10px; flex-wrap:wrap; font-size:12px; color:var(--bc-muted); font-variant-numeric:tabular-nums; }
 .wa-inline-stats strong { color:var(--bc-text); }
+.wa-tabs a.wa-tab-link { display:inline-flex; align-items:center; padding:8px 14px; border-radius:9px; border:1px solid transparent; color:var(--bc-muted); text-decoration:none; font-size:13px; font-weight:600; white-space:nowrap; }
+.wa-tabs a.wa-tab-link:hover { color:var(--bc-text); background:var(--bc-surface-muted); }
+.wa-tabs a.wa-tab-link[aria-current="page"] { background:var(--bc-surface-muted); border-color:var(--bc-border-strong, var(--bc-border)); color:var(--bc-heading); }
+
+/* Abandoned Checkouts Manager */
+.bc-ac-filter-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:10px; width:100%; }
+.bc-ac-filter-grid label { display:grid; gap:4px; font-size:12px; color:var(--bc-muted); }
+.bc-ac-shell { display:grid; grid-template-columns:minmax(0,1fr); gap:14px; align-items:start; }
+.bc-ac-shell.has-detail { grid-template-columns:minmax(0, 1.45fr) minmax(340px, 1fr); }
+.bc-ac-detail { display:grid; gap:12px; padding:16px; border:1px solid var(--bc-border); border-radius:14px; background:var(--bc-surface); position:sticky; top:12px; max-height:calc(100dvh - 48px); overflow:auto; }
+.bc-ac-subcard { display:grid; gap:8px; padding:12px; border:1px solid var(--bc-border); border-radius:10px; background:var(--bc-bg); }
+.bc-ac-subcard h3 { margin:0; font-size:13px; color:var(--bc-heading); }
+.bc-ac-timeline-item { display:grid; gap:2px; padding:8px 0; border-top:1px solid var(--bc-border); font-size:12px; }
+.bc-ac-timeline-item:first-child { border-top:0; padding-top:0; }
+.bc-ac-col-chips { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+.bc-ac-col-chip { display:inline-flex; align-items:center; gap:6px; font-size:12px; padding:4px 9px; border-radius:999px; border:1px solid var(--bc-border); background:var(--bc-surface-muted); color:var(--bc-text); cursor:pointer; }
+.bc-ac-col-chip input { width:auto !important; margin:0; }
+@media(max-width:1180px) {
+  .bc-ac-shell.has-detail { grid-template-columns:minmax(0,1fr); }
+  .bc-ac-detail { position:static; max-height:none; }
+}

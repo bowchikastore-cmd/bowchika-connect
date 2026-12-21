@@ -281,6 +281,8 @@ model WhatsAppDeliverySettings {
   automationOwnerOnly Boolean @default(true)
   automationOwnerPhone String?
   automationAudienceChangedAt DateTime?
+  abandonedCheckoutRetentionDays Int @default(90)
+  anonymousSessionRetentionDays Int @default(30)
   lastWorkerAt DateTime?
   lastWorkerResult String?
 }
@@ -366,16 +368,27 @@ model AutomationTestJob {
 }
 
 model ShopifyAbandonedCheckoutSyncState {
-  shop              String    @id
-  cursor            String?
-  windowSince       DateTime?
-  leaseToken        String?
-  leaseExpiresAt    DateTime?
-  consecutiveErrors Int       @default(0)
-  nextAttemptAt     DateTime?
-  lastError         String?
-  lastRunAt         DateTime?
-  lastCompletedAt   DateTime?
+  shop                String    @id
+  cursor              String?
+  windowSince         DateTime?
+  leaseToken          String?
+  leaseExpiresAt      DateTime?
+  consecutiveErrors   Int       @default(0)
+  nextAttemptAt       DateTime?
+  lastError           String?
+  lastRunAt           DateTime?
+  lastCompletedAt     DateTime?
+  backfillCursor      String?
+  backfillCompletedAt DateTime?
+  backfillSyncedCount Int       @default(0)
+  dedupeCursorId          String?
+  dedupeCompletedAt       DateTime?
+  dedupeMergedCount       Int       @default(0)
+  dedupeEnrichedCount     Int       @default(0)
+  dedupeDryRunAt          DateTime?
+  dedupeDryRunReviewedAt  DateTime?
+  dedupeDryRunReviewedBy  String?
+  dedupeDryRunReportJson  String?
 }
 
 model AutomationRetentionState {
@@ -406,12 +419,28 @@ model ShopifyAbandonedCheckoutMirror {
   updatedAtShopify DateTime?
   abandonedAt DateTime
   syncedAt DateTime @default(now())
+  source String @default("UNKNOWN")
+  dropOffStage String @default("UNKNOWN")
+  isIdentifiable Boolean @default(false)
+  anonymousSession Boolean @default(false)
+  billingPhone String?
+  shippingPhone String?
+  recoveryOrderId String?
+  recoveredRevenue Float?
+  recoveryAttributedAt DateTime?
+  lastEventAt DateTime?
+  expiredAt DateTime?
+  deletedAt DateTime?
 
   @@unique([shop, id])
   @@index([shop, abandonedAt])
   @@index([shop, completedAt, updatedAtShopify])
   @@index([shop, customerPhone])
   @@index([shop, customerEmail])
+  @@index([shop, isIdentifiable, abandonedAt])
+  @@index([shop, source, abandonedAt])
+  @@index([shop, dropOffStage, abandonedAt])
+  @@index([shop, checkoutToken])
 }
 
 model WhatsAppDeliveryPrice {
@@ -455,4 +484,41 @@ model WhatsAppTransactionalPermission {
   @@unique([shop, phoneNumber])
   @@index([shop, customerId])
   @@index([shop, orderId])
+}
+
+model ShopifyCheckoutHistoryEvent {
+  id             String   @id @default(cuid())
+  shop           String
+  checkoutId     String
+  eventType      String
+  source         String?
+  stage          String?
+  payloadSummary String?
+  occurredAt     DateTime
+  createdAt      DateTime @default(now())
+
+  @@index([shop, checkoutId, occurredAt])
+  @@index([shop, occurredAt])
+}
+
+model WhatsAppConsentAuditEvent {
+  id                String   @id @default(cuid())
+  shop              String
+  phoneNumber       String
+  customerId        String?
+  checkoutId        String?
+  orderId           String?
+  scope             String
+  action            String
+  source            String
+  staffIdentity     String?
+  evidence          String
+  shopifySyncStatus String?
+  shopifySyncError  String?
+  occurredAt        DateTime
+  createdAt         DateTime @default(now())
+
+  @@index([shop, phoneNumber, occurredAt])
+  @@index([shop, checkoutId, occurredAt])
+  @@index([shop, customerId, occurredAt])
 }
