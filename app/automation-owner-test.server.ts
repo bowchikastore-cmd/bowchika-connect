@@ -16,7 +16,6 @@ export async function runNextOwnerUtilityTest(db:PrismaClient,shop:string,now=ne
   const safety=await getWhatsAppDeliverySettings(db,shop);
   if(!safety.master||safety.campaign||safety.inbox)return {status:"blocked by sending settings"};
   const phone=getWhatsAppTestRecipient()!;
-  if(await db.whatsAppContactSuppression.findUnique({where:{shop_phoneNumber:{shop,phoneNumber:phone}}}))return {status:"test recipient opted out"};
   const fresh=await fetchCurrentApprovedTemplates(shop);
   const templates=await db.approvedWhatsAppTemplate.findMany({where:{shop,metaTemplateId:{in:fresh.map(t=>t.metaTemplateId)}},select:{id:true,name:true,category:true,language:true,components:true}});
   // One test per approved utility step. Permanent request IDs prevent repeats after restart.

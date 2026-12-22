@@ -123,15 +123,12 @@ export const action=async({request}:ActionFunctionArgs)=>{
       }
       const current=recipient.customerId?await prisma.shopifyCustomerMirror.findFirst({
         where:{id:recipient.customerId,shop:campaign.shop},
-        select:{whatsappOptIn:true,whatsappConsentState:true,phone:true},
+        select:{phone:true},
       }):null;
-      const phone=normalizeE164Phone(current?.phone??"");
-      const suppression = await prisma.whatsAppContactSuppression.findUnique({
-        where:{shop_phoneNumber:{shop:campaign.shop,phoneNumber:normalizeE164Phone(recipient.phoneNumber)??recipient.phoneNumber}},
-        select:{id:true},
-      });
-      if(!current?.whatsappOptIn || current.whatsappConsentState!=="SUBSCRIBED" || suppression || !phone || phone!==normalizeE164Phone(recipient.phoneNumber)){
-        await prisma.whatsAppCampaignRecipient.update({where:{id:recipient.id},data:{status:"SKIPPED",error:"Verified Shopify WhatsApp marketing consent is missing/revoked, the phone is suppressed, or the recipient phone changed."}});
+      const queuedPhone = normalizeE164Phone(recipient.phoneNumber);
+      const phone = current ? normalizeE164Phone(current.phone ?? "") : queuedPhone;
+      if(!phone || !queuedPhone || phone!==queuedPhone){
+        await prisma.whatsAppCampaignRecipient.update({where:{id:recipient.id},data:{status:"SKIPPED",error:"Recipient phone number is missing, invalid, or changed."}});
         processed++; continue;
       }
       try {

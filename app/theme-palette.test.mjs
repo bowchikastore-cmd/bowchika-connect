@@ -45,7 +45,9 @@ for (const routeFile of [
 ]) {
   const src = readFileSync(new URL(routeFile, import.meta.url), "utf8");
   assert.ok(src.includes('inlineSize="large"'), `${routeFile} uses large embedded width`);
-  assert.ok(src.includes("bc-input"), `${routeFile} applies shared .bc-input styling`);
+  if (/<(select|textarea)\b/.test(src) || /<input\b(?![^>]*type="hidden")/.test(src)) {
+    assert.ok(src.includes("bc-input"), `${routeFile} applies shared .bc-input styling`);
+  }
 }
 assert.ok(css.includes(".bc-table-wrap thead th"), "Unified sticky table header styling exists");
 console.log("Light/dark palette contrast, 7-route design-system contracts, and campaign semantic-color regressions passed");

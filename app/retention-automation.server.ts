@@ -52,11 +52,6 @@ export async function planRetentionJobsForShop(
     where: { shop },
     select: templateSelect,
   });
-  const suppressions = await db.whatsAppContactSuppression.findMany({
-    where: { shop },
-    select: { phoneNumber: true },
-  });
-  const suppressedSet = new Set(suppressions.map((s) => s.phoneNumber));
   const take = Math.max(1, Math.min(100, Math.floor(options?.batchSize ?? BATCH_SIZE) || BATCH_SIZE));
 
   let planned = 0;
@@ -143,8 +138,6 @@ export async function planRetentionJobsForShop(
     const candidates = await db.shopifyCustomerMirror.findMany({
       where: {
         shop,
-        whatsappOptIn: true,
-        whatsappConsentState: "SUBSCRIBED",
         phone: { not: null },
         numberOfOrders: { gte: 1 },
         ...(state?.cursorCustomerId ? { id: { gt: state.cursorCustomerId } } : {}),
@@ -162,7 +155,7 @@ export async function planRetentionJobsForShop(
 
     for (const customer of candidates) {
       const phone = normalizeE164Phone(customer.phone ?? "");
-      if (!phone || suppressedSet.has(phone)) continue;
+      if (!phone) continue;
       const latestOrder = customer.orders[0];
       if (!latestOrder) continue;
       const orderTime = latestOrder.processedAt ?? latestOrder.createdAtShopify;

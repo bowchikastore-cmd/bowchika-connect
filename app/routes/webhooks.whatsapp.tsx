@@ -17,10 +17,6 @@ import {
   getWhatsAppStatusTransition,
   normalizeE164Phone,
 } from "../whatsapp-shared";
-import {
-  recordTransactionalPermission,
-  revokeTransactionalPermission,
-} from "../automation-permission.server";
 
 const MAX_WEBHOOK_BODY_BYTES = 1_000_000;
 
@@ -154,91 +150,6 @@ const processIncomingMessage = async (
           createdAt: receivedAt,
         },
       });
-
-      // Suppress the phone number even when it cannot currently be linked to a Shopify customer.
-      // A future Shopify re-subscription can clear this record only when its consent timestamp is newer.
-      const inboundText = getMessageText(message, rawType).trim().replace(/[.!]+$/, "").replace(/\s+/g, " ");
-      if (/^(stop|unsubscribe|opt\s*out|cancel|quit|end)$/i.test(inboundText)) {
-        await transaction.whatsAppContactSuppression.upsert({
-          where: { shop_phoneNumber: { shop, phoneNumber } },
-          create: {
-            shop,
-            phoneNumber,
-            reason: "OPT_OUT_KEYWORD",
-            lastOptOutAt: receivedAt,
-          },
-          update: {
-            reason: "OPT_OUT_KEYWORD",
-            lastOptOutAt: receivedAt,
-          },
-        });
-        await revokeTransactionalPermission(transaction, {
-          shop,
-          phoneNumber,
-          source: "WHATSAPP_OPT_OUT",
-          evidence: `inbound:${inboundText.toLowerCase()}`,
-          revokedAt: receivedAt,
-        });
-        const mirroredCustomers = await transaction.shopifyCustomerMirror.findMany({
-          where: { shop },
-          select: { id: true, phone: true },
-        });
-        const matchingCustomerIds = mirroredCustomers
-          .filter((customer) => normalizeE164Phone(customer.phone ?? "") === phoneNumber)
-          .map((customer) => customer.id);
-        if (matchingCustomerIds.length) {
-          await transaction.shopifyCustomerMirror.updateMany({
-            where: { shop, id: { in: matchingCustomerIds } },
-            data: { whatsappOptIn: false, whatsappOptOutAt: receivedAt },
-          });
-        }
-        await transaction.whatsAppCampaignRecipient.updateMany({
-          where: { shop, phoneNumber, status: "QUEUED" },
-          data: {
-            status: "SKIPPED",
-            error: "Customer opted out via WhatsApp.",
-          },
-        });
-        await transaction.automationTestJob.updateMany({
-          where: {
-            shop,
-            status: "QUEUED",
-            OR: [
-              { recipientPhone: phoneNumber },
-              ...(matchingCustomerIds.length ? [{ customerId: { in: matchingCustomerIds } }] : []),
-            ],
-          },
-          data: {
-            status: "SKIPPED",
-            reason: "Customer opted out via WhatsApp.",
-            finishedAt: receivedAt,
-          },
-        });
-        await transaction.whatsAppConsentAuditEvent.create({
-          data: {
-            shop,
-            phoneNumber,
-            customerId: matchingCustomerIds[0] ?? null,
-            scope: "ALL",
-            action: "STOP_OPTOUT",
-            source: "WHATSAPP_INBOUND",
-            evidence: `inbound:${inboundText.toLowerCase()}`,
-            shopifySyncStatus: "NOT_APPLICABLE",
-            occurredAt: receivedAt,
-          },
-        });
-      } else if (/^(start|unstop|opt\s*in|subscribe|yes\s*updates)$/i.test(inboundText)) {
-        await transaction.whatsAppContactSuppression.deleteMany({
-          where: { shop, phoneNumber, lastOptOutAt: { lt: receivedAt } },
-        });
-        await recordTransactionalPermission(transaction, {
-          shop,
-          phoneNumber,
-          source: "INBOUND_WHATSAPP_OPT_IN",
-          evidence: `inbound:${inboundText.toLowerCase()}`,
-          grantedAt: receivedAt,
-        });
-      }
     });
   } catch (error) {
     if (!isUniqueConstraintError(error)) throw error;

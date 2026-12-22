@@ -806,10 +806,8 @@ async function run() {
 
     let detail = await getAbandonedCheckoutDetail(prisma, shop, canonRow.id);
     assert.ok(detail);
-    assert.equal(detail.consent.transactionalStatus, "GRANTED");
     assert.equal(detail.consent.marketingOptIn, false);
-    assert.equal(detail.consent.badge, "TRANSACTIONAL_ONLY");
-    assert.equal(detail.consent.eligibleForWhatsAppRecovery, false);
+    assert.equal(detail.consent.eligibleForWhatsAppRecovery, true);
 
     // Mismatched customerPhoneNumber from Shopify fails closed
     const mismatchedPhoneAdmin = {
@@ -934,7 +932,7 @@ async function run() {
 
     const audit = await auditAbandonedCheckouts(prisma, shop);
     assert.equal(audit.total, 60);
-    assert.equal(audit.eligibleForWhatsAppRecovery, 56);
+    assert.equal(audit.eligibleForWhatsAppRecovery, 58);
     assert.equal(audit.recoveredRevenue, 3499);
     assert.equal(audit.duplicateCandidateTokens, 0);
 
@@ -947,11 +945,11 @@ async function run() {
       pageSize: 10,
       _scanChunkSize: 10,
     });
-    assert.equal(consentPage2.totalFiltered, 56);
+    assert.equal(consentPage2.totalFiltered, 58);
     assert.equal(consentPage2.totalPages, 6);
     assert.equal(consentPage2.items.length, 10);
 
-    // Export CSV exports ALL 56 matching rows (no silent 50-row cap!) and neutralizes formula injection
+    // Export CSV exports ALL 58 matching rows (no silent 50-row cap!) and neutralizes formula injection
     const csv = await exportAbandonedCheckoutsCsv(
       prisma,
       shop,
@@ -959,7 +957,7 @@ async function run() {
       ["customer", "totalPrice", "consent"],
     );
     const csvLines = csv.trim().split("\n");
-    assert.equal(csvLines.length, 57, "CSV header + all 56 matching rows exported without truncation");
+    assert.equal(csvLines.length, 59, "CSV header + all 58 matching rows exported without truncation");
     assert.ok(csv.includes("'=CMD Test"));
 
     await prisma.shopifyAbandonedCheckoutMirror.deleteMany({
