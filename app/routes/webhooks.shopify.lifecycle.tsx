@@ -14,7 +14,12 @@ import {
   productionLifecycleAllowed,
   type LifecycleEventHints,
 } from "../automation-test-engine.server";
-import { normalizeOrderPhoneCandidate } from "../automation-context";
+import {
+  extractOrderPermissionSignal,
+  normalizeOrderPhoneCandidate,
+  type OrderPermissionSignal,
+} from "../automation-context";
+import { syncOrderPermissionFromSignals } from "../automation-permission.server";
 import { cancelAbandonedCheckoutJobsForOrder, upsertAbandonedCheckoutAndPlan } from "../abandoned-checkout.server";
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
@@ -68,6 +73,38 @@ function extractHints(topic: string, payload: unknown): LifecycleEventHints | un
   const shippingName = shipping && typeof shipping.name === "string" ? shipping.name.trim() : "";
   const customerName = [first, last].filter(Boolean).join(" ").trim() || shippingName || null;
   const ordersCount = customer && typeof customer.orders_count === "number" ? customer.orders_count : null;
+  const parseAttrList = (raw: unknown) =>
+    Array.isArray(raw)
+      ? raw.filter(isRecord).map((a) => ({
+          name: typeof a.name === "string" ? a.name : typeof a.key === "string" ? a.key : "",
+          value: a.value,
+        }))
+      : isRecord(raw)
+        ? Object.entries(raw).map(([name, value]) => ({ name, value }))
+        : [];
+  const noteAttributes = parseAttrList(payload.note_attributes);
+  const customAttributes = parseAttrList(payload.custom_attributes);
+  const lineItemProperties = Array.isArray(payload.line_items)
+    ? payload.line_items.filter(isRecord).flatMap((item) =>
+        Array.isArray(item.properties)
+          ? item.properties.filter(isRecord).map((p) => ({
+              name: typeof p.name === "string" ? p.name : typeof p.key === "string" ? p.key : "",
+              value: p.value,
+            }))
+          : [],
+      )
+    : [];
+  const mergedAttributes = [...noteAttributes, ...customAttributes, ...lineItemProperties];
+  const tags = typeof payload.tags === "string" || Array.isArray(payload.tags) ? (payload.tags as string | string[]) : null;
+  const orderCreatedAt = typeof payload.created_at === "string" ? payload.created_at : null;
+  const permissionSignal: OrderPermissionSignal | null =
+    ["ORDERS_CREATE", "ORDERS_PAID", "ORDERS_CANCELLED"].includes(topic)
+      ? extractOrderPermissionSignal({
+          customAttributes: mergedAttributes.length ? mergedAttributes : null,
+          tags,
+          orderCreatedAt,
+        })
+      : null;
   const orderCheckoutId =
     typeof payload.checkout_id === "number" && Number.isSafeInteger(payload.checkout_id) && payload.checkout_id > 0
       ? `gid://shopify/Checkout/${payload.checkout_id}`
@@ -91,6 +128,7 @@ function extractHints(topic: string, payload: unknown): LifecycleEventHints | un
     orderTotal,
     hasEmail: Boolean(customerEmail),
     customerNumberOfOrders: ordersCount,
+    permissionSignal,
   };
 }
 
@@ -125,6 +163,16 @@ export const action=async({request}:ActionFunctionArgs)=>{
             email: hints?.customerEmail,
             orderTotal: hints?.orderTotal,
             now: receipt.triggeredAt ?? new Date(),
+          });
+        }
+        if (hints?.permissionSignal && hints.permissionSignal.status !== "NONE" && hints.customerPhone) {
+          await syncOrderPermissionFromSignals(tx, {
+            shop,
+            phoneNumber: hints.customerPhone,
+            customerId: hints.customerId,
+            orderId: receipt.orderId,
+            signal: hints.permissionSignal,
+            eventAt: receipt.triggeredAt,
           });
         }
       });

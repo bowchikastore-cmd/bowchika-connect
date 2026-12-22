@@ -477,7 +477,7 @@ try {
     assert.equal(await prisma.whatsAppMessageStatusEvent.count({where:{shop,whatsappMessageId:mid}}),2);
   });
 
-  await check("inbound opt-out text is persisted without creating consent suppression", async () => {
+  await check("spaced opt-out keyword creates phone suppression and revokes local campaign eligibility", async () => {
     const customerId = `gid://shopify/Customer/${randomUUID()}`;
     await prisma.shopifyCustomerMirror.create({
       data: {
@@ -500,14 +500,16 @@ try {
       }],
     });
     assert.equal(response.status, 200);
-    const savedMsg = await prisma.whatsAppMessage.findUnique({
-      where: { shop_whatsappMessageId: { shop, whatsappMessageId: optOutMessageId } },
+    const updated = await prisma.shopifyCustomerMirror.findUniqueOrThrow({
+      where: { id: customerId },
     });
-    assert.equal(savedMsg?.text, "opt out");
+    assert.equal(updated.whatsappOptIn, false);
+    assert.ok(updated.whatsappOptOutAt);
     const suppression = await prisma.whatsAppContactSuppression.findUnique({
       where: { shop_phoneNumber: { shop, phoneNumber: recipient } },
     });
-    assert.equal(suppression, null);
+    assert.equal(suppression?.reason, "OPT_OUT_KEYWORD");
+    await prisma.whatsAppContactSuppression.deleteMany({ where: { shop, phoneNumber: recipient } });
     await prisma.shopifyCustomerMirror.delete({ where: { id: customerId } });
   });
 
