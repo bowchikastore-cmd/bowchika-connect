@@ -397,7 +397,7 @@ export async function runOwnerUtilityCheck(db: PrismaClient) {
   const approved = await db.approvedWhatsAppTemplate.findFirst({where:{
     shop,category:"UTILITY",name:"confirm_email",language:"en",syncedAt:{gte:new Date(Date.now()-3600000)},
   }});
-  if (!approved || await db.whatsAppContactSuppression.findFirst({where:{shop,phoneNumber:phone}})) return;
+  if (!approved) return;
   const config=getWhatsAppConfig();
   const body=JSON.parse(approved.components).find((part:{type:string})=>part.type==="BODY");
   if (!body || typeof body.text !== "string" || !body.text.includes("{{1}}")) return;

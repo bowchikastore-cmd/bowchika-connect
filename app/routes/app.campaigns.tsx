@@ -285,12 +285,12 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       orderBy: [{ updatedAtShopify: "desc" }, { lastName: "asc" }, { id: "asc" }],
       take: AUDIENCE_PAGE_SIZE,
       ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
-      select: { id:true, firstName:true, lastName:true, email:true, phone:true, numberOfOrders:true, amountSpent:true, currencyCode:true, whatsappOptIn:true, whatsappConsentState:true, whatsappConsentUpdatedAt:true, whatsappOptOutAt:true,
+      select: { id:true, firstName:true, lastName:true, email:true, phone:true, numberOfOrders:true, amountSpent:true, currencyCode:true,
         orders: { orderBy: [{processedAt:"desc"},{createdAtShopify:"desc"}], take: 1,
           select: { orderName:true, processedAt:true, createdAtShopify:true, totalPrice:true, currencyCode:true, lineItemsJson:true } } },
     }),
     prisma.shopifyCustomerMirror.count({ where: customerWhere }),
-    prisma.shopifyCustomerMirror.count({ where: { ...customerWhere, whatsappOptIn: true } }),
+    prisma.shopifyCustomerMirror.count({ where: { ...customerWhere, phone: { not: null } } }),
     prisma.shopifyOrderMirror.count({ where: { shop: session.shop } }),
     prisma.whatsAppCampaign.findMany({ where: { shop: session.shop }, orderBy: { createdAt: "desc" }, take: 50 }),
     prisma.shopifySyncJob.findUnique({ where: { id: session.shop } }),
@@ -744,8 +744,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       }
     }
     const audienceWhere = selectAllMatching
-      ? { ...where, whatsappOptIn: true }
-      : { shop: session.shop, id: { in: selectedIds }, whatsappOptIn: true };
+      ? where
+      : { shop: session.shop, id: { in: selectedIds } };
     const audienceCriteria = {
       ...filters,
       selectAllMatching,
@@ -760,11 +760,6 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     let recipientCount = 0;
     let afterId: string | undefined;
     const seenPhones = new Set<string>();
-    const suppressionRows = await prisma.whatsAppContactSuppression.findMany({
-      where: { shop: session.shop },
-      select: { phoneNumber: true },
-    });
-    const suppressedPhones = new Set(suppressionRows.map((item) => item.phoneNumber));
     try {
       let hasMoreRecipients = true;
       while (hasMoreRecipients) {
@@ -778,7 +773,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         if (!customers.length) break;
         const recipients = customers.flatMap((customer) => {
           const phoneNumber = normalizeE164Phone(customer.phone ?? "");
-          if (!phoneNumber || seenPhones.has(phoneNumber) || suppressedPhones.has(phoneNumber)) return [];
+          if (!phoneNumber || seenPhones.has(phoneNumber)) return [];
           seenPhones.add(phoneNumber);
           let tags: string[] = [];
           try { tags = JSON.parse(customer.tagsJson || "[]") as string[]; } catch { tags = []; }
@@ -822,7 +817,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     }
     if (!recipientCount) {
       await prisma.whatsAppCampaign.delete({where:{id:campaign.id}});
-      return json({error:"No matching customer has both a valid phone number and verified WhatsApp opt-in recorded in Bowchika Connect. No campaign was queued."},400);
+      return json({error:"No matching customer has a valid phone number recorded in Bowchika Connect. No campaign was queued."},400);
     }
     const finalStatus = scheduledAt ? "SCHEDULED" : "QUEUED";
     const ready=await prisma.whatsAppCampaign.updateMany({
@@ -832,7 +827,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       await prisma.whatsAppCampaignRecipient.updateMany({where:{campaignId:campaign.id,shop:session.shop,status:"QUEUED"},data:{status:"CANCELLED"}});
       return json({error:"Campaign stopped during preparation. No messages queued."},409);
     }
-    return json({success:`Campaign saved for ${recipientCount} opted-in customers. ${scheduledAt ? "Scheduled for "+indiaTime(scheduledAt) : "Queued for sending"}. Sending worker must be active before any message is sent.`,campaignId:campaign.id});
+    return json({success:`Campaign saved for ${recipientCount} customers. ${scheduledAt ? "Scheduled for "+indiaTime(scheduledAt) : "Queued for sending"}. Sending worker must be active before any message is sent.`,campaignId:campaign.id});
   }
   return json({error:"Unknown action."},400);
 };
@@ -1213,12 +1208,12 @@ export default function CampaignCenter() {
       <div style={{display:"flex",gap:8,alignItems:"end"}}><button type="submit" className="bc-button bc-button-primary bc-progress-button" aria-busy={navigation.state !== "idle"} disabled={navigation.state !== "idle"}>{navigation.state === "idle" ? "Apply filters" : "Applying…"}</button><Link className="bc-button" to="/app/campaigns" onClick={()=>{setQuery("");setOrderedOnly(true);setMinOrders("");setMaxOrders("");setMinSpend("");setLastOrderDays("");setProductQuery("");setCollectionQuery("");setSelected([]);setSelectAllMatching(false);}}>Clear filters</Link></div>
       <div style={{gridColumn:"1 / -1",fontSize:12,color:"var(--bc-muted)"}}>Product and collection filters use synced Shopify line-item IDs, titles and collections. Partial matches ignore uppercase/lowercase. Orders available through Shopify&apos;s standard access or the historic CSV data are included where their line-item details support the selected filter.</div>
     </div></Form>
-    <fetcher.Form method="post" onSubmit={e=>{if((selectAllMatching&&dirtyFilters)||!window.confirm("Save a campaign for the selected audience? Only recipients with verified WhatsApp opt-in are eligible.")){e.preventDefault();return;}}}>
+    <fetcher.Form method="post" onSubmit={e=>{if((selectAllMatching&&dirtyFilters)||!window.confirm("Save a campaign for the selected audience? All selected recipients with a valid phone number will be queued.")){e.preventDefault();return;}}}>
       <input type="hidden" name="intent" value="create-campaign"/><input type="hidden" name="selectAllMatching" value={String(selectAllMatching)}/><input type="hidden" name="audienceSearch" value={query}/><input type="hidden" name="orderedOnly" value={String(orderedOnly)}/>
       <input type="hidden" name="minOrders" value={minOrders}/><input type="hidden" name="maxOrders" value={maxOrders}/><input type="hidden" name="minSpend" value={minSpend}/><input type="hidden" name="lastOrderDays" value={lastOrderDays}/><input type="hidden" name="productQuery" value={productQuery}/><input type="hidden" name="collectionQuery" value={collectionQuery}/>
       {selected.map(id=><input key={id} type="hidden" name="customerId" value={id}/>)}
-      <div className="bc-toolbar" style={{marginBottom:10}}><div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center"}}><button type="button" className="bc-button" onClick={()=>{setSelected(data.customers.map(c=>c.id));setSelectAllMatching(true)}}>Select all matching ({data.customerCount} customers)</button><span style={{fontSize:13,color:"var(--bc-muted)"}}>{data.eligibleCount} Shopify WhatsApp subscribers</span><button type="button" className="bc-button" onClick={()=>{setSelected([]);setSelectAllMatching(false)}}>Clear selection</button><strong>{selectAllMatching?data.customerCount:selected.length} selected</strong></div>{data.nextCursor && <Link className="bc-button" to={`?${nextPageParams.toString()}`}>Next {AUDIENCE_PAGE_SIZE} customers →</Link>}</div>
-      <div className="bc-table-wrap" style={{marginBottom:20}}><table style={{minWidth:900}}><thead><tr>{["Select","Customer","Email","Phone","Orders","Latest order","WhatsApp consent"].map(x=><th key={x}>{x}</th>)}</tr></thead><tbody>{data.customers.map(c=><tr key={c.id}><td><input type="checkbox" checked={selectAllMatching||selected.includes(c.id)} disabled={selectAllMatching} onChange={e=>{setSelectAllMatching(false);setSelected(old=>e.target.checked?[...new Set([...old,c.id])]:old.filter(id=>id!==c.id))}}/></td><td>{[c.firstName,c.lastName].filter(Boolean).join(" ")||"Unnamed"}</td><td>{c.email||"—"}</td><td>{c.phone||"—"}</td><td>{c.numberOfOrders}</td><td>{c.latestOrder?.orderName||"—"}</td><td><span className={`wa-pill ${c.whatsappOptOutAt ? "wa-badge-danger" : c.whatsappConsentState === "SUBSCRIBED" ? "wa-badge-live" : ""}`}>{c.whatsappOptOutAt ? "Opted out" : c.whatsappConsentState === "SUBSCRIBED" ? "Subscribed" : c.whatsappConsentState === "NEVER_SUBSCRIBED" ? "Not subscribed" : c.whatsappConsentState}</span><div style={{fontSize:12,color:"var(--bc-muted)",marginTop:3}}>{c.whatsappConsentUpdatedAt ? indiaTime(c.whatsappConsentUpdatedAt,true) : "No Shopify consent record"}</div></td></tr>)}</tbody></table></div>
+      <div className="bc-toolbar" style={{marginBottom:10}}><div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center"}}><button type="button" className="bc-button" onClick={()=>{setSelected(data.customers.map(c=>c.id));setSelectAllMatching(true)}}>Select all matching ({data.customerCount} customers)</button><span style={{fontSize:13,color:"var(--bc-muted)"}}>{data.eligibleCount} with phone number</span><button type="button" className="bc-button" onClick={()=>{setSelected([]);setSelectAllMatching(false)}}>Clear selection</button><strong>{selectAllMatching?data.customerCount:selected.length} selected</strong></div>{data.nextCursor && <Link className="bc-button" to={`?${nextPageParams.toString()}`}>Next {AUDIENCE_PAGE_SIZE} customers →</Link>}</div>
+      <div className="bc-table-wrap" style={{marginBottom:20}}><table style={{minWidth:820}}><thead><tr>{["Select","Customer","Email","Phone","Orders","Latest order"].map(x=><th key={x}>{x}</th>)}</tr></thead><tbody>{data.customers.map(c=><tr key={c.id}><td><input type="checkbox" checked={selectAllMatching||selected.includes(c.id)} disabled={selectAllMatching} onChange={e=>{setSelectAllMatching(false);setSelected(old=>e.target.checked?[...new Set([...old,c.id])]:old.filter(id=>id!==c.id))}}/></td><td>{[c.firstName,c.lastName].filter(Boolean).join(" ")||"Unnamed"}</td><td>{c.email||"—"}</td><td>{c.phone||"—"}</td><td>{c.numberOfOrders}</td><td>{c.latestOrder?.orderName||"—"}</td></tr>)}</tbody></table></div>
       <div className="bc-card">
       <h2 style={{margin:0,fontSize:16}}>Create campaign</h2><div className="bc-filter-grid" style={{gridTemplateColumns:"repeat(auto-fit,minmax(250px,1fr))"}}>
       <label>Campaign name<input className="bc-input" name="name" value={name} onChange={e=>setName(e.target.value)}/></label>
@@ -1331,7 +1326,7 @@ export default function CampaignCenter() {
           <p id="bc-campaign-confirm-description">
             <strong>{pendingCampaignAction.campaignName}</strong>
             {pendingCampaignAction.intent === "send-now"
-              ? ` will queue delivery on the next worker cycle for up to ${pendingCampaignAction.queuedCount ?? 0} queued recipients. This overrides any scheduled time. The worker rechecks each recipient's live WhatsApp subscription, phone number, and suppression status before sending.`
+              ? ` will queue delivery on the next worker cycle for up to ${pendingCampaignAction.queuedCount ?? 0} queued recipients. This overrides any scheduled time. The worker rechecks each recipient's phone number before sending.`
               : pendingCampaignAction.intent === "delete-campaign"
                 ? " and its recipient/queue records will be permanently deleted. Sent WhatsApp messages and delivery history will remain in Message Logs and Inbox."
                 : " will stop sending remaining queued recipients. A message already in flight may still finish."}
