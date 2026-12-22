@@ -28,7 +28,7 @@ export async function checkRelease(shop:string) {
   }});
   if(!template)return {error:"Sync approved templates in Campaigns first."};
   const body=JSON.parse(template.components).find((c:{type:string})=>c.type==="BODY")?.text;
-  if(typeof body!=="string" || !body.includes("{{1}}"))
+  if(typeof body!=="string" || !body.includes("{{1}}") || await prisma.whatsAppContactSuppression.findFirst({where:{shop,phoneNumber:phone}}))
     return {error:"Template or owner eligibility check failed."};
   const settings=await getWhatsAppDeliverySettings(prisma,shop);
   if(!settings.master || settings.campaignPreference || settings.inboxPreference || !releaseWindow(shop))

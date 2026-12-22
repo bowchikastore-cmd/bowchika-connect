@@ -172,12 +172,10 @@ try {
   assert.equal((await read(missingPhone.id)).recipients[0].status,"SKIPPED");
   assert.equal(calls.length,0);
 
-  calls = [];
-  mock = async () => accepted();
-  const unsubscribed = await createCampaign("No consent required", 1, false);
-  await run(unsubscribed.id);
-  assert.equal((await read(unsubscribed.id)).recipients[0].status, "SENT");
-  assert.equal(calls.length, 1);
+  const revoked = await createCampaign("Consent missing", 1, false);
+  await run(revoked.id);
+  assert.equal((await read(revoked.id)).recipients[0].status, "SKIPPED");
+  assert.equal(calls.length, 0);
   const ownership=await createCampaign("Sender ownership",2);
   calls=[];
   process.env.BOWCHIKA_SENDER_ENGINE="cloudflare";

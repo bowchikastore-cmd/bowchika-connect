@@ -307,6 +307,15 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     text = `Template: ${template.name} · ${template.language}${
       templateInput.preview ? `\n${templateInput.preview}` : ""
     }`;
+    if (formText(formData, "confirmRecipientOptIn") !== "yes") {
+      return json(
+        {
+          error:
+            "Confirm that this recipient explicitly opted in to receive WhatsApp messages from this business.",
+        },
+        400,
+      );
+    }
   } else {
     text = formText(formData, "text");
     if (!text || text.length > 4096) {
@@ -422,6 +431,12 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   try {
     const latestDelivery = await getWhatsAppDeliverySettings(prisma, session.shop);
     if (!latestDelivery.master || (inboxSending && !latestDelivery.inbox)) return json({ error: "WhatsApp sending was turned off in Settings." }, 403);
+    if(isTemplate){
+      const suppressed=await prisma.whatsAppContactSuppression.findUnique({
+        where:{shop_phoneNumber:{shop:session.shop,phoneNumber:recipientPhone}},select:{id:true}
+      });
+      if(suppressed)return json({error:"This number opted out. Templates are blocked until consent is renewed."},403);
+    }
     sendResult = await sendAndPersistWhatsAppMessage(
       prisma,
       config,
@@ -904,6 +919,16 @@ export default function InboxPage() {
                         idPrefix="new-chat"
                       />
                     )}
+                    <label className="bc-marketing-opt-in">
+                      <input
+                        type="checkbox"
+                        name="confirmRecipientOptIn"
+                        value="yes"
+                        required
+                        disabled={newChatFetcher.state !== "idle"}
+                      />
+                      I confirm this recipient opted in to receive WhatsApp messages from this business. Shopify email consent is not WhatsApp consent.
+                    </label>
                     {!inboxSendingReady && (
                       <p className="bc-inbox-notice" role="status">
                         Outbound sending needs the sending switch, matching Shopify shop, and valid Cloud API credentials. Webhook verification is only needed for receiving messages and delivery updates.
@@ -1170,6 +1195,16 @@ export default function InboxPage() {
                       )}
                       </div>
                       <div className="bc-template-editor-footer">
+                      <label className="bc-marketing-opt-in">
+                            <input
+                              type="checkbox"
+                              name="confirmRecipientOptIn"
+                              value="yes"
+                              required
+                              disabled={actionFetcher.state !== "idle"}
+                            />
+                            I confirm this recipient explicitly opted in to receive WhatsApp messages from this business. Shopify email consent is not WhatsApp consent.
+                      </label>
                       <button
                         className="bc-button bc-button-primary bc-progress-button"
                         aria-busy={actionFetcher.state !== "idle"}

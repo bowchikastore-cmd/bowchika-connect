@@ -236,7 +236,7 @@ try {
     assert.equal(automationJobPermitted({...owner,changedAt:at(2)},"+919000000802","UTILITY",at(1)),false);
     const liveTpl=await prisma.approvedWhatsAppTemplate.create({data:{shop:prodShop,metaTemplateId:randomUUID(),name:"ci_live_abandon",language:"en",category:"MARKETING",components:JSON.stringify([{type:"BODY",text:"Hi {{1}}"}])}});
     const liveDraft=await prisma.automationWorkflowDraft.create({data:{shop:prodShop,name:"Live Abandon",category:"ABANDONED_CHECKOUT",trigger:"ABANDONED_CHECKOUT",conditionsJson:"{}",stepsJson:JSON.stringify([{templateId:liveTpl.id,delaySeconds:0,mapping:{"body.1":"customer.firstName"}},{templateId:liveTpl.id,delaySeconds:0,mapping:{"body.1":"customer.firstName"}}]),liveEnabledAt:at(0),revision:1}});
-    // 1. Checkout without customerId still sends using checkout.customerPhone when valid.
+    // 1. Checkout without verified customerId fails closed (even if mirror customer exists with SUBSCRIBED!).
     await prisma.shopifyAbandonedCheckoutMirror.create({data:{id:"gid://shopify/Checkout/no_cust",shop:prodShop,customerId:null,customerPhone:"+919000000801",customerName:"Guest",totalPrice:500,currencyCode:"INR",lineItemsJson:JSON.stringify([{title:"Tee",quantity:1}]),abandonedAt:at(5)}});
     await prisma.automationTestJob.create({data:{shop:prodShop,mode:"LIVE",workflowId:liveDraft.id,workflowRevision:1,workflowName:liveDraft.name,eventKey:"ABANDONED_CHECKOUT:gid://shopify/Checkout/no_cust",orderId:"",checkoutId:"gid://shopify/Checkout/no_cust",trigger:"ABANDONED_CHECKOUT",templateId:liveTpl.id,templateName:liveTpl.name,stepIndex:0,dueAt:at(10)}});
     await changeAutomationControl(prisma,prodShop,"master",false);
@@ -244,17 +244,9 @@ try {
     assert.equal(disabled.disabled,true);
     assert.equal((await prisma.automationTestJob.findFirstOrThrow({where:{shop:prodShop,checkoutId:"gid://shopify/Checkout/no_cust"}})).status,"QUEUED");
     await changeAutomationControl(prisma,prodShop,"master",true);
-    await processDueLiveAutomation(prisma,prodShop,at(10),{
-      readCustomer:async()=>null,
-      hasLiveOrderSince:async()=>false,
-      sendMessage:async(db,_cfg,_payload,input)=>{
-        const conv=await db.whatsAppConversation.upsert({where:{shop_phoneNumber:{shop:prodShop,phoneNumber:input.phoneNumber}},create:{shop:prodShop,phoneNumber:input.phoneNumber},update:{}});
-        const msg=await db.whatsAppMessage.create({data:{shop:prodShop,conversationId:conv.id,direction:"OUTBOUND",type:"TEMPLATE",text:input.text,status:"SENT",clientRequestId:input.clientRequestId,whatsappMessageId:"wamid.guest.1"}});
-        return {pendingMessage:{conversationId:conv.id,messageId:msg.id},whatsappMessageId:"wamid.guest.1",error:null};
-      },
-    });
+    await processDueLiveAutomation(prisma,prodShop,at(10),{readCustomer:async()=>null,hasLiveOrderSince:async()=>false});
     const noCustJob=await prisma.automationTestJob.findFirstOrThrow({where:{shop:prodShop,checkoutId:"gid://shopify/Checkout/no_cust"}});
-    assert.equal(noCustJob.status,"SENT","Guest checkout with valid phone sends without consent gating");
+    assert.equal(noCustJob.status,"SKIPPED","Missing Shopify customer fails closed");
 
     // 2. Step 0 throttles -> retries; step 1 defers while step 0 is QUEUED -> sends after step 0 is SENT!
     await prisma.shopifyAbandonedCheckoutMirror.create({data:{id:"gid://shopify/Checkout/seq_1",shop:prodShop,customerId:"gid://shopify/Customer/seq1",customerPhone:"+919000000802",customerName:"Neha",totalPrice:800,currencyCode:"INR",lineItemsJson:JSON.stringify([{title:"Cap",quantity:1}]),abandonedAt:at(5)}});
@@ -304,7 +296,8 @@ try {
     const skippedStale=await prisma.automationTestJob.findFirstOrThrow({where:{shop:prodShop,workflowId:shipDraft.id,fulfillmentId:"gid://shopify/Fulfillment/911"}});
     assert.equal(skippedStale.status,"SKIPPED");
 
-    // 4. Consent removed: Order #1595 (NEVER_SUBSCRIBED), manual delivery, utility review, and abandoned checkout all send normally.
+    // 4. Transactional Order #1595 lifecycle: first-time & guest customers with NEVER_SUBSCRIBED + recorded permission send, missing permission & STOP opt-out skip cleanly.
+    const {recordTransactionalPermission,revokeTransactionalPermission}=await import("./automation-permission.server.ts");
     const orderTpl=await prisma.approvedWhatsAppTemplate.create({data:{shop:prodShop,metaTemplateId:randomUUID(),name:"order_details2",language:"en",category:"UTILITY",components:JSON.stringify([{type:"BODY",text:"Hi {{1}} order {{2}}"}])}});
     const orderDraft=await prisma.automationWorkflowDraft.create({data:{shop:prodShop,name:"Order Confirm Live",category:"TRANSACTIONAL",trigger:"ORDER_CREATED",conditionsJson:"{}",stepsJson:JSON.stringify([{templateId:orderTpl.id,delaySeconds:0,mapping:{"body.1":"customer.firstName","body.2":"order.number"}}]),liveEnabledAt:at(0),revision:1}});
     const delivTpl=await prisma.approvedWhatsAppTemplate.create({data:{shop:prodShop,metaTemplateId:randomUUID(),name:"bc_delivered_v1",language:"en",category:"UTILITY",components:JSON.stringify([{type:"BODY",text:"Delivered {{1}} order {{2}}"}])}});
@@ -312,6 +305,8 @@ try {
     const reviewUtlTpl=await prisma.approvedWhatsAppTemplate.create({data:{shop:prodShop,metaTemplateId:randomUUID(),name:"bc_product_review_v1",language:"en",category:"UTILITY",components:JSON.stringify([{type:"BODY",text:"Review {{1}} order {{2}}"}])}});
     const reviewLiveDraft=await prisma.automationWorkflowDraft.create({data:{shop:prodShop,name:"Review Live",category:"RETENTION",trigger:"PRODUCT_REVIEW_REQUEST",conditionsJson:"{}",stepsJson:JSON.stringify([{templateId:reviewUtlTpl.id,delaySeconds:0,mapping:{"body.1":"customer.firstName","body.2":"order.number"}}]),liveEnabledAt:at(0),revision:1}});
 
+    // A) Order #1595 without permission -> SKIPS with exact missing transactional permission reason (phone alone is never consent).
+    await prisma.automationTestJob.create({data:{shop:prodShop,mode:"LIVE",workflowId:orderDraft.id,workflowRevision:1,workflowName:orderDraft.name,eventKey:"ORDER_CREATED:gid://shopify/Order/15950",orderId:"gid://shopify/Order/15950",customerId:"gid://shopify/Customer/15950",trigger:"ORDER_CREATED",templateId:orderTpl.id,templateName:orderTpl.name,stepIndex:0,dueAt:at(320)}});
     let sentTxCount=0;
     const txSendStub=async(db,_cfg,_payload,input)=>{
       sentTxCount++;
@@ -328,6 +323,14 @@ try {
       fulfillments:[{id:"gid://shopify/Fulfillment/15951",status:"SUCCESS",displayStatus:"FULFILLED",deliveredAt:at(319).toISOString(),trackingInfo:[{company:"Delhivery",number:"TRK1595",url:null}],events:{nodes:[{id:"e1595",status:"DELIVERED",happenedAt:at(319).toISOString()}]}}],
       ...extra,
     });
+    await processDueLiveAutomation(prisma,prodShop,at(320),{readOrder:async()=>makeOrder1595(),sendMessage:txSendStub});
+    const skipped1595=await prisma.automationTestJob.findFirstOrThrow({where:{shop:prodShop,eventKey:"ORDER_CREATED:gid://shopify/Order/15950"}});
+    assert.equal(skipped1595.status,"SKIPPED");
+    assert.match(skipped1595.reason??"",/Missing verified transactional WhatsApp permission/);
+    assert.equal(sentTxCount,0,"Phone alone does not grant transactional permission");
+
+    // B) Record independent transactional permission (or checkout attribute) -> COD Order #1595 + manual delivery + review request succeed even with NEVER_SUBSCRIBED!
+    await recordTransactionalPermission(prisma,{shop:prodShop,phoneNumber:"+919000001595",customerId:"gid://shopify/Customer/15950",orderId:"gid://shopify/Order/15950",source:"CHECKOUT_ATTRIBUTE",grantedAt:at(321)});
     await prisma.automationTestJob.createMany({data:[
       {shop:prodShop,mode:"LIVE",workflowId:orderDraft.id,workflowRevision:1,workflowName:orderDraft.name,eventKey:"ORDER_CREATED:gid://shopify/Order/15951",orderId:"gid://shopify/Order/15950",customerId:"gid://shopify/Customer/15950",trigger:"ORDER_CREATED",templateId:orderTpl.id,templateName:orderTpl.name,stepIndex:0,dueAt:at(322)},
       {shop:prodShop,mode:"LIVE",workflowId:delivLiveDraft.id,workflowRevision:1,workflowName:delivLiveDraft.name,eventKey:"DELIVERED:gid://shopify/Fulfillment/15951",orderId:"gid://shopify/Order/15950",fulfillmentId:"gid://shopify/Fulfillment/15951",customerId:"gid://shopify/Customer/15950",trigger:"DELIVERED",templateId:delivTpl.id,templateName:delivTpl.name,stepIndex:0,dueAt:at(323)},
@@ -338,7 +341,7 @@ try {
     }
     assert.equal(sentTxCount,3,"Order confirm, manual deliveredAt delivery confirm, and utility review request all send with NEVER_SUBSCRIBED");
 
-    // Abandoned checkout for same NEVER_SUBSCRIBED phone also sends normally.
+    // C) Marketing workflow for same NEVER_SUBSCRIBED phone still stays strictly blocked.
     await prisma.shopifyAbandonedCheckoutMirror.create({data:{id:"gid://shopify/Checkout/1595_ab",shop:prodShop,customerId:"gid://shopify/Customer/15950",customerPhone:"+919000001595",customerName:"Rohan",totalPrice:1499,currencyCode:"INR",lineItemsJson:JSON.stringify([{title:"Jacket",quantity:1}]),abandonedAt:at(320)}});
     await prisma.automationTestJob.create({data:{shop:prodShop,mode:"LIVE",workflowId:liveDraft.id,workflowRevision:1,workflowName:liveDraft.name,eventKey:"ABANDONED_CHECKOUT:gid://shopify/Checkout/1595_ab",orderId:"",checkoutId:"gid://shopify/Checkout/1595_ab",customerId:"gid://shopify/Customer/15950",trigger:"ABANDONED_CHECKOUT",templateId:liveTpl.id,templateName:liveTpl.name,stepIndex:0,dueAt:at(325)}});
     await processDueLiveAutomation(prisma,prodShop,at(325),{
@@ -346,17 +349,120 @@ try {
       readCustomer:async()=>({id:"gid://shopify/Customer/15950",firstName:"Rohan",lastName:"V",numberOfOrders:1,amountSpent:{amount:"1499",currencyCode:"INR"},defaultEmailAddress:null,defaultPhoneNumber:{phoneNumber:"+919000001595",whatsAppMarketingConsent:{state:"NEVER_SUBSCRIBED",updatedAt:null}}}),
       sendMessage:txSendStub,
     });
-    const sentAbandon1595=await prisma.automationTestJob.findFirstOrThrow({where:{shop:prodShop,checkoutId:"gid://shopify/Checkout/1595_ab"}});
-    assert.equal(sentAbandon1595.status,"SENT","Abandoned checkout sends without marketing consent");
+    const skippedAbandon1595=await prisma.automationTestJob.findFirstOrThrow({where:{shop:prodShop,checkoutId:"gid://shopify/Checkout/1595_ab"}});
+    assert.equal(skippedAbandon1595.status,"SKIPPED","Marketing checkout still blocked without SUBSCRIBED marketing consent");
+    assert.match(skippedAbandon1595.reason??"",/NEVER_SUBSCRIBED/);
 
-    // Guest checkout order confirm + tracking notification both send cleanly.
+    // D) Revoking transactional permission (STOP/opt-out) immediately blocks future transactional orders.
+    await revokeTransactionalPermission(prisma,{shop:prodShop,phoneNumber:"+919000001595",source:"WHATSAPP_OPT_OUT",revokedAt:at(326)});
+    await prisma.automationTestJob.create({data:{shop:prodShop,mode:"LIVE",workflowId:orderDraft.id,workflowRevision:1,workflowName:orderDraft.name,eventKey:"ORDER_CREATED:gid://shopify/Order/15952",orderId:"gid://shopify/Order/15952",customerId:"gid://shopify/Customer/15950",trigger:"ORDER_CREATED",templateId:orderTpl.id,templateName:orderTpl.name,stepIndex:0,dueAt:at(327)}});
+    await processDueLiveAutomation(prisma,prodShop,at(327),{readOrder:async()=>makeOrder1595({id:"gid://shopify/Order/15952",name:"#15952"}),sendMessage:txSendStub});
+    const revokedJob=await prisma.automationTestJob.findFirstOrThrow({where:{shop:prodShop,eventKey:"ORDER_CREATED:gid://shopify/Order/15952"}});
+    assert.equal(revokedJob.status,"SKIPPED");
+    assert.match(revokedJob.reason??"",/revoked/);
+    assert.equal(sentTxCount,3,"No message sent after STOP/revocation");
+
+    // E) Webhook order hint (guest checkout note_attributes) stores transactional permission & works for returning customers + tracking updates.
     const {captureAndPlanLiveEvent}=await import("./automation-test-engine.server.ts");
-    await captureAndPlanLiveEvent(prisma,prodShop,normalizeLifecycleReceipt("ORDERS_CREATE",{id:1600},new Headers({"X-Shopify-Webhook-Id":randomUUID(),"X-Shopify-Triggered-At":at(328).toISOString()})),{customerId:null,customerPhone:"+919000001600",customerName:"Guest Buyer"});
+    const {extractOrderPermissionSignal}=await import("./automation-context.ts");
+    const guestSignal=extractOrderPermissionSignal({customAttributes:[{name:"whatsapp_order_updates",value:"true"}]});
+    await captureAndPlanLiveEvent(prisma,prodShop,normalizeLifecycleReceipt("ORDERS_CREATE",{id:1600},new Headers({"X-Shopify-Webhook-Id":randomUUID(),"X-Shopify-Triggered-At":at(328).toISOString()})),{customerId:null,customerPhone:"+919000001600",customerName:"Guest Buyer",permissionSignal:guestSignal});
+    const storedGuestPerm=await prisma.whatsAppTransactionalPermission.findUniqueOrThrow({where:{shop_phoneNumber:{shop:prodShop,phoneNumber:"+919000001600"}}});
+    assert.equal(storedGuestPerm.source,"CHECKOUT_ATTRIBUTE");
     await captureAndPlanLiveEvent(prisma,prodShop,normalizeLifecycleReceipt("FULFILLMENTS_UPDATE",{id:1601,order_id:1600,status:"success",tracking_number:"GST1",tracking_company:"Delhivery"},new Headers({"X-Shopify-Webhook-Id":randomUUID(),"X-Shopify-Triggered-At":at(329).toISOString()})));
     const guestOrderMock=async()=>({id:"gid://shopify/Order/1600",name:"#1600",email:null,cancelledAt:null,displayFinancialStatus:"PAID",displayFulfillmentStatus:"FULFILLED",phone:"+919000001600",tags:[],customAttributes:[],currentTotalPriceSet:{shopMoney:{amount:"799",currencyCode:"INR"}},shippingAddress:{name:"Guest Buyer",address1:"Bandra",address2:null,city:"Mumbai",province:"MH",zip:"400050",country:"India",phone:"+919000001600"},customer:null,lineItems:{pageInfo:{hasNextPage:false},nodes:[{name:"Cap",quantity:1}]},fulfillments:[{id:"gid://shopify/Fulfillment/1601",status:"SUCCESS",displayStatus:"IN_TRANSIT",trackingInfo:[{company:"Delhivery",number:"GST1",url:null}]}]});
     await processDueLiveAutomation(prisma,prodShop,at(329),{readOrder:guestOrderMock,sendMessage:txSendStub});
     await processDueLiveAutomation(prisma,prodShop,at(329),{readOrder:guestOrderMock,sendMessage:txSendStub});
-    assert.equal(sentTxCount,6,"Guest checkout order confirm + tracking notification both send cleanly");
+    assert.equal(sentTxCount,5,"Guest checkout order confirm + tracking notification both send cleanly");
+
+    // F) App Proxy rejects unauthenticated visitors & arbitrary unowned phone submissions, accepts verified customer phone.
+    const {processVerifiedAppProxyConsent}=await import("./automation-permission.server.ts");
+    const anonProxy=await processVerifiedAppProxyConsent({shop:prodShop,loggedInCustomerId:null,body:{phoneNumber:"+919000001777",consent:true}},{db:prisma,lookupCustomerPhones:async()=>new Set(["+919000001777"])});
+    assert.equal(anonProxy.status,401,"Anonymous App Proxy write rejected");
+    assert.equal(await prisma.whatsAppTransactionalPermission.findUnique({where:{shop_phoneNumber:{shop:prodShop,phoneNumber:"+919000001777"}}}),null);
+    const foreignProxy=await processVerifiedAppProxyConsent({shop:prodShop,loggedInCustomerId:"777",body:{phoneNumber:"+919000001888",consent:true}},{db:prisma,lookupCustomerPhones:async()=>new Set(["+919000001777"])});
+    assert.equal(foreignProxy.status,403,"App Proxy rejects arbitrary phone not owned by signed-in customer");
+    assert.equal(await prisma.whatsAppTransactionalPermission.findUnique({where:{shop_phoneNumber:{shop:prodShop,phoneNumber:"+919000001888"}}}),null);
+    const validProxy=await processVerifiedAppProxyConsent({shop:prodShop,loggedInCustomerId:"777",body:{phoneNumber:"9000001777",consent:true,channel:"shopify_checkout"}},{db:prisma,lookupCustomerPhones:async()=>new Set(["+919000001777"])});
+    assert.equal(validProxy.status,200);
+    assert.equal((await prisma.whatsAppTransactionalPermission.findUniqueOrThrow({where:{shop_phoneNumber:{shop:prodShop,phoneNumber:"+919000001777"}}})).source,"STOREFRONT_CHECKOUT_OPT_IN");
+
+    // G) Stale order checkout attributes on an earlier order cannot revive permission after later WhatsApp STOP/revocation.
+    await captureAndPlanLiveEvent(prisma,prodShop,normalizeLifecycleReceipt("ORDERS_CREATE",{id:1700},new Headers({"X-Shopify-Webhook-Id":randomUUID(),"X-Shopify-Triggered-At":at(330).toISOString()})),{customerId:"gid://shopify/Customer/1700",customerPhone:"+919000001700",customerName:"First Buyer",permissionSignal:{status:"GRANTED",source:"CHECKOUT_ATTRIBUTE",evidence:"attr:whatsapp_order_updates=true",at:at(330)}});
+    await revokeTransactionalPermission(prisma,{shop:prodShop,phoneNumber:"+919000001700",source:"WHATSAPP_OPT_OUT",revokedAt:at(335)});
+    await captureAndPlanLiveEvent(prisma,prodShop,normalizeLifecycleReceipt("FULFILLMENTS_UPDATE",{id:1701,order_id:1700,status:"success",tracking_number:"TRK1700",tracking_company:"Delhivery"},new Headers({"X-Shopify-Webhook-Id":randomUUID(),"X-Shopify-Triggered-At":at(340).toISOString()})),{customerId:"gid://shopify/Customer/1700",customerPhone:"+919000001700"});
+    const staleOrderPayload=async()=>({id:"gid://shopify/Order/1700",name:"#1700",email:null,createdAt:at(330).toISOString(),processedAt:at(330).toISOString(),cancelledAt:null,displayFinancialStatus:"PAID",displayFulfillmentStatus:"FULFILLED",phone:"+919000001700",tags:[],customAttributes:[{key:"whatsapp_order_updates",value:"true"}],currentTotalPriceSet:{shopMoney:{amount:"599",currencyCode:"INR"}},shippingAddress:{firstName:"First",lastName:"Buyer",name:"First Buyer",address1:"Delhi",address2:null,city:"Delhi",province:"DL",zip:"110001",country:"India",phone:"+919000001700"},customer:{id:"gid://shopify/Customer/1700",firstName:"First",lastName:"Buyer",numberOfOrders:1,amountSpent:{amount:"599",currencyCode:"INR"},defaultEmailAddress:null,metafield:null,defaultPhoneNumber:{phoneNumber:"+919000001700",whatsAppMarketingConsent:{state:"NEVER_SUBSCRIBED",updatedAt:null}}},lineItems:{pageInfo:{hasNextPage:false},nodes:[{name:"Socks",quantity:1}]},fulfillments:[{id:"gid://shopify/Fulfillment/1701",status:"SUCCESS",displayStatus:"IN_TRANSIT",trackingInfo:[{company:"Delhivery",number:"TRK1700",url:null}]}]});
+    // Flush queued jobs for Order 1700; BOTH order_created & tracking_assigned must SKIP as revoked (stale attribute from at(330) must NOT override STOP at(335)).
+    await processDueLiveAutomation(prisma,prodShop,at(340),{readOrder:staleOrderPayload,sendMessage:txSendStub});
+    await processDueLiveAutomation(prisma,prodShop,at(340),{readOrder:staleOrderPayload,sendMessage:txSendStub});
+    assert.equal(sentTxCount,5,"Stale order attributes after STOP never send");
+    const trk1700=await prisma.automationTestJob.findFirstOrThrow({where:{shop:prodShop,orderId:"gid://shopify/Order/1700",fulfillmentId:"gid://shopify/Fulfillment/1701"}});
+    assert.equal(trk1700.status,"SKIPPED");
+    assert.match(trk1700.reason??"",/revoked/);
+
+    // H) Direct checkout link after failed cart revocation: customer granted at at(345), opted out via App Proxy at at(350) without entering phone on cart, then Shopify order arrives with stale cart true + at(345) -> MUST fail closed (OPTED_OUT)!
+    const customer888Revoke=await processVerifiedAppProxyConsent(
+      {shop:prodShop,loggedInCustomerId:"888",body:{consent:false,revokedAt:at(350).toISOString(),cartToken:"cart_direct_888"}},
+      {db:prisma,lookupCustomerPhones:async()=>new Set()},
+    );
+    assert.equal(customer888Revoke.status,200,"Customer-scoped App Proxy revocation succeeds even before shipping phone is entered at checkout");
+    await captureAndPlanLiveEvent(
+      prisma,
+      prodShop,
+      normalizeLifecycleReceipt("ORDERS_CREATE",{id:1888},new Headers({"X-Shopify-Webhook-Id":randomUUID(),"X-Shopify-Triggered-At":at(352).toISOString()})),
+      {
+        customerId:"gid://shopify/Customer/888",
+        customerPhone:"+919000001888",
+        customerName:"Direct Checkout OptOut",
+        permissionSignal:{status:"GRANTED",source:"CHECKOUT_ATTRIBUTE",evidence:"attr:whatsapp_order_updates=true",at:at(345)},
+      },
+    );
+    const staleCartOrder888=async()=>({
+      id:"gid://shopify/Order/1888",
+      name:"#1888",
+      email:null,
+      createdAt:at(352).toISOString(),
+      processedAt:at(352).toISOString(),
+      cancelledAt:null,
+      displayFinancialStatus:"PAID",
+      displayFulfillmentStatus:"UNFULFILLED",
+      phone:"+919000001888",
+      tags:[],
+      customAttributes:[
+        {key:"whatsapp_order_updates",value:"true"},
+        {key:"whatsapp_order_updates_at",value:at(345).toISOString()},
+      ],
+      currentTotalPriceSet:{shopMoney:{amount:"799",currencyCode:"INR"}},
+      shippingAddress:{firstName:"Direct",lastName:"OptOut",name:"Direct OptOut",address1:"Delhi",address2:null,city:"Delhi",province:"DL",zip:"110001",country:"India",phone:"+919000001888"},
+      customer:{id:"gid://shopify/Customer/888",firstName:"Direct",lastName:"OptOut",numberOfOrders:1,amountSpent:{amount:"799",currencyCode:"INR"},defaultEmailAddress:null,metafield:null,defaultPhoneNumber:{phoneNumber:"+919000001888",whatsAppMarketingConsent:{state:"NEVER_SUBSCRIBED",updatedAt:null}}},
+      lineItems:{pageInfo:{hasNextPage:false},nodes:[{name:"Scarf",quantity:1}]},
+      fulfillments:[],
+    });
+    await processDueLiveAutomation(prisma,prodShop,at(352),{readOrder:staleCartOrder888,sendMessage:txSendStub});
+    assert.equal(sentTxCount,5,"Stale cart=true on direct checkout after App Proxy revocation MUST NOT send WhatsApp message");
+    const job1888=await prisma.automationTestJob.findFirstOrThrow({where:{shop:prodShop,orderId:"gid://shopify/Order/1888"}});
+    assert.equal(job1888.status,"SKIPPED");
+    assert.match(job1888.reason??"",/revoked/i);
+
+    // I) New customer with verified transactional checkout permission sends ORDER_CREATED even when Shopify marketing is UNSUBSCRIBED; marketing opt-out does not revoke stored transactional permission, while STOP blocks both.
+    const unsubPhone="+919000001899";
+    await recordTransactionalPermission(prisma,{shop:prodShop,phoneNumber:unsubPhone,customerId:"gid://shopify/Customer/1899",orderId:"gid://shopify/Order/1899",source:"CHECKOUT_ATTRIBUTE",grantedAt:at(360)});
+    await prisma.automationTestJob.create({data:{shop:prodShop,mode:"LIVE",workflowId:orderDraft.id,workflowRevision:1,workflowName:orderDraft.name,eventKey:"ORDER_CREATED:gid://shopify/Order/1899",orderId:"gid://shopify/Order/1899",customerId:"gid://shopify/Customer/1899",trigger:"ORDER_CREATED",templateId:orderTpl.id,templateName:orderTpl.name,stepIndex:0,dueAt:at(365)}});
+    const unsubOrder1899=async()=>({
+      id:"gid://shopify/Order/1899",name:"#1899",email:null,createdAt:at(365).toISOString(),processedAt:at(365).toISOString(),cancelledAt:null,displayFinancialStatus:"PAID",displayFulfillmentStatus:"UNFULFILLED",phone:unsubPhone,tags:[],
+      customAttributes:[{key:"whatsapp_order_updates",value:"true"},{key:"whatsapp_order_updates_at",value:at(360).toISOString()}],
+      currentTotalPriceSet:{shopMoney:{amount:"899",currencyCode:"INR"}},
+      shippingAddress:{firstName:"New",lastName:"Buyer",name:"New Buyer",address1:"Delhi",address2:null,city:"Delhi",province:"DL",zip:"110001",country:"India",phone:unsubPhone},
+      customer:{id:"gid://shopify/Customer/1899",firstName:"New",lastName:"Buyer",numberOfOrders:1,amountSpent:{amount:"899",currencyCode:"INR"},defaultEmailAddress:null,metafield:null,defaultPhoneNumber:{phoneNumber:unsubPhone,whatsAppMarketingConsent:{state:"UNSUBSCRIBED",updatedAt:at(370).toISOString()}}},
+      lineItems:{pageInfo:{hasNextPage:false},nodes:[{name:"Hat",quantity:1}]},
+      fulfillments:[],
+    });
+    await processDueLiveAutomation(prisma,prodShop,at(365),{readOrder:unsubOrder1899,sendMessage:txSendStub});
+    const job1899=await prisma.automationTestJob.findFirstOrThrow({where:{shop:prodShop,orderId:"gid://shopify/Order/1899"}});
+    assert.equal(job1899.status,"SENT","New customer with verified transactional permission sends ORDER_CREATED even with marketing UNSUBSCRIBED");
+    assert.equal(sentTxCount,6);
+    const perm1899=await prisma.whatsAppTransactionalPermission.findUniqueOrThrow({where:{shop_phoneNumber:{shop:prodShop,phoneNumber:unsubPhone}}});
+    assert.equal(perm1899.revokedAt,null,"Marketing UNSUBSCRIBED must not revoke verified transactional permission");
   } finally {
     for(const [k,v] of Object.entries(prevEnv)){if(v===undefined)delete process.env[k];else process.env[k]=v;}
     await prisma.whatsAppTransactionalPermission.deleteMany({where:{shop:prodShop}});

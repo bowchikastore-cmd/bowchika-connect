@@ -151,9 +151,13 @@ export function classifyCheckoutConsent(input: ConsentContextInputs): CheckoutCo
   if (checkout.deletedAt) ineligibleReason = "Checkout data deleted";
   else if (checkout.completedAt) ineligibleReason = "Checkout already recovered/completed";
   else if (checkout.expiredAt) ineligibleReason = "Checkout expired by retention policy";
-  else if (!checkout.customerPhone) ineligibleReason = "Missing customer phone";
+  else if (!checkout.customerPhone) ineligibleReason = "Missing verified customer phone";
+  else if (suppressionActive) ineligibleReason = `Suppressed (${suppression?.reason ?? "OPT_OUT"})`;
+  else if (customerUnsubscribed) ineligibleReason = "Customer unsubscribed from Shopify WhatsApp marketing";
+  else if (!checkout.customerId) ineligibleReason = "Missing Shopify customer profile for marketing verification";
+  else if (!marketingOptIn) ineligibleReason = `Marketing consent required (current: ${marketingState})`;
 
-  const eligibleForWhatsAppRecovery = Boolean(isOpen && checkout.customerPhone);
+  const eligibleForWhatsAppRecovery = Boolean(isOpen && checkout.customerPhone && marketingOptIn);
 
   let badge: CheckoutConsentBadge;
   if (suppressionActive || customerUnsubscribed || (transactionalStatus === "REVOKED" && !marketingOptIn)) {

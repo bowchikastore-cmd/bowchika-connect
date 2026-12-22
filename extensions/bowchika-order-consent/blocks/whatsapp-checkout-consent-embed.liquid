@@ -1,7 +1,20 @@
-{% comment %}
-  WhatsApp consent collection has been removed. This block is kept as a harmless
-  no-op so existing themes referencing the embed do not break.
-{% endcomment %}
+{% if block.settings.enabled %}
+  <div
+    data-bc-consent-embed
+    data-logged-in-customer="{{ customer.id | default: '' }}"
+    data-cart-token="{{ cart.token | default: '' }}"
+    data-initial-consent="{{ cart.attributes.whatsapp_order_updates | default: '' }}"
+    data-initial-consent-at="{{ cart.attributes.whatsapp_order_updates_at | default: '' }}"
+    data-initial-revoked-at="{{ cart.attributes.whatsapp_order_updates_revoked_at | default: '' }}"
+    data-consent-customer="{{ cart.attributes.whatsapp_consent_customer_id | default: '' }}"
+    data-app-proxy-url="{{ block.settings.app_proxy_url | default: '' }}"
+    data-auto-mount="{{ block.settings.auto_mount_cart_checkbox }}"
+    data-checkbox-label="{{ block.settings.checkbox_label | escape }}"
+    data-checkbox-subtext="{{ block.settings.checkbox_subtext | escape }}"
+    style="display:none;"
+  ></div>
+  <script src="{{ 'whatsapp-order-consent.js' | asset_url }}" defer></script>
+{% endif %}
 
 {% schema %}
 {
@@ -11,8 +24,32 @@
     {
       "type": "checkbox",
       "id": "enabled",
-      "label": "Deprecated (consent gating removed)",
-      "default": false
+      "label": "Sync WhatsApp order-update permission for Shopify-native and Razorpay checkouts",
+      "default": true
+    },
+    {
+      "type": "checkbox",
+      "id": "auto_mount_cart_checkbox",
+      "label": "Auto-show consent checkbox inside cart forms without a theme block",
+      "default": true
+    },
+    {
+      "type": "text",
+      "id": "checkbox_label",
+      "label": "Auto-mounted consent label",
+      "default": "Receive WhatsApp order & tracking updates"
+    },
+    {
+      "type": "text",
+      "id": "checkbox_subtext",
+      "label": "Auto-mounted consent subtext",
+      "default": "Order confirmation, tracking & delivery updates only."
+    },
+    {
+      "type": "text",
+      "id": "app_proxy_url",
+      "label": "Optional signed-in App Proxy path",
+      "default": "/apps/bowchika-connect/proxy/transactional-consent"
     }
   ]
 }

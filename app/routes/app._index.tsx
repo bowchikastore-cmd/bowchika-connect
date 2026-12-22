@@ -58,10 +58,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     recentMessages,
   ] = await Promise.all([
     // Group in PostgreSQL rather than creating a separate Prisma request per card.
-    Promise.all([
-      prisma.shopifyCustomerMirror.count({ where: { shop } }),
-      prisma.shopifyCustomerMirror.count({ where: { shop, phone: { not: null } } }),
-    ]).then(([total, withPhone]) => ({ total, withPhone })),
+    prisma.shopifyCustomerMirror.groupBy({ by:["whatsappOptIn"], where:{shop}, _count:{_all:true} }),
     prisma.shopifyOrderMirror.count({ where: { shop } }),
     prisma.whatsAppCampaign.groupBy({ by:["status"], where:{shop,createdAt:range}, _count:{_all:true} }),
     prisma.whatsAppMessage.groupBy({ by:["status"], where:{shop,direction:"OUTBOUND",createdAt:range}, _count:{_all:true} }),
@@ -96,8 +93,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     }),
   ]);
 
-  const customerCount = customerGroups.total;
-  const optedInCustomerCount = customerGroups.withPhone;
+  const customerCount = customerGroups.reduce((n, group) => n + group._count._all, 0);
+  const optedInCustomerCount = customerGroups.find(group => group.whatsappOptIn)?._count._all ?? 0;
   const countStatuses = (groups: {status:string;_count:{_all:number}}[], statuses?: string[]) =>
     groups.reduce((n, group) => n + (!statuses || statuses.includes(group.status) ? group._count._all : 0), 0);
   const campaignCount = countStatuses(campaignGroups);
@@ -188,7 +185,7 @@ export default function Dashboard() {
   const metrics = [
     { label: "Shopify customers", value: data.customerCount, note: "Synced customer records", tone: "green" },
     { label: "Shopify orders", value: data.orderCount, note: "Synced order records", tone: "neutral" },
-    { label: "Reachable customers", value: data.optedInCustomerCount, note: "Customers with phone numbers", tone: "green" },
+    { label: "WhatsApp opt-ins", value: data.optedInCustomerCount, note: "Current subscribed customers", tone: "green" },
     { label: "Campaigns", value: data.campaignCount, note: "Created in selected period", tone: "neutral" },
     { label: "Messages sent", value: data.sentMessageCount, note: "Accepted by Meta in selected period", tone: "blue" },
     { label: "Delivered", value: data.deliveredMessageCount, note: "Delivered or read", tone: "green" },

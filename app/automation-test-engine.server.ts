@@ -1,5 +1,6 @@
 import { Prisma, type PrismaClient } from "@prisma/client";
 import type { OrderPermissionSignal } from "./automation-context";
+import { syncOrderPermissionFromSignals } from "./automation-permission.server";
 import { readAutomationControl } from "./automation-control.server";
 import {
   TRANSACTIONAL_TRIGGERS,
@@ -50,7 +51,8 @@ export const liveAutomationAllowed=(shop:string)=>productionLifecycleAllowed(sho
 export type AutomationMode="TEST"|"LIVE";
 
 // Transactional live workflows must use approved UTILITY templates.
-// Abandoned checkout and retention workflows may use UTILITY or MARKETING templates.
+// Abandoned checkout and retention workflows may use UTILITY or MARKETING
+// templates, always gated by Shopify WhatsApp marketing consent and opt-out suppression.
 export function validateLiveWorkflow(name:unknown,trigger:unknown,steps:unknown,templates:TemplateDefinition[],conditions?:unknown){
   const valid=validateWorkflow(name,trigger,steps,templates,conditions);
   if(TRANSACTIONAL_TRIGGERS.has(valid.trigger)){
@@ -234,6 +236,22 @@ async function captureAndPlanEvent(db:PrismaClient,shop:string,receipt:Receipt,m
         email: hints?.customerEmail,
         orderTotal: hints?.orderTotal,
         now,
+      });
+    }
+
+    if (
+      ["ORDERS_CREATE", "ORDERS_PAID", "ORDERS_CANCELLED"].includes(event.topic) &&
+      hints?.permissionSignal &&
+      hints.permissionSignal.status !== "NONE" &&
+      hints.customerPhone
+    ) {
+      await syncOrderPermissionFromSignals(tx, {
+        shop,
+        phoneNumber: hints.customerPhone,
+        customerId: hints.customerId,
+        orderId: event.orderId,
+        signal: hints.permissionSignal,
+        eventAt: event.triggeredAt ?? now,
       });
     }
 

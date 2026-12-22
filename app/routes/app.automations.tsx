@@ -848,7 +848,7 @@ function ActivationControls({
                 : !automationEffective ? "Started — master automation switch is off" : ownerOnly ? "Started — owner-only utility testing" : "Active — eligible customer sending enabled"}
           </p>
           <small>
-            Transactional triggers require UTILITY templates. All workflows send to eligible customers with a valid phone number without consent gating.
+            Transactional triggers require UTILITY templates. Retention and abandoned checkout triggers require Shopify WhatsApp opt-in and respect STOP suppressions.
           </small>
           <toggle.Form method="post" style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <input type="hidden" name="id" value={id} />
