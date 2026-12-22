@@ -172,10 +172,20 @@ try {
   assert.equal((await read(missingPhone.id)).recipients[0].status,"SKIPPED");
   assert.equal(calls.length,0);
 
-  const revoked = await createCampaign("Consent missing", 1, false);
-  await run(revoked.id);
-  assert.equal((await read(revoked.id)).recipients[0].status, "SKIPPED");
+  calls = [];
+  mock = async () => accepted();
+  const unsubscribed = await createCampaign("No consent required", 1, false);
+  await run(unsubscribed.id);
+  assert.equal((await read(unsubscribed.id)).recipients[0].status, "SENT");
+  assert.equal(calls.length, 1);
+
+  calls = [];
+  const stopped = await createCampaign("STOP suppressed", 1, true);
+  await prisma.whatsAppContactSuppression.create({ data: { shop, phoneNumber: stopped.recipients[0].phoneNumber, reason: "OPT_OUT_KEYWORD" } });
+  await run(stopped.id);
+  assert.equal((await read(stopped.id)).recipients[0].status, "SKIPPED");
   assert.equal(calls.length, 0);
+  await prisma.whatsAppContactSuppression.deleteMany({ where: { shop } });
   const ownership=await createCampaign("Sender ownership",2);
   calls=[];
   process.env.BOWCHIKA_SENDER_ENGINE="cloudflare";
