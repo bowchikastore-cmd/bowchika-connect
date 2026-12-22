@@ -143,8 +143,6 @@ export async function planRetentionJobsForShop(
     const candidates = await db.shopifyCustomerMirror.findMany({
       where: {
         shop,
-        whatsappOptIn: true,
-        whatsappConsentState: "SUBSCRIBED",
         phone: { not: null },
         numberOfOrders: { gte: 1 },
         ...(state?.cursorCustomerId ? { id: { gt: state.cursorCustomerId } } : {}),

@@ -6,8 +6,6 @@ import { useState } from "react";
 import { useAppBridge } from "@shopify/app-bridge-react";
 import { authenticate } from "../shopify.server";
 import {productionLifecycleAllowed, liveAutomationAllowed} from "../automation-test-engine.server";
-import { normalizeOrderPhoneCandidate } from "../automation-context";
-import { recordTransactionalPermission, revokeTransactionalPermission } from "../automation-permission.server";
 import { changeAutomationControl } from "../automation-control.server";
 import prisma from "../db.server";
 import { getWhatsAppDeliverySettings } from "../whatsapp.server";
@@ -30,28 +28,6 @@ export const action = async ({request}: ActionFunctionArgs) => {
   if (form.get("intent") === "owner-check") {
     try { return Response.json(await checkRelease(session.shop)); }
     catch { return Response.json({error:"Check the owner message log. No automatic retry."},{status:409}); }
-  }
-  if (form.get("intent") === "record-transactional-permission" || form.get("intent") === "revoke-transactional-permission") {
-    const rawPhone = String(form.get("phoneNumber") ?? "");
-    const phoneNumber = normalizeOrderPhoneCandidate(rawPhone, "IN", "INR");
-    if (!phoneNumber) return Response.json({error:"Enter a valid WhatsApp phone number (e.g. +919876543210)."},{status:400});
-    if (form.get("intent") === "record-transactional-permission") {
-      if (form.get("confirmed") !== "yes") return Response.json({error:"Confirm that the recipient explicitly opted in to order updates on WhatsApp."},{status:400});
-      await recordTransactionalPermission(prisma, {
-        shop: session.shop,
-        phoneNumber,
-        source: "MERCHANT_VERIFIED_CONSENT",
-        evidence: "settings:explicit_order_permission",
-      });
-      return Response.json({success:`Order-update permission saved for ••••${phoneNumber.slice(-4)}. Marketing consent remains separate.`});
-    }
-    await revokeTransactionalPermission(prisma, {
-      shop: session.shop,
-      phoneNumber,
-      source: "MERCHANT_REVOKED_CONSENT",
-      evidence: "settings:revoked",
-    });
-    return Response.json({success:`Order-update permission revoked for ••••${phoneNumber.slice(-4)}.`});
   }
   if (form.get("intent") === "register-dev-events"||form.get("intent")==="register-live-events") {
     const live=form.get("intent")==="register-live-events";
@@ -184,16 +160,6 @@ export default function SettingsPage() {
               <fetcher.Form method="post"><button className="bc-button bc-button-primary bc-progress-button" name="intent" value="register-live-events" aria-busy={fetcherBusy && pendingIntent === "register-live-events"} disabled={fetcherBusy}>{fetcherBusy && pendingIntent === "register-live-events" ? "Registering webhooks…" : "Register Shopify order webhooks"}</button></fetcher.Form>
             </div>
             {scopeStatus && <p role="status" style={{ margin: 0 }}>{scopeStatus}</p>}
-            <fetcher.Form method="post" style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-              <input name="phoneNumber" type="tel" placeholder="+919876543210" aria-label="Phone for order update permission" className="bc-input" style={{ maxWidth: 190 }} />
-              <label style={{ fontSize: 12, color: "var(--bc-muted)", display: "flex", alignItems: "center", gap: 6 }}>
-                <input type="checkbox" name="confirmed" value="yes" />
-                Recipient opted into order updates on WhatsApp
-              </label>
-              <button className="bc-button bc-progress-button" name="intent" value="record-transactional-permission" aria-busy={fetcherBusy && pendingIntent === "record-transactional-permission"} disabled={fetcherBusy}>
-                {fetcherBusy && pendingIntent === "record-transactional-permission" ? "Saving permission…" : "Save order permission"}
-              </button>
-            </fetcher.Form>
           </div>}
           {probe && <fetcher.Form method="post"><button className="bc-button bc-progress-button" name="intent" value="register-dev-events" aria-busy={fetcherBusy && pendingIntent === "register-dev-events"} disabled={fetcherBusy}>{fetcherBusy && pendingIntent === "register-dev-events" ? "Registering Dev events…" : "Register Dev order and fulfilment webhooks"}</button></fetcher.Form>}
           <p style={{fontSize:12,color:"var(--bc-muted)"}}>{probe ? <span>Cloudflare Dev scheduler · Simulation only · Last check-in {lastProbe ? indiaTime(lastProbe) : "pending"} · Test window ends {indiaTime(new Date(until))}. No messages are sent.</span> : <span>Last worker contact: {delivery.lastWorkerAt ? indiaTime(delivery.lastWorkerAt) : "Not recorded yet"}. The scheduler must be running to process campaigns when the browser is closed.</span>}</p>
