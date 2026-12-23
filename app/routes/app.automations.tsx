@@ -4,6 +4,7 @@ import { AutomationTabs } from "../AutomationTabs";
 import { MessagePreview } from "../MessagePreview";
 import { customerFields } from "../composer";
 import { indiaTime } from "../india-time";
+import { folderState, updateFolders } from "../workflow-folders.server";
 import { useState } from "react";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { Form, Link, redirect, useFetcher, useLoaderData, useSearchParams, useRevalidator } from "react-router";
@@ -105,12 +106,12 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const liveAllowed = liveAutomationAllowed(session.shop);
   const delivery=await getWhatsAppDeliverySettings(prisma,session.shop);
 
-  const [templates, drafts, selected, receipts, abandonedCheckouts, jobStatusGroups, sentDeliveryGroups, rawFilteredJobs] = await Promise.all([
+  const [organization, templates, drafts, selected, receipts, abandonedCheckouts, jobStatusGroups, sentDeliveryGroups, rawFilteredJobs] = await Promise.all([
+    folderState(session.shop),
     prisma.approvedWhatsAppTemplate.findMany({ where: { shop: session.shop }, orderBy: { name: "asc" }, select }),
     prisma.automationWorkflowDraft.findMany({
       where: { shop: session.shop },
       orderBy: { updatedAt: "desc" },
-      take: 100,
       select: {
         id: true,
         name: true,
@@ -292,6 +293,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const testWindowOpen = process.env.BOWCHIKA_AUTOMATION_TEST_ENABLED === "true";
 
   return {
+    organization,
     templates,
     presetSetupAvailable: presetSetupAllowed(session.shop),
     ownerTestAvailable: ownerTestsAllowed(session.shop),
@@ -351,6 +353,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   const { session, admin } = await authenticate.admin(request);
   const form = await request.formData();
   const intent = String(form.get("intent") ?? "save");
+  if(intent==="folders") return updateFolders(session.shop,form);
   if(intent==="automation-master"||intent==="automation-audience"){
     const delivery=await getWhatsAppDeliverySettings(prisma,session.shop);
     if(!liveAutomationAllowed(session.shop)||!delivery.configured)return Response.json({error:"Automation controls unavailable for this store."},{status:403});
@@ -963,10 +966,31 @@ export default function Automations() {
     setParams(next);
   };
 
-  const visibleDrafts = data.filters.category
+  const filing = useFetcher<{success?:string;error?:string}>();
+  useActionToast(filing.data);
+  const {folders,version} = data.organization;
+  const [filter,setFilter] = useState("");
+  const [term,setTerm] = useState("");
+  const [picked,setPicked] = useState<string[]>([]);
+  const [mode,setMode] = useState("");
+  const [destination,setDestination] = useState("");
+  const activeFolder = folders.find(f=>f.id===filter);
+  const current = activeFolder?.id || (filter==="unfiled" ? filter : "");
+  const owner = new Map(folders.flatMap(f=>f.ids.map(id=>[id,f] as const)));
+  const categoryDrafts = data.filters.category
     ? data.drafts.filter((d) => (d.category || workflowCategoryForTrigger(d.trigger)) === data.filters.category)
     : data.drafts;
 
+  const visibleDrafts = categoryDrafts.filter(d=>
+    (!current || (owner.get(d.id)?.id ?? "unfiled") === current) &&
+    (d.name+" "+d.trigger.replace(/_/g," ")).toLowerCase().includes(term.trim().toLowerCase())
+  );
+  const selectedIds = visibleDrafts.filter(d=>picked.includes(d.id)).map(d=>d.id);
+  const busy = filing.state !== "idle";
+  const chooseFolder = (id:string) => {
+    setFilter(id); setPicked([]); setMode(""); setDestination(""); setTerm("");
+    if(data.filters.category){const next=new URLSearchParams(params);next.delete("category");setParams(next);}
+  };
   const activeLiveCount = data.drafts.filter((d) => d.liveEnabledAt && !d.livePausedAt).length;
   const pausedOrDraftCount = data.drafts.length - activeLiveCount;
 
@@ -1085,6 +1109,43 @@ export default function Automations() {
 
             {activeTab === "workflows" && (
               <>
+                <div className="bc-library">
+                <aside aria-label="Workflow folders" className="bc-shelf">
+                  <div className="bc-shelf-title"><strong>Folders</strong><button type="button" aria-label="New folder" onClick={()=>setMode("create")}>＋ New</button></div>
+                  {[{id:"",name:"All workflows"},{id:"unfiled",name:"Unfiled"},...folders].map(f=>(
+                    <button type="button" key={f.id} aria-pressed={current===f.id} onClick={()=>chooseFolder(f.id)}>
+                      <span>{f.name}</span><small>{data.drafts.filter(d=>!f.id || (owner.get(d.id)?.id ?? "unfiled")===f.id).length}</small>
+                    </button>
+                  ))}
+                  {activeFolder && <div className="bc-shelf-title">
+                    <button type="button" onClick={()=>setMode("rename")}>Rename</button>
+                    <button type="button" onClick={()=>setMode("remove")}>Remove</button>
+                  </div>}
+                </aside>
+                <div style={{minWidth:0}}>
+                  {mode && <filing.Form key={mode+current} method="post" className="bc-filebar" onSubmit={()=>setMode("")}>
+                    <input type="hidden" name="intent" value="folders"/>
+                    <input type="hidden" name="version" value={version}/>
+                    <input type="hidden" name="operation" value={mode}/>
+                    <input type="hidden" name="folder" value={current}/>
+                    {mode==="remove" ? <span>Remove “{activeFolder?.name}”? Workflows will return to Unfiled and keep their current status.</span>
+                      : <label>{mode==="create" ? "New folder" : "Rename folder"} <input required maxLength={60} name="label" placeholder="Folder name" defaultValue={mode==="rename"?activeFolder?.name:""}/></label>}
+                    <button disabled={busy} type="submit">{mode==="remove"?"Remove folder":"Save folder"}</button>
+                    <button type="button" onClick={()=>setMode("")}>Cancel</button>
+                  </filing.Form>}
+                  <filing.Form method="post" className="bc-filebar" onSubmit={()=>{setPicked([]);setDestination("");}}>
+                    <input type="hidden" name="intent" value="folders"/>
+                    <input type="hidden" name="version" value={version}/>
+                    <input type="hidden" name="operation" value="move"/>
+                    {selectedIds.map(id=><input key={id} type="hidden" name="ids" value={id}/>)}
+                    <input type="search" aria-label="Search workflows" placeholder="Search workflows" value={term} onChange={e=>{setTerm(e.target.value);setPicked([]);}} onKeyDown={e=>{if(e.key==="Enter")e.preventDefault();}}/>
+                    <small aria-live="polite">{selectedIds.length} selected</small>
+                    <select name="folder" value={destination} aria-label="Move to folder" onChange={e=>setDestination(e.target.value)}>
+                      <option value="">Move to…</option>
+                      {[...folders,{id:"unfiled",name:"Unfiled"}].filter(f=>f.id!==current).map(f=><option value={f.id} key={f.id}>{f.name}</option>)}
+                    </select>
+                    <button type="submit" disabled={busy || !destination || !selectedIds.length}>Move</button>
+                  </filing.Form>
                 <div className="wa-bar">
                   <div className="wa-tabs" role="group" aria-label="Filter by category">
                     {[
@@ -1099,6 +1160,7 @@ export default function Automations() {
                         aria-pressed={data.filters.category === cat.value}
                         onClick={() => {
                           const next = new URLSearchParams(params);
+                          setPicked([]);
                           if (cat.value) next.set("category", cat.value);
                           else next.delete("category");
                           setParams(next);
@@ -1114,6 +1176,9 @@ export default function Automations() {
                   <table>
                     <thead>
                       <tr>
+                        <th><input type="checkbox" aria-label="Select all visible workflows" disabled={!visibleDrafts.length || busy}
+                          checked={!!visibleDrafts.length && selectedIds.length===visibleDrafts.length}
+                          onChange={e=>setPicked(e.target.checked ? visibleDrafts.map(d=>d.id) : [])}/></th>
                         <th>Workflow</th>
                         <th>Trigger &amp; steps</th>
                         <th>Execution stats</th>
@@ -1129,9 +1194,11 @@ export default function Automations() {
                         const cat = d.category || workflowCategoryForTrigger(d.trigger);
                         return (
                           <tr key={d.id}>
+                            <td><input type="checkbox" disabled={busy} aria-label={"Select "+d.name} checked={picked.includes(d.id)}
+                              onChange={e=>setPicked(e.target.checked ? [...picked,d.id] : picked.filter(id=>id!==d.id))}/></td>
                             <td>
                               <Link to={editUrl}>{d.name}</Link>
-                              <div><small>{CATEGORY_LABELS[cat] ?? cat} · Updated {indiaTime(d.updatedAt)}</small></div>
+                              <div><small>{owner.get(d.id)?.name ?? "Unfiled"} · {CATEGORY_LABELS[cat] ?? cat} · Updated {indiaTime(d.updatedAt)}</small></div>
                             </td>
                             <td>
                               <strong>{triggerOptions.find((t) => t.value === d.trigger)?.label ?? d.trigger}</strong>
@@ -1235,9 +1302,9 @@ export default function Automations() {
                       })}
                       {!visibleDrafts.length && (
                         <tr>
-                          <td colSpan={5} className="wa-empty">
+                          <td colSpan={6} className="wa-empty">
                             <strong>No automations in this view</strong>
-                            <p>Create a new workflow or pick one of the standard templates below.</p>
+                            <p>Check your filters or move workflows here from All workflows.</p>
                           </td>
                         </tr>
                       )}
@@ -1245,6 +1312,7 @@ export default function Automations() {
                   </table>
                 </div>
 
+                </div></div>
                 {data.ownerTestAvailable && <section className="bc-log-card" style={{display:"grid",gap:8}}><strong>Owner-only utility test window</strong><small>Uses synthetic values and the server-configured personal number only. Marketing and real customer delivery remain disabled.</small><ownerTesting.Form method="post"><button className="bc-button" name="intent" value="owner-utility-test" disabled={ownerTesting.state!=="idle"}>Send next approved utility test</button></ownerTesting.Form>{ownerTesting.data?.success && <small role="status">{ownerTesting.data.success}</small>}{ownerTesting.data?.error && <small role="alert">{ownerTesting.data.error}</small>}</section>}
                 {data.presetSetupAvailable && <section className="bc-log-card" style={{display:"grid",gap:8}}><strong>Standard workflow setup · {data.presetMappingStatus.filter(p=>p.ready).length}/13 templates ready</strong><small>Only current Meta-approved templates are mapped. Unapproved or incompatible templates remain pending. New workflows are created as drafts, never enabled automatically.</small><presetSetup.Form method="post"><button className="bc-button bc-button-primary" name="intent" value="setup-presets" disabled={presetSetup.state!=="idle"}>{presetSetup.state==="idle"?"Sync & map approved presets":"Checking Meta approvals…"}</button></presetSetup.Form>{presetSetup.data?.success && <small role="status">{presetSetup.data.success}</small>}{presetSetup.data?.error && <small role="alert">{presetSetup.data.error}</small>}{data.presetMappingStatus.filter(p=>!p.ready).map(p=><small key={p.name}>{p.name}: awaiting {p.missing.join(", ")}</small>)}</section>}
                 <section className="wa-presets" aria-label="Quick-start workflow presets">

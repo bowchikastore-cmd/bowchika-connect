@@ -518,3 +518,9 @@ model WhatsAppConsentAuditEvent {
   @@index([shop, checkoutId, occurredAt])
   @@index([shop, customerId, occurredAt])
 }
+
+model AutomationFolderState {
+  shop String @id
+  revision Int @default(1)
+  folders String @default("[]")
+}
