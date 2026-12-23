@@ -54,6 +54,7 @@ export type WorkflowConditions = {
   requirePaid?: boolean;
   repeatDays?: number;
   winbackDays?: number;
+  winbackSegment?: string;
   vipMinOrders?: number;
   vipMinSpend?: number;
   abandonDelayMinutes?: number;
@@ -61,12 +62,18 @@ export type WorkflowConditions = {
 
 export function parseConditions(raw: unknown): WorkflowConditions {
   if (typeof raw === "string") {
-    try { return parseConditions(JSON.parse(raw)); } catch { return {}; }
+    let decoded: unknown;
+    try { decoded = JSON.parse(raw); } catch { return {}; }
+    return parseConditions(decoded);
   }
   if (!record(raw)) return {};
   const out: WorkflowConditions = {};
   if (typeof raw.requirePaid === "boolean") out.requirePaid = raw.requirePaid;
   if (typeof raw.repeatDays === "number" && Number.isSafeInteger(raw.repeatDays) && raw.repeatDays >= 1 && raw.repeatDays <= 365) out.repeatDays = raw.repeatDays;
+  if (raw.winbackSegment !== undefined) {
+    if (typeof raw.winbackSegment !== "string" || !/^gid:\/\/shopify\/Segment\/\d+$/.test(raw.winbackSegment)) throw new Error("Choose a valid Shopify segment.");
+    out.winbackSegment = raw.winbackSegment;
+  }
   if (typeof raw.winbackDays === "number" && Number.isSafeInteger(raw.winbackDays) && raw.winbackDays >= 7 && raw.winbackDays <= 730) out.winbackDays = raw.winbackDays;
   if (typeof raw.vipMinOrders === "number" && Number.isSafeInteger(raw.vipMinOrders) && raw.vipMinOrders >= 1 && raw.vipMinOrders <= 1000) out.vipMinOrders = raw.vipMinOrders;
   if (typeof raw.vipMinSpend === "number" && Number.isFinite(raw.vipMinSpend) && raw.vipMinSpend >= 0 && raw.vipMinSpend <= 10_000_000) out.vipMinSpend = Math.round(raw.vipMinSpend * 100) / 100;
