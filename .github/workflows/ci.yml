@@ -45,6 +45,8 @@ jobs:
         run: npx vite-node app/dev-shop-guard.test.mjs
       - name: Workflow draft validation tests
         run: npx vite-node app/automation-draft.test.mjs
+      - name: Workflow organization and segment rules
+        run: npx vite-node app/workflow-folders.test.mjs
       - name: UI hold-confirm timing tests
         run: npx vite-node app/ui-motion.test.mjs
       - name: Light and dark palette contrast tests
@@ -130,6 +132,8 @@ jobs:
         run: npx vite-node app/dev-shop-guard.test.mjs
       - name: Workflow draft validation tests
         run: npx vite-node app/automation-draft.test.mjs
+      - name: Workflow organization and segment rules
+        run: npx vite-node app/workflow-folders.test.mjs
       - name: UI hold-confirm timing tests
         run: npx vite-node app/ui-motion.test.mjs
       - name: Light and dark palette contrast tests

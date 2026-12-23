@@ -636,6 +636,7 @@ function WorkflowEditor({
                 onChange={(e) => setConditions((c) => ({ ...c, winbackDays: Number(e.target.value) || 60 }))}
               />
             </label>
+            {conditions.winbackSegment && <small>Shopify segment #{conditions.winbackSegment.split("/").pop()} · Membership checked before sending</small>}
           </div>
         )}
         {trigger === "VIP_APPRECIATION" && (

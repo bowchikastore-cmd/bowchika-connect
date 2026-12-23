@@ -125,6 +125,19 @@ async function readOrderFromShopify(shop: string, id: string) {
   return body.data?.order ?? null;
 }
 
+async function matchesWinbackSegment(shop:string, customerId:string, segmentId:string) {
+  const {admin} = await unauthenticated.admin(shop);
+  const response = await admin.graphql(`#graphql
+    query WinbackMembership($customerId: ID!, $segmentIds: [ID!]!) {
+      customerSegmentMembership(customerId:$customerId, segmentIds:$segmentIds) {
+        memberships { segmentId isMember }
+      }
+    }`, {variables:{customerId,segmentIds:[segmentId]}});
+  const body = await response.json() as {errors?:unknown[];data?:{customerSegmentMembership?:{memberships?:Array<{segmentId:string;isMember:boolean}>}}};
+  if (!response.ok || body.errors?.length) throw new Error("Could not verify Shopify segment membership");
+  return body.data?.customerSegmentMembership?.memberships?.some(m=>m.segmentId===segmentId && m.isMember===true) === true;
+}
+
 async function readCustomerFromShopify(shop: string, id: string) {
   const { admin } = await unauthenticated.admin(shop);
   const response = await admin.graphql(customerQuery, { variables: { id } });
@@ -374,6 +387,10 @@ export async function processDueLiveAutomation(
     recipientName = [checkoutContext.customer.firstName, checkoutContext.customer.lastName].filter(Boolean).join(" ") || recipientName;
   } else if (["REPEAT_PURCHASE", "WIN_BACK", "VIP_APPRECIATION"].includes(job.trigger)) {
     if (!job.customerId) return finish("SKIPPED", "Missing customer reference for retention message");
+    if (job.trigger === "WIN_BACK" && valid.conditions.winbackSegment &&
+        !(await matchesWinbackSegment(shop,job.customerId,valid.conditions.winbackSegment))) {
+      return finish("SKIPPED","Outside the linked Shopify win-back segment");
+    }
     const liveCustomer = await readCustomer(shop, job.customerId);
     const livePhone = normalizeOrderPhoneCandidate(liveCustomer?.defaultPhoneNumber?.phoneNumber, "India", "INR");
     if (!liveCustomer) return finish("SKIPPED", "Current Shopify customer record not found");
