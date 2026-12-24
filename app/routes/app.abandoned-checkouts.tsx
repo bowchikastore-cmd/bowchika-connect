@@ -60,7 +60,7 @@ function parseNumberParam(raw: string | null): number | null {
 
 function parseFiltersFromUrl(url: URL): CheckoutManagerFilters {
   const statusRaw = (url.searchParams.get("status") ?? "ALL").toUpperCase();
-  const identRaw = (url.searchParams.get("identifiable") ?? "ALL").toUpperCase();
+  const identRaw = (url.searchParams.get("identifiable") ?? "IDENTIFIABLE").toUpperCase();
   const consentRaw = (url.searchParams.get("consent") ?? "ALL").toUpperCase();
   const sortRaw = url.searchParams.get("sortBy") ?? "abandonedAt";
   const sortDirRaw = url.searchParams.get("sortDir") === "asc" ? "asc" : "desc";
@@ -73,7 +73,7 @@ function parseFiltersFromUrl(url: URL): CheckoutManagerFilters {
     stage: (url.searchParams.get("stage") ?? "ALL").toUpperCase(),
     minAmount: parseNumberParam(url.searchParams.get("minAmount")),
     maxAmount: parseNumberParam(url.searchParams.get("maxAmount")),
-    identifiable: (["ALL", "IDENTIFIABLE", "ANONYMOUS"].includes(identRaw) ? identRaw : "ALL") as CheckoutManagerFilters["identifiable"],
+    identifiable: (["ALL", "IDENTIFIABLE", "PHONE", "ANONYMOUS"].includes(identRaw) ? identRaw : "IDENTIFIABLE") as CheckoutManagerFilters["identifiable"],
     consent: (["ALL", "ELIGIBLE_MARKETING", "MARKETING_SUBSCRIBED", "TRANSACTIONAL_ONLY", "MISSING", "REVOKED_OR_OPTED_OUT"].includes(consentRaw)
       ? consentRaw
       : "ALL") as CheckoutManagerFilters["consent"],
@@ -166,6 +166,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       ...listing,
       items: listing.items.map((row) => ({
         ...row,
+        createdAtShopify: row.createdAtShopify?.toISOString() ?? null,
         abandonedAt: row.abandonedAt.toISOString(),
         completedAt: row.completedAt?.toISOString() ?? null,
         updatedAtShopify: row.updatedAtShopify?.toISOString() ?? null,
@@ -702,15 +703,15 @@ export default function AbandonedCheckoutsManagerPage() {
           <div className="wa-stats-grid">
             <div className="wa-stat-card">
               <strong>{data.audit.total}</strong>
-              <small>Total checkouts ({data.audit.anonymous} anonymous)</small>
+              <small>All sessions ({data.audit.anonymous} anonymous)</small>
             </div>
             <div className="wa-stat-card">
               <strong>{data.audit.identifiable}</strong>
-              <small>Identifiable checkouts</small>
+              <small>Sessions with contact details</small>
             </div>
             <div className="wa-stat-card">
               <strong>{data.audit.openCount}</strong>
-              <small>Open checkouts</small>
+              <small>Open sessions incl. anonymous</small>
             </div>
             <div className="wa-stat-card">
               <strong style={{ color: "var(--bc-success)" }}>{data.audit.recoveredCount}</strong>
@@ -933,7 +934,29 @@ export default function AbandonedCheckoutsManagerPage() {
           )}
 
           {/* Search & Multi-Faceted Filter Form */}
-          <Form method="get" className="bc-log-card" style={{ display: "grid", gap: 10 }}>
+          <nav aria-label="Checkout activity" style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+            {([
+              ["IDENTIFIABLE", "Identified", data.audit.identifiable],
+              ["PHONE", "Phone available", data.audit.total - data.audit.missingPhone],
+              ["ANONYMOUS", "Anonymous", data.audit.anonymous],
+              ["ALL", "All activity", data.audit.total],
+            ] as const).map(([id, label, count]) => {
+              const current = data.filters.identifiable === id;
+              const next = new URLSearchParams(searchParams);
+              next.set("identifiable", id);
+              for (const key of ["page", "selected", "stage", "consent"]) next.delete(key);
+              return (
+                <Link key={id} aria-current={current ? "page" : undefined}
+                  className={current ? "bc-button bc-button-primary" : "bc-button"}
+                  to={{ search: next.toString() }}>{label} · {count}</Link>
+              );
+            })}
+          </nav>
+          <small style={{ color: "var(--bc-muted)" }}>
+            Counts cover all sessions before filters. Shopify sends checkout activity even before a shopper enters contact details.
+            Last activity shows the latest checkout update. The exact time a shopper left is unknown.
+          </small>
+          <Form key={searchParams.toString()} method="get" className="bc-log-card" style={{ display: "grid", gap: 10 }}>
             <input type="hidden" name="page" value="1" />
             <input type="hidden" name="sortBy" value={data.filters.sortBy} />
             <input type="hidden" name="sortDir" value={data.filters.sortDir} />
@@ -957,14 +980,7 @@ export default function AbandonedCheckoutsManagerPage() {
                   <option value="EXPIRED">Expired</option>
                 </select>
               </label>
-              <label>
-                Identity scope
-                <select className="bc-input" name="identifiable" defaultValue={data.filters.identifiable}>
-                  <option value="ALL">All sessions</option>
-                  <option value="IDENTIFIABLE">Identifiable only</option>
-                  <option value="ANONYMOUS">Anonymous only</option>
-                </select>
-              </label>
+              <input type="hidden" name="identifiable" value={data.filters.identifiable} />
               <label>
                 WhatsApp consent
                 <select className="bc-input" name="consent" defaultValue={data.filters.consent}>
@@ -1039,7 +1055,7 @@ export default function AbandonedCheckoutsManagerPage() {
             </div>
             <div style={{ display: "flex", gap: 8, justifyContent: "space-between", alignItems: "center", flexWrap: "wrap" }}>
               <small>
-                Showing {data.listing.items.length} of {data.listing.totalFiltered} matching checkouts (Page {data.listing.page} / {data.listing.totalPages})
+                Showing {data.listing.items.length} of {data.listing.totalFiltered} matching sessions (Page {data.listing.page} / {data.listing.totalPages})
               </small>
               <div style={{ display: "flex", gap: 8 }}>
                 <Link className="bc-button" to="/app/abandoned-checkouts">Reset filters</Link>
@@ -1058,7 +1074,7 @@ export default function AbandonedCheckoutsManagerPage() {
                       {isCol("abandonedAt") && (
                         <th>
                           <button type="button" className="bc-sort-btn" onClick={() => toggleSort("abandonedAt")} style={{ background: "none", border: 0, color: "inherit", font: "inherit", cursor: "pointer", padding: 0 }}>
-                            Abandoned (IST){sortArrow("abandonedAt")}
+                            Last activity (IST){sortArrow("abandonedAt")}
                           </button>
                         </th>
                       )}
@@ -1099,13 +1115,14 @@ export default function AbandonedCheckoutsManagerPage() {
                         {isCol("abandonedAt") && (
                           <td>
                             <div>{indiaTime(row.abandonedAt)}</div>
+                        <small>Started {row.createdAtShopify ? indiaTime(row.createdAtShopify) : "—"}</small>
                             <small style={{ color: "var(--bc-muted)" }}>{row.checkoutToken || row.id.split("/").pop()}</small>
                           </td>
                         )}
                         {isCol("customer") && (
                           <td>
                             <strong>{row.customerName || (row.anonymousSession ? "Anonymous session" : "Customer")}</strong>
-                            <div><small>{row.customerPhone || "Missing phone"}</small></div>
+                            <div><small>{row.customerPhone || row.shippingPhone || row.billingPhone || "Missing phone"}</small></div>
                             <div><small style={{ color: "var(--bc-muted)" }}>{row.customerEmail || "Missing email"}</small></div>
                           </td>
                         )}
@@ -1123,7 +1140,7 @@ export default function AbandonedCheckoutsManagerPage() {
                         )}
                         {isCol("totalPrice") && <td>{money(row.currencyCode, row.totalPrice)}</td>}
                         {isCol("dropOffStage") && <td><span className="wa-pill">{labelFrom(STAGE_LABELS, row.dropOffStage)}</span></td>}
-                        {isCol("source") && <td><small>{labelFrom(SOURCE_LABELS, row.source)}</small></td>}
+                        {isCol("source") && <td><small>{labelFrom(SOURCE_LABELS, row.source)}</small>{row.webhookReceived && <div><small>Checkout webhook received</small></div>}</td>}
                         {isCol("status") && (
                           <td>
                             <span className={badgeClass(row.statusLabel)}>{labelFrom(STATUS_LABELS, row.statusLabel, row.statusLabel)}</span>
@@ -1134,7 +1151,7 @@ export default function AbandonedCheckoutsManagerPage() {
                         )}
                         {isCol("consent") && (
                           <td>
-                            <span className={badgeClass(row.consent.badge)}>{labelFrom(CONSENT_BADGE_LABELS, row.consent.badge, row.consent.badge)}</span>
+                            {!row.customerPhone ? <small>No messaging phone</small> : <><span className={badgeClass(row.consent.badge)}>{labelFrom(CONSENT_BADGE_LABELS, row.consent.badge, row.consent.badge)}</span>
                             {row.consent.eligibleForWhatsAppRecovery ? (
                               <div><small style={{ color: "var(--bc-success)" }}>Recovery eligible</small></div>
                             ) : row.consent.ineligibleReason ? (
@@ -1148,7 +1165,7 @@ export default function AbandonedCheckoutsManagerPage() {
                               )
                             ) : (
                               <div><small style={{ color: "var(--bc-muted)" }}>Not eligible</small></div>
-                            )}
+                            )}</>}
                           </td>
                         )}
                         {isCol("automation") && (
@@ -1192,7 +1209,7 @@ export default function AbandonedCheckoutsManagerPage() {
                     {!data.listing.items.length && (
                       <tr>
                         <td colSpan={visibleCols.length + 1} className="wa-empty">
-                          <strong>No abandoned checkouts match the active filters</strong>
+                          <strong>No sessions match the active filters</strong>
                           <p>Try resetting filters or clicking Reconcile Shopify to pull native checkout records.</p>
                         </td>
                       </tr>

@@ -932,6 +932,23 @@ async function run() {
 
     const audit = await auditAbandonedCheckouts(prisma, shop);
     assert.equal(audit.total, 60);
+  const views = [
+    ["IDENTIFIABLE", audit.identifiable],
+    ["PHONE", audit.total - audit.missingPhone],
+    ["ANONYMOUS", audit.anonymous],
+    ["ALL", audit.total],
+  ];
+  for (const [identifiable, expected] of views) {
+    const page = await listAbandonedCheckouts(prisma, shop, { identifiable, pageSize: 50 });
+    assert.equal(page.totalFiltered, expected, identifiable);
+    for (const row of page.items) {
+      const phone = row.customerPhone || row.shippingPhone || row.billingPhone;
+      if (identifiable === "PHONE") assert.ok(phone);
+      if (identifiable === "IDENTIFIABLE") assert.ok(phone || row.customerEmail);
+      if (identifiable === "ANONYMOUS") assert.ok(!phone && !row.customerEmail);
+    }
+  }
+  assert.equal(audit.identifiable + audit.anonymous, audit.total);
     assert.equal(audit.eligibleForWhatsAppRecovery, 57);
     assert.equal(audit.recoveredRevenue, 3499);
     assert.equal(audit.duplicateCandidateTokens, 0);

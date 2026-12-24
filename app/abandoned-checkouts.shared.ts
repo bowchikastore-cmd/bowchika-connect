@@ -1,5 +1,5 @@
 export const CHECKOUT_COLUMNS = [
-  { id: "abandonedAt", label: "Abandoned (IST)" },
+  { id: "abandonedAt", label: "Last activity (IST)" },
   { id: "customer", label: "Customer & contact" },
   { id: "items", label: "Cart items" },
   { id: "totalPrice", label: "Cart value" },
@@ -28,7 +28,7 @@ export type CheckoutManagerFilters = {
   stage?: string;
   minAmount?: number | null;
   maxAmount?: number | null;
-  identifiable?: "ALL" | "IDENTIFIABLE" | "ANONYMOUS";
+  identifiable?: "ALL" | "IDENTIFIABLE" | "PHONE" | "ANONYMOUS";
   consent?: "ALL" | "ELIGIBLE_MARKETING" | "MARKETING_SUBSCRIBED" | "TRANSACTIONAL_ONLY" | "MISSING" | "REVOKED_OR_OPTED_OUT";
   sortBy?: "abandonedAt" | "totalPrice" | "updatedAtShopify" | "completedAt" | "customerName";
   sortDir?: "asc" | "desc";

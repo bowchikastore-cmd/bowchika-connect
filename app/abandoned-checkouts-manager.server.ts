@@ -184,6 +184,23 @@ export function classifyCheckoutConsent(input: ConsentContextInputs): CheckoutCo
   };
 }
 
+const noPhone: Prisma.ShopifyAbandonedCheckoutMirrorWhereInput = {
+  AND: [
+    { OR: [{ customerPhone: null }, { customerPhone: "" }] },
+    { OR: [{ shippingPhone: null }, { shippingPhone: "" }] },
+    { OR: [{ billingPhone: null }, { billingPhone: "" }] },
+  ],
+};
+const noContact: Prisma.ShopifyAbandonedCheckoutMirrorWhereInput = {
+  AND: [noPhone, { OR: [{ customerEmail: null }, { customerEmail: "" }] }],
+};
+const hasPhone: Prisma.ShopifyAbandonedCheckoutMirrorWhereInput = {
+  OR: [{ customerPhone: { gt: "" } }, { shippingPhone: { gt: "" } }, { billingPhone: { gt: "" } }],
+};
+const hasContact: Prisma.ShopifyAbandonedCheckoutMirrorWhereInput = {
+  OR: [hasPhone, { customerEmail: { gt: "" } }],
+};
+
 export async function auditAbandonedCheckouts(db: Db, shop: string) {
   const baseActive = { shop, deletedAt: null };
   const [
@@ -205,11 +222,11 @@ export async function auditAbandonedCheckouts(db: Db, shop: string) {
     tokenGroups,
   ] = await Promise.all([
     db.shopifyAbandonedCheckoutMirror.count({ where: baseActive }),
-    db.shopifyAbandonedCheckoutMirror.count({ where: { ...baseActive, isIdentifiable: true } }),
-    db.shopifyAbandonedCheckoutMirror.count({ where: { ...baseActive, isIdentifiable: false } }),
-    db.shopifyAbandonedCheckoutMirror.count({ where: { ...baseActive, customerPhone: null } }),
-    db.shopifyAbandonedCheckoutMirror.count({ where: { ...baseActive, customerEmail: null } }),
-    db.shopifyAbandonedCheckoutMirror.count({ where: { ...baseActive, customerPhone: null, customerEmail: null } }),
+    db.shopifyAbandonedCheckoutMirror.count({ where: { ...baseActive, AND: [hasContact] } }),
+    db.shopifyAbandonedCheckoutMirror.count({ where: { ...baseActive, AND: [noContact] } }),
+    db.shopifyAbandonedCheckoutMirror.count({ where: { ...baseActive, AND: [noPhone] } }),
+    db.shopifyAbandonedCheckoutMirror.count({ where: { ...baseActive, OR: [{ customerEmail: null }, { customerEmail: "" }] } }),
+    db.shopifyAbandonedCheckoutMirror.count({ where: { ...baseActive, AND: [noContact] } }),
     db.shopifyAbandonedCheckoutMirror.count({ where: { ...baseActive, abandonedCheckoutUrl: null } }),
     db.shopifyAbandonedCheckoutMirror.count({ where: { ...baseActive, completedAt: null, expiredAt: null } }),
     db.shopifyAbandonedCheckoutMirror.count({ where: { ...baseActive, completedAt: { not: null } } }),
@@ -391,9 +408,11 @@ function buildCheckoutWhere(shop: string, filters: CheckoutManagerFilters): Pris
     andClauses.push({ totalPrice: { lte: filters.maxAmount } });
   }
   if (filters.identifiable === "IDENTIFIABLE") {
-    andClauses.push({ isIdentifiable: true });
+    andClauses.push(hasContact);
+  } else if (filters.identifiable === "PHONE") {
+    andClauses.push(hasPhone);
   } else if (filters.identifiable === "ANONYMOUS") {
-    andClauses.push({ isIdentifiable: false });
+    andClauses.push({ AND: [noContact] });
   }
   if (q) {
     const match = { contains: q, ...insensitive };
@@ -474,7 +493,12 @@ async function enrichCheckoutRows(
   const phones = [...new Set(rows.map((r) => r.customerPhone).filter((v): v is string => Boolean(v)))];
   const checkoutIds = rows.map((r) => r.id);
 
-  const [customers, suppressions, permissions, jobs] = await Promise.all([
+  const [customers, suppressions, permissions, jobs, receipts] = await Promise.all([
+    db.shopifyLifecycleReceipt.findMany({
+      where: { shop, checkoutId: { in: checkoutIds }, topic: { in: ["CHECKOUTS_CREATE", "CHECKOUTS_UPDATE"] } },
+      select: { checkoutId: true },
+      distinct: ["checkoutId"],
+    }),
     customerIds.length
       ? db.shopifyCustomerMirror.findMany({
           where: { shop, id: { in: customerIds } },
@@ -508,6 +532,7 @@ async function enrichCheckoutRows(
     }),
   ]);
 
+  const webhookIds = new Set(receipts.map((receipt) => receipt.checkoutId));
   const custById = new Map(customers.map((c) => [c.id, c]));
   const suppByPhone = new Map(suppressions.map((s) => [s.phoneNumber, s]));
   const permByPhone = new Map(permissions.map((p) => [p.phoneNumber, p]));
@@ -530,6 +555,7 @@ async function enrichCheckoutRows(
     const statusLabel = row.completedAt ? "RECOVERED" : row.expiredAt ? "EXPIRED" : "OPEN";
     return {
       ...row,
+      webhookReceived: webhookIds.has(row.id),
       statusLabel,
       items: parseCheckoutLineItems(row.lineItemsJson),
       consent,
@@ -773,12 +799,12 @@ export async function exportAbandonedCheckoutsCsv(
     visibleColumns?.length ? visibleColumns : CHECKOUT_COLUMNS.map((c) => c.id),
   );
   const headers: string[] = ["Checkout ID", "Token"];
-  if (chosen.has("abandonedAt")) headers.push("Abandoned At (ISO)");
+  if (chosen.has("abandonedAt")) headers.push("Started (ISO)", "Last Activity (ISO)");
   if (chosen.has("customer")) headers.push("Customer Name", "Customer Phone", "Customer Email");
   if (chosen.has("items")) headers.push("Cart Items");
   if (chosen.has("totalPrice")) headers.push("Currency", "Cart Value");
   if (chosen.has("dropOffStage")) headers.push("Drop-off Stage");
-  if (chosen.has("source")) headers.push("Source");
+  if (chosen.has("source")) headers.push("Source", "Shopify checkout webhook recorded");
   if (chosen.has("status")) headers.push("Status", "Recovery Order ID", "Recovered Revenue");
   if (chosen.has("consent")) headers.push("WhatsApp Consent Badge", "Marketing State", "Transactional Status", "Recovery Eligible", "Ineligible Reason");
   if (chosen.has("automation")) headers.push("Automation Steps Planned", "Steps Sent", "Steps Cancelled", "Steps Skipped", "Last Automation Reason");
@@ -787,12 +813,12 @@ export async function exportAbandonedCheckoutsCsv(
   const lines = [headers.map(csvEscapeCell).join(",")];
   for (const row of items) {
     const cells: unknown[] = [row.id, row.checkoutToken ?? ""];
-    if (chosen.has("abandonedAt")) cells.push(row.abandonedAt.toISOString());
-    if (chosen.has("customer")) cells.push(row.customerName ?? "", row.customerPhone ?? "", row.customerEmail ?? "");
+    if (chosen.has("abandonedAt")) cells.push(row.createdAtShopify?.toISOString() ?? "", row.abandonedAt.toISOString());
+    if (chosen.has("customer")) cells.push(row.customerName ?? "", row.customerPhone || row.shippingPhone || row.billingPhone || "", row.customerEmail ?? "");
     if (chosen.has("items")) cells.push(row.items.map((i) => `${i.title} x${i.quantity}`).join("; "));
     if (chosen.has("totalPrice")) cells.push(row.currencyCode, row.totalPrice.toFixed(2));
     if (chosen.has("dropOffStage")) cells.push(row.dropOffStage);
-    if (chosen.has("source")) cells.push(row.source);
+    if (chosen.has("source")) cells.push(row.source, row.webhookReceived ? "Yes" : "No");
     if (chosen.has("status")) {
       cells.push(
         row.statusLabel,
