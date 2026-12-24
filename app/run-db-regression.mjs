@@ -11,6 +11,6 @@ await withRequestPrisma(url, async () => {
   else if(suite==="shopify-lifecycle") await import("./shopify-lifecycle.test.mjs");
   else if(suite==="automation-test-engine") await import("./automation-test-engine.test.mjs");
   else if(suite==="template-sync") await import("./template-sync.test.mjs");
-  else if(suite==="abandoned-checkouts-manager") await import("./abandoned-checkouts-manager.test.mjs");
+  else if(suite==="abandoned-checkouts-manager") { await import("./abandoned-checkouts-manager.test.mjs"); await import("./execution-view.test.mjs"); }
   else await import("./shopify-sync.test.mjs");
 });

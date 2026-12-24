@@ -1,3 +1,5 @@
+import { ExecutionView } from "../ExecutionView";
+import { readExecutions, executionAction } from "../execution-view.server";
 import { useActionToast } from "../Toast";
 import { magneticMove, resetMotion, velocityTilt } from "../ui-motion";
 import { AutomationTabs } from "../AutomationTabs";
@@ -293,6 +295,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const testWindowOpen = process.env.BOWCHIKA_AUTOMATION_TEST_ENABLED === "true";
 
   return {
+    execution: tabParam === "logs" || (!tabParam && filterWorkflowId) ? await readExecutions(session.shop,url) : null,
+    executionInbox: delivery.inbox,
+    executionSchedule: delivery.campaign,
     organization,
     templates,
     presetSetupAvailable: presetSetupAllowed(session.shop),
@@ -353,6 +358,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   const { session, admin } = await authenticate.admin(request);
   const form = await request.formData();
   const intent = String(form.get("intent") ?? "save");
+  if(intent==="execution-action") return executionAction(session.shop,form);
   if(intent==="folders") return updateFolders(session.shop,form);
   if(intent==="automation-master"||intent==="automation-audience"){
     const delivery=await getWhatsAppDeliverySettings(prisma,session.shop);
@@ -1061,6 +1067,7 @@ export default function Automations() {
           </>
         ) : (
           <>
+            {activeTab!=="logs" && <>
             <header>
               <h1>Automations</h1>
               <p>
@@ -1079,6 +1086,7 @@ export default function Automations() {
               <div className="wa-stat-card bc-velocity-tilt" onPointerMove={velocityTilt} onPointerLeave={resetMotion}><strong style={{ color: data.globalStats.skipped ? "var(--bc-warning)" : undefined }}>{data.globalStats.skipped}</strong><small>Skipped</small></div>
               <div className="wa-stat-card bc-velocity-tilt" onPointerMove={velocityTilt} onPointerLeave={resetMotion}><strong style={{ color: data.globalStats.failed ? "var(--bc-danger)" : undefined }}>{data.globalStats.failed}</strong><small>Failed / review</small></div>
             </div>
+            </>}
 
             <div className="wa-bar">
               <AutomationTabs
@@ -1329,6 +1337,9 @@ export default function Automations() {
 
             {activeTab === "logs" && (
               <>
+                <ExecutionView/>
+                <details open={data.olderJobsPage||!!data.filters.status||!!data.filters.workflowId&&!data.execution?.rows.length}>
+                  <summary style={{cursor:"pointer",fontWeight:600}}>Detailed log · All recipients, checkouts and non-order events</summary>
                 <Form method="get" className="bc-log-controls">
                   <input type="hidden" name="tab" value="logs" />
                   <label>
@@ -1449,6 +1460,7 @@ export default function Automations() {
                     {data.nextLogsUrl && <Link className="bc-button" to={data.nextLogsUrl}>Older records</Link>}
                   </div>
                 )}
+                </details>
               </>
             )}
 
