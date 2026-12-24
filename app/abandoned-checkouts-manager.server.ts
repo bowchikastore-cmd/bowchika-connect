@@ -493,7 +493,7 @@ async function enrichCheckoutRows(
   const phones = [...new Set(rows.map((r) => r.customerPhone).filter((v): v is string => Boolean(v)))];
   const checkoutIds = rows.map((r) => r.id);
 
-  const [customers, suppressions, permissions, jobs, receipts] = await Promise.all([
+  const [receipts, customers, suppressions, permissions, jobs] = await Promise.all([
     db.shopifyLifecycleReceipt.findMany({
       where: { shop, checkoutId: { in: checkoutIds }, topic: { in: ["CHECKOUTS_CREATE", "CHECKOUTS_UPDATE"] } },
       select: { checkoutId: true },
