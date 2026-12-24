@@ -66,8 +66,8 @@ export async function readExecutions(shop:string,url:URL){
       const m=messages.find(x=>x.id===j.messageId);
       return {id:j.id,source:j.id.startsWith("attached-")?"Added manually":"Automation",trigger:j.trigger,workflowId:j.workflowId,
         name:j.workflowName,step:j.stepIndex+1,template:j.templateName,templateId:j.templateId,attempts:j.attempts,
-        due:j.dueAt.toISOString(),time:(m?.createdAt||j.finishedAt||j.nextAttemptAt||j.dueAt).toISOString(),
-        status:m?.status||j.status,reason:j.reason||"",phone:j.recipientPhone||"",...details(m)};
+        due:j.dueAt.toISOString(),time:(j.status==="QUEUED"?j.nextAttemptAt||j.dueAt:m?.createdAt||j.finishedAt||j.dueAt).toISOString(),
+        status:j.status==="SENT"?m?.status||j.status:j.status,reason:j.reason||"",phone:j.recipientPhone||"",...details(m)};
     });
     const prefix=marker(orderId);
     if(mode==="LIVE"){
@@ -87,12 +87,13 @@ export async function readExecutions(shop:string,url:URL){
       }
     }
     const evidenceRows=events.filter(r=>r.orderId===orderId);
+    const resolved=new Set(manual.filter(m=>m.clientRequestId?.startsWith(prefix)&&["SENT","DELIVERED","READ"].includes(m.status)).map(m=>m.clientRequestId?.split(":")[5]).filter(Boolean));
     return {orderId,mode,number:order?.orderName||"#"+orderId.slice(orderPrefix.length),
       customer:order?.customerName||history.find(j=>j.recipientName)?.recipientName||"Customer",
       phone:normalizeE164Phone(order?.customerPhone||"")||"",placed:(order?.createdAtShopify||order?.processedAt)?.toISOString()||"",
       products:order?itemSummary(order.lineItemsJson):"",total:order?order.currencyCode+" "+order.totalPrice.toLocaleString("en-IN"):"",
       payment:order?.financialStatus||"",fulfilment:order?.fulfillmentStatus||"",tracking:evidenceRows.some(r=>r.hasTracking),
-      evidence:supported.filter(t=>evidence(evidenceRows,t)),items:rows.sort((a,b)=>a.time.localeCompare(b.time))};
+      evidence:supported.filter(t=>evidence(evidenceRows,t)),items:rows.sort((a,b)=>a.time.localeCompare(b.time)).map(e=>({...e,retried:mode==="LIVE"&&resolved.has(e.id)}))};
   })};
 }
 
@@ -172,11 +173,12 @@ export async function executionAction(shop:string,form:FormData){
     const nonce=field("nonce");
     requireAction(/^[\da-f-]{36}$/.test(nonce),"Invalid request. Reopen the message.");
     const template=await prisma.approvedWhatsAppTemplate.findFirst({where:{shop,id:field("template")}});
-    requireAction(template&&template.components===field("components"),"Template changed. Refresh the page.");
+    requireAction(template&&template.components===form.get("components"),"Template changed. Refresh the page.");
     const get=(key:string)=>field("value."+key);
     const parsed=compose(template.components,get);
-    const trigger=id?(await prisma.automationTestJob.findFirst({where:{...scope,id,templateId:template.id}}))?.trigger||"MANUAL":"MANUAL";
-    const requestId=prefix+template.id+":"+trigger+":"+nonce;
+    const original=id?await prisma.automationTestJob.findFirst({where:{...scope,id,templateId:template.id}}):null;
+    const trigger=original?.trigger||"MANUAL";
+    const requestId=prefix+template.id+":"+trigger+":"+nonce+(original?":"+original.id:"");
     if(op==="schedule"){
       requireAction(settings.campaign,"Scheduled delivery is disabled in Settings.");
       const mapping:Record<string,string>={};
@@ -190,6 +192,8 @@ export async function executionAction(shop:string,form:FormData){
       await prisma.whatsAppCampaign.create({data:{...data,recipients:{create:{shop,phoneNumber:phone,customerName:order.customerName,nextAttemptAt:scheduledAt}}}});
       return {success:"Scheduled for one recipient in the campaign queue."};
     }
+    requireAction((await getWhatsAppDeliverySettings(prisma,shop)).inbox,"Inbox sending was disabled.");
+    requireAction(!await prisma.whatsAppContactSuppression.findUnique({where:{shop_phoneNumber:{shop,phoneNumber:phone}}}),"This recipient opted out.");
     const result=await sendAndPersistWhatsAppMessage(prisma,getWhatsAppConfig(),buildWhatsAppTemplatePayload(phone,template.name,template.language,parsed.components),
       {shop,phoneNumber:phone,clientRequestId:requestId,type:"TEMPLATE",text:template.name+" · "+template.language+"\n"+parsed.preview});
     return result.error?{error:"Delivery not confirmed. Check the timeline before retrying."}:{success:"Accepted by WhatsApp."};

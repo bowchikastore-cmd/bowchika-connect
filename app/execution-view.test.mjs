@@ -30,8 +30,14 @@ try{
   assert.ok((await executionAction(shop,form)).error);
   form.set("due",form.get("when"));
   assert.ok((await executionAction(shop,form)).success);
+  const scheduled=await prisma.whatsAppCampaign.create({data:{id:"execution:81591599441:mock:MANUAL:mock",shop,name:"ci",templateId:"test",templateName:"test",templateLanguage:"en",templateComponents:"[]",audienceCount:1,scheduledAt:dueAt,status:"SCHEDULED",recipients:{create:{shop,phoneNumber:"+919000000112",nextAttemptAt:dueAt}}}});
+  form.set("target",scheduled.id);
+  form.set("due",dueAt.toISOString());
+  assert.ok((await executionAction(shop,form)).success);
+  assert.equal((await readExecutions(shop,url("q=1594"))).rows[0].items.find(i=>i.id===scheduled.id)?.status,"CANCELLED");
   assert.equal(await prisma.automationTestJob.count({where:{shop,status:"CANCELLED"}}),1);
 } finally {
+  await prisma.whatsAppCampaign.deleteMany({where:{shop}});
   await prisma.automationTestJob.deleteMany({where:{shop}});
   await prisma.shopifyOrderMirror.deleteMany({where:{shop}});
 }

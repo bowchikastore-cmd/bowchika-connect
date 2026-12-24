@@ -31,7 +31,7 @@ function display(e:Item){return e.source==="Automation"||e.source==="Added manua
 function avatar(row:Row,i:number){
  return <span className={"avatar "+["mint","sky","gold","rose"][i%4]}>{row.customer.split(/\s+/).slice(0,2).map(n=>n[0]).join("").toUpperCase()}</span>
 }
-function attention(e:Item){return ["FAILED","NEEDS_REVIEW"].includes(e.status)}
+function attention(e:Item){return !e.retried&&["FAILED","NEEDS_REVIEW"].includes(e.status)}
 function pending(e:Item){return ["QUEUED","PROCESSING","PENDING"].includes(e.status)}
 type DialogState={operation:"send"|"schedule"|"attach"|"cancel"|"move";item?:Item;nonce:string};
 function ComposeDialog({row,dialog,close,data}:{row:Row;dialog:DialogState;close:()=>void;data:Data}){
@@ -43,7 +43,9 @@ function ComposeDialog({row,dialog,close,data}:{row:Row;dialog:DialogState;close
  const [flowId,chooseFlow]=useState("");
  const [time,setTime]=useState(()=>ist(op==="move"&&item?Date.parse(item.due):Date.now()+3600000));
  const [start]=useState(()=>Date.now());
- const [confirmed,confirm]=useState(false);
+ const [confirmed,setConfirmed]=useState(false);
+ const modalRef=useRef<HTMLDivElement>(null);
+ useEffect(()=>{modalRef.current?.focus()},[]);
  const flow=data.drafts.find(d=>d.id===flowId);
  const flows=data.drafts.filter(d=>d.liveEnabledAt&&!d.livePausedAt&&row.evidence.includes(d.trigger));
  const duplicate=(d:Data["drafts"][number])=>row.items.some(e=>e.workflowId===d.id||e.trigger===d.trigger||(["TRACKING_ASSIGNED","SHIPMENT_CREATED"].includes(d.trigger)&&["TRACKING_ASSIGNED","SHIPMENT_CREATED"].includes(e.trigger)));
@@ -61,7 +63,7 @@ function ComposeDialog({row,dialog,close,data}:{row:Row;dialog:DialogState;close
  useEffect(()=>{if(action.data?.success)close()},[action.data,close]);
  useActionToast(action.data);
  const busy=action.state!=="idle";
- return <div className="overlay modal"><div role="dialog" aria-modal="true" aria-label={label} className="box dialog">
+ return <div className="overlay modal"><div ref={modalRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label={label} className="box dialog">
  <action.Form method="post" onSubmit={e=>{if(!confirmed||busy)e.preventDefault()}}>
  <input type="hidden" name="intent" value="execution-action"/><input type="hidden" name="operation" value={op}/>
  <input type="hidden" name="nonce" value={nonce}/><input type="hidden" name="orderId" value={row.orderId}/><input type="hidden" name="phone" value={row.phone}/>
@@ -69,23 +71,23 @@ function ComposeDialog({row,dialog,close,data}:{row:Row;dialog:DialogState;close
  <h2>{label}</h2><p className="muted">{row.number} · {row.customer} · {row.phone}</p>
  {item&&<div className="note">{display(item)} · {at(item.time)} IST{item.text&&<small>{item.text}</small>}</div>}
  {message&&<>
- <label>Approved template<select required name="template" value={templateId} onChange={e=>{choose(e.target.value);setValues({});confirm(false)}}>
+ <label>Approved template<select required name="template" value={templateId} onChange={e=>{choose(e.target.value);setValues({});setConfirmed(false)}}>
  <option value="">Choose template</option>{data.templates.map(t=><option key={t.id} value={t.id}>{t.name} · {t.language} · {t.category}</option>)}</select></label>
  <input type="hidden" name="components" value={template?.components||""}/>
- {fields.map(f=><label key={f.key}>{f.label}<input type={f.key==="image"?"url":"text"} name={"value."+f.key} required maxLength={1024} value={values[f.key]||""} onChange={e=>{setValues({...values,[f.key]:e.target.value});confirm(false)}}/></label>)}
+ {fields.map(f=><label key={f.key}>{f.label}<input type={f.key==="image"?"url":"text"} name={"value."+f.key} required maxLength={1024} value={values[f.key]||""} onChange={e=>{setValues({...values,[f.key]:e.target.value});setConfirmed(false)}}/></label>)}
  {preview&&<div className="bubble">{preview}</div>}{problem&&<small className="danger">{problem}</small>}
  {op==="schedule"&&<small>Scheduled through Campaigns for one recipient. Delivery starts on the next worker run after the selected time.</small>}
  </>}
  {op==="attach"&&<>
- <label>Active workflows with a matching Shopify event<select required value={flowId} onChange={e=>{chooseFlow(e.target.value);confirm(false)}}>
+ <label>Active workflows with a matching Shopify event<select required value={flowId} onChange={e=>{chooseFlow(e.target.value);setConfirmed(false)}}>
  <option value="">Choose workflow</option>{flows.map(f=><option key={f.id} value={f.id} disabled={duplicate(f)}>{f.name}{duplicate(f)?" · Already recorded":""}</option>)}</select></label>
  <input type="hidden" name="revision" value={flow?.revision||""}/>
  {flow?<div className="note">{flow.stepCount} step(s) · Timings use the original event. Due steps may send immediately.</div>:<small>Only matching live workflows can be added once per order. No workflow settings will change.</small>}
  </>}
- {timed&&<label>Send date and time (IST)<input type="datetime-local" min={ist(start+90000)} required value={time} onChange={e=>{setTime(e.target.value);confirm(false)}}/><input type="hidden" name="when" value={time?time+":00+05:30":""}/></label>}
+ {timed&&<label>Send date and time (IST)<input type="datetime-local" min={ist(start+90000)} required value={time} onChange={e=>{setTime(e.target.value);setConfirmed(false)}}/><input type="hidden" name="when" value={time?time+":00+05:30":""}/></label>}
  {op==="move"&&<small>Existing eligibility and review delay rules still apply.</small>}
  {op==="cancel"&&<p className="note">Cancelling this step can also prevent dependent steps from sending.</p>}
- <label className="confirm"><input type="checkbox" required checked={confirmed} onChange={e=>confirm(e.target.checked)}/>Confirm {label.toLowerCase()} for this live order</label>
+ <label className="confirm"><input type="checkbox" required checked={confirmed} onChange={e=>setConfirmed(e.target.checked)}/>Confirm {label.toLowerCase()} for this live order</label>
  {action.data?.error&&<p role="alert" className="danger">{action.data.error}</p>}
  <div className="actions"><button type="button" disabled={busy} onClick={close}>Back</button><button className="primary" disabled={busy||!confirmed||!!problem||(message&&!template)||(op==="attach"&&!flow)}>{busy?"Working…":label}</button></div>
  </action.Form></div></div>
@@ -109,7 +111,7 @@ function Drawer({row,data,focus,exit,index}:{row:Row;data:Data;focus:string;exit
    return <div className="event" key={e.id} id={"execution-"+e.id}>
      <div className={"icon "+s}><Icon name={glyph(s)}/></div><article>
      <div className="bar"><h3>{display(e)}</h3><span className={"tag "+s}>{s}</span></div>
-     <small>{e.source} · {at(e.time)} IST</small>
+     <small>{e.source}{e.retried?" · Retried":""} · {at(e.time)} IST</small>
      {(attention(e)||s==="Skipped"||s==="Cancelled")&&<small className={attention(e)?"danger":""}>{e.providerError||e.reason}</small>}
      <details open={focus===e.id}><summary>Message details</summary>
      {e.text?<div className="bubble">{e.text}</div>:<small>Message content has not been recorded.</small>}
@@ -120,11 +122,11 @@ function Drawer({row,data,focus,exit,index}:{row:Row;data:Data;focus:string;exit
      {e.receipts.map(r=><small key={r.status}>{status(r.status)} · {at(r.at)} IST</small>)}
      {e.reason&&<small>{e.reason}</small>}</details>
      <div className="actions">{canEdit&&<><button onClick={()=>open("move",e)}><Icon name="date"/>Reschedule</button><button className="danger" onClick={()=>open("cancel",e)}>Cancel scheduled</button></>}
-     {canSend&&["FAILED","SENT","DELIVERED","READ","CANCELLED"].includes(e.status)&&<button onClick={()=>open("send",e)}><Icon name="reset"/>{s==="Failed"?"Retry":"Resend"}</button>}</div>
+     {canSend&&!e.retried&&["FAILED","SENT","DELIVERED","READ","CANCELLED"].includes(e.status)&&<button onClick={()=>open("send",e)}><Icon name="reset"/>{s==="Failed"?"Retry":"Resend"}</button>}</div>
      </article></div>
  }
- return <dialog ref={ref} aria-label={"Order "+row.number} className="drawer" onCancel={e=>{e.preventDefault();if(!dialog)exit()}} onClick={e=>{if(e.target===e.currentTarget&&!dialog)exit()}}>
- <aside {...(dialog?{inert:""}:{})}>
+ return <dialog ref={ref} aria-label={"Order "+row.number} className="drawer" onCancel={e=>{e.preventDefault();if(!dialog)exit()}} onPointerDown={e=>{if(e.target===e.currentTarget&&!dialog)exit()}}>
+ <aside {...(dialog?{"aria-hidden":true,inert:""}:{})}>
  <div className="inner" style={{paddingBottom:0}}><div className="bar"><div className="flex"><h2>Order {row.number}</h2><span className="tag mint">{row.mode}</span></div><button className="plain" aria-label="Close order" onClick={exit}><Icon name="Cancelled"/></button></div>
  <div className="bar customer"><div className="person">{avatar(row,index)}<div><b>{row.customer}</b><small>{row.phone||"Order phone unavailable"}</small></div></div><div className="right product">{row.products}<small>{row.total}</small></div></div></div>
  <div className="tabs border">{["Timeline","Shopify order","Conversation"].map((x,i)=><button key={x} className={tab===i?"on":""} onClick={()=>setTab(i)}>{x}</button>)}</div>
