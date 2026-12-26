@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { NormalizedCheckoutSnapshot, normalizeLifecycleReceipt } from "./shopify-lifecycle.server";
 
 type Receipt = ReturnType<typeof normalizeLifecycleReceipt>;
-type CheckoutEnvelope = { v: 1; shop: string; receipt: Receipt; snapshot: NormalizedCheckoutSnapshot; mode: "LIVE" | null };
+type CheckoutEnvelope = { v: 1; acceptedAt: Date; shop: string; receipt: Receipt; snapshot: NormalizedCheckoutSnapshot; mode: "LIVE" | null };
 export type CheckoutQueueWriter = { send(body: string): Promise<void> };
 const queueContext = new AsyncLocalStorage<CheckoutQueueWriter>();
 export const CHECKOUT_QUEUE_NAME = "bowchika-connect-live-checkouts";
@@ -18,7 +18,7 @@ export async function enqueueCheckout(shop: string, receipt: Receipt, snapshot: 
   const queue = queueContext.getStore();
   if (!queue) return false;
   if (!isCheckoutTopic(receipt.topic) || receipt.checkoutId !== snapshot.id || shop !== "2dcdue-dq.myshopify.com") throw new Error("Invalid checkout queue event");
-  const envelope: CheckoutEnvelope = { v: 1, shop, receipt, snapshot, mode };
+  const envelope: CheckoutEnvelope = { v: 1, acceptedAt: new Date(), shop, receipt, snapshot, mode };
   const wire = JSON.stringify(envelope);
   // Cloudflare limits a queue message to 128 KiB. Oversized normalized events
   // retain the original synchronous path rather than losing the event.
@@ -46,7 +46,9 @@ export function decodeCheckoutEnvelope(body: unknown): CheckoutEnvelope {
       !value.receipt.checkoutId || value.receipt.checkoutId !== value.snapshot.id) {
     throw new Error("Invalid checkout queue envelope");
   }
-  return { ...value,
+  const acceptedAt = date(value.acceptedAt);
+  if (!acceptedAt) throw new Error("Missing checkout acceptance time");
+  return { ...value, acceptedAt,
     receipt: { ...value.receipt, triggeredAt: date(value.receipt.triggeredAt) },
     snapshot: { ...value.snapshot, completedAt: date(value.snapshot.completedAt),
       createdAtShopify: date(value.snapshot.createdAtShopify), updatedAtShopify: date(value.snapshot.updatedAtShopify) },
@@ -58,4 +60,17 @@ export function checkoutErrorCode(error: unknown): string {
   if (error && typeof error === "object" && "code" in error && typeof error.code === "string" &&
       /^[A-Z0-9_]{1,24}$/.test(error.code)) return error.code;
   return "unknown";
+}
+
+export type CheckoutQueueMessage = { body: unknown; ack(): void; retry(options?: {delaySeconds:number}): void };
+export async function consumeCheckoutMessages(messages: CheckoutQueueMessage[], persist: (body: unknown) => Promise<void>, onError: (code: string) => void) {
+  for (const message of messages) {
+    try {
+      await persist(message.body);
+      message.ack();
+    } catch (error) {
+      onError(checkoutErrorCode(error));
+      message.retry({ delaySeconds: 30 });
+    }
+  }
 }

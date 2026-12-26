@@ -26,6 +26,7 @@ const devStore = "bowchika-connect-dev.myshopify.com";
 
 export type LifecycleEventHints = {
   checkoutSnapshot?: NormalizedCheckoutSnapshot | null;
+  checkoutAcceptedAt?: Date; // queue ingress time, only used when Shopify supplies no event timestamp
   customerId?: string | null;
   destinationPhone?: string | null;
   customerPhone?: string | null;
@@ -219,7 +220,7 @@ async function captureAndPlanEvent(db:PrismaClient,shop:string,receipt:Receipt,m
     const eligible = !control || (control.enabled && (!control.changedAt || (!!event.triggeredAt && event.triggeredAt >= control.changedAt)));
     if (event.topic === "CHECKOUTS_CREATE" || event.topic === "CHECKOUTS_UPDATE") {
       if (hints?.checkoutSnapshot) {
-        await upsertAbandonedCheckoutAndPlan(tx, shop, hints.checkoutSnapshot, eligible && !control?.ownerOnly ? mode : null, event.triggeredAt ?? now);
+        await upsertAbandonedCheckoutAndPlan(tx, shop, hints.checkoutSnapshot, eligible && !control?.ownerOnly ? mode : null, event.triggeredAt ?? hints.checkoutAcceptedAt ?? now);
       }
       return saved;
     }

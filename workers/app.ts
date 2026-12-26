@@ -2,8 +2,7 @@ import { createRequestHandler, type ServerBuild } from "react-router";
 import type { withRequestPrisma } from "../app/db.server";
 import type { verifyProductionDatabase, recordDevSchedulerProbe } from "../app/entry.server";
 import * as build from "../build/server/index.js";
-import { CHECKOUT_QUEUE_NAME, checkoutErrorCode, type CheckoutQueueWriter } from "../app/checkout-webhook-queue.server";
-import type { withCheckoutQueue } from "../app/checkout-webhook-queue.server";
+import { CHECKOUT_QUEUE_NAME, consumeCheckoutMessages, type CheckoutQueueWriter, type withCheckoutQueue } from "../app/checkout-webhook-queue.server";
 import { enqueueScheduled, consumeScheduled, type SchedulerEnv } from "./scheduler";
 
 const serverBuild = build as unknown as ServerBuild;
@@ -106,16 +105,10 @@ export default {
   },
   async queue(batch:{queue?:string;messages:{body:unknown;ack():void;retry(options?:{delaySeconds:number}):void}[]},env:Bindings){
     if (batch.queue === CHECKOUT_QUEUE_NAME) {
-      for (const message of batch.messages) {
-        try {
-          if (!isProduction(env) || !credentialsReady(env) || !env.HYPERDRIVE) throw new Error("Unsafe checkout queue environment");
-          await runtime.withRequestPrisma(env.HYPERDRIVE.connectionString, () => runtime.processQueuedCheckout(message.body));
-          message.ack();
-        } catch (error) {
-          console.error(JSON.stringify({event:"connect.checkout.consumer.failed",code:checkoutErrorCode(error)}));
-          message.retry({delaySeconds: 30});
-        }
-      }
+      await consumeCheckoutMessages(batch.messages, async body => {
+        if (!isProduction(env) || !credentialsReady(env) || !env.HYPERDRIVE) throw new Error("Unsafe checkout queue environment");
+        await runtime.withRequestPrisma(env.HYPERDRIVE.connectionString, () => runtime.processQueuedCheckout(body));
+      }, code => console.error(JSON.stringify({event:"connect.checkout.consumer.failed",code})));
       return;
     }
     await consumeScheduled(env,batch.messages,async()=>{

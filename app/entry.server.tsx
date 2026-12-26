@@ -6,7 +6,7 @@ import { ServerRouter, type EntryContext } from "react-router";
 import { isbot } from "isbot";
 import { addDocumentResponseHeaders } from "./shopify.server";
 import { getRequestPrisma, withRequestPrisma } from "./db.server";
-import { processDueTestJobs } from "./automation-test-engine.server";
+import { processDueTestJobs, captureAndPlanLiveEvent, liveAutomationAllowed, productionLifecycleAllowed } from "./automation-test-engine.server";
 import { planRetentionJobsForShop } from "./retention-automation.server";
 
 export const streamTimeout = 5000;
@@ -121,7 +121,6 @@ export async function runScheduledLiveAutomation(shop:string,options?:{evaluateR
 // Dedicated checkout consumer; no direct provider send path.
 export { withCheckoutQueue } from "./checkout-webhook-queue.server";
 import { decodeCheckoutEnvelope } from "./checkout-webhook-queue.server";
-import { captureAndPlanLiveEvent, liveAutomationAllowed, productionLifecycleAllowed } from "./automation-test-engine.server";
 import { captureLifecycleReceipt } from "./shopify-lifecycle.server";
 import { upsertAbandonedCheckoutAndPlan } from "./abandoned-checkout.server";
 export async function processQueuedCheckout(body: unknown) {
@@ -135,11 +134,11 @@ export async function processQueuedCheckout(body: unknown) {
     select: { id: true },
   })) return;
   if (event.mode === "LIVE" && liveAutomationAllowed(event.shop)) {
-    await captureAndPlanLiveEvent(db, event.shop, event.receipt, { checkoutSnapshot: event.snapshot });
+    await captureAndPlanLiveEvent(db, event.shop, event.receipt, { checkoutSnapshot: event.snapshot, checkoutAcceptedAt: event.acceptedAt });
   } else {
     await db.$transaction(async tx => {
       await captureLifecycleReceipt(tx, event.shop, event.receipt);
-      await upsertAbandonedCheckoutAndPlan(tx, event.shop, event.snapshot, null, event.receipt.triggeredAt ?? new Date());
+      await upsertAbandonedCheckoutAndPlan(tx, event.shop, event.snapshot, null, event.receipt.triggeredAt ?? event.acceptedAt);
     });
   }
 }
