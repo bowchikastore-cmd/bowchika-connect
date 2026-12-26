@@ -2,11 +2,14 @@ import { createRequestHandler, type ServerBuild } from "react-router";
 import type { withRequestPrisma } from "../app/db.server";
 import type { verifyProductionDatabase, recordDevSchedulerProbe } from "../app/entry.server";
 import * as build from "../build/server/index.js";
+import { CHECKOUT_QUEUE_NAME, consumeCheckoutMessages, type CheckoutQueueWriter, type withCheckoutQueue } from "../app/checkout-webhook-queue.server";
 import { enqueueScheduled, consumeScheduled, type SchedulerEnv } from "./scheduler";
 
 const serverBuild = build as unknown as ServerBuild;
 const handleRequest = createRequestHandler(serverBuild);
 const runtime = serverBuild.entry.module as ServerBuild["entry"]["module"] & {
+  withCheckoutQueue: typeof withCheckoutQueue;
+  processQueuedCheckout: (body: unknown) => Promise<void>;
   syncInBackground: (destination:string, source:string)=>Promise<void>;
   withRequestPrisma: typeof withRequestPrisma;
   recordDevSchedulerProbe: typeof recordDevSchedulerProbe;
@@ -15,7 +18,7 @@ const runtime = serverBuild.entry.module as ServerBuild["entry"]["module"] & {
   runScheduledLiveAutomation: (shop:string,options?:{evaluateRetention?:boolean})=>Promise<{processed:number;dueCount:number;disabled?:boolean}>;
 };
 
-type Bindings = SchedulerEnv & { OWNER_FEED?: { connectionString: string }; WHATSAPP_TEST_SENDING_ENABLED?:string; WHATSAPP_CAMPAIGN_SENDING_ENABLED?:string; WHATSAPP_INBOX_SENDING_ENABLED?:string; HYPERDRIVE?: { connectionString: string }; SHOPIFY_APP_URL?:string; BOWCHIKA_DEV_SHOP?:string; BOWCHIKA_DEV_PROBE_UNTIL?:string; BOWCHIKA_DEV_RELEASE?:string; BOWCHIKA_PROD_SHOP?:string; BOWCHIKA_PROD_RELEASE?:string; BOWCHIKA_PROD_PREFLIGHT_UNTIL?:string; SHOPIFY_API_SECRET?:string; META_APP_SECRET?:string; WHATSAPP_ACCESS_TOKEN?:string; WHATSAPP_WEBHOOK_VERIFY_TOKEN?:string };
+type Bindings = SchedulerEnv & { BOWCHIKA_CHECKOUT_QUEUE?: CheckoutQueueWriter; OWNER_FEED?: { connectionString: string }; WHATSAPP_TEST_SENDING_ENABLED?:string; WHATSAPP_CAMPAIGN_SENDING_ENABLED?:string; WHATSAPP_INBOX_SENDING_ENABLED?:string; HYPERDRIVE?: { connectionString: string }; SHOPIFY_APP_URL?:string; BOWCHIKA_DEV_SHOP?:string; BOWCHIKA_DEV_PROBE_UNTIL?:string; BOWCHIKA_DEV_RELEASE?:string; BOWCHIKA_PROD_SHOP?:string; BOWCHIKA_PROD_RELEASE?:string; BOWCHIKA_PROD_PREFLIGHT_UNTIL?:string; SHOPIFY_API_SECRET?:string; META_APP_SECRET?:string; WHATSAPP_ACCESS_TOKEN?:string; WHATSAPP_WEBHOOK_VERIFY_TOKEN?:string };
 
 // Finite acceptance window supplied by the hosted Dev build. Invalid/missing values fail closed.
 const isProbeOpen = (env: Bindings, at: number) => {
@@ -68,7 +71,12 @@ export default {
       }, {headers:{"Cache-Control":"no-store"}});
     }
     if(env.BOWCHIKA_PROD_SHOP && (!isProduction(env) || !credentialsReady(env) || !env.HYPERDRIVE))return new Response("Production configuration incomplete",{status:503});
-    return runtime.withRequestPrisma(env.HYPERDRIVE?.connectionString, () => handleRequest(request), isIsolatedDev(env) ? env.OWNER_FEED?.connectionString : undefined);
+    const checkoutIngress = new URL(request.url).pathname === "/webhooks/shopify/lifecycle" &&
+      ["checkouts/create","checkouts/update"].includes((request.headers.get("X-Shopify-Topic") ?? "").toLowerCase());
+    return runtime.withRequestPrisma(env.HYPERDRIVE?.connectionString, () =>
+      checkoutIngress && isProduction(env)
+        ? runtime.withCheckoutQueue(env.BOWCHIKA_CHECKOUT_QUEUE, () => handleRequest(request))
+        : handleRequest(request), isIsolatedDev(env) ? env.OWNER_FEED?.connectionString : undefined);
   },
   async scheduled(controller: {scheduledTime:number}, env:Bindings){
     if(isProduction(env) && env.WHATSAPP_EMERGENCY_STOP==="true" && env.HYPERDRIVE &&
@@ -95,7 +103,14 @@ export default {
     if (env.BOWCHIKA_SCHEDULER_MODE === "probe" && !isIsolatedDev(env)) return;
     await enqueueScheduled(env,controller.scheduledTime,isProbeOpen(env,controller.scheduledTime)&&isProbeOpen(env,Date.now()));
   },
-  async queue(batch:{messages:{body:unknown;ack():void;retry(options?:{delaySeconds:number}):void}[]},env:Bindings){
+  async queue(batch:{queue?:string;messages:{body:unknown;ack():void;retry(options?:{delaySeconds:number}):void}[]},env:Bindings){
+    if (batch.queue === CHECKOUT_QUEUE_NAME) {
+      await consumeCheckoutMessages(batch.messages, async body => {
+        if (!isProduction(env) || !credentialsReady(env) || !env.HYPERDRIVE) throw new Error("Unsafe checkout queue environment");
+        await runtime.withRequestPrisma(env.HYPERDRIVE.connectionString, () => runtime.processQueuedCheckout(body));
+      }, code => console.error(JSON.stringify({event:"connect.checkout.consumer.failed",code})));
+      return;
+    }
     await consumeScheduled(env,batch.messages,async()=>{
       if(!env.HYPERDRIVE||!env.SHOPIFY_APP_URL||!env.CAMPAIGN_WORKER_SECRET)throw new Error("Missing dispatch configuration");
       const url=new URL("/api/campaign-worker",env.SHOPIFY_APP_URL);

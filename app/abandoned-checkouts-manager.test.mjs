@@ -194,6 +194,34 @@ async function run() {
 
     await prisma.$transaction((tx) => upsertAbandonedCheckoutAndPlan(tx, shop, anonWebhook, null, minsAgo(120)));
 
+    // Out-of-order contact recovery: newer anonymous checkout followed by an older
+    // identifiable event. Never regress price, items or abandonment timestamp.
+    const staleContact = extractCheckoutSnapshotFromWebhook({
+      token:"chk_stale_contact_1", phone:"", email:"",
+      customer:{phone:"+919000000991",email:"checkout-stale@test.invalid",first_name:"Test"},
+      total_price:"199", currency:"INR", line_items:[{title:"Older item",quantity:1}],
+      created_at:minsAgo(180).toISOString(),updated_at:minsAgo(150).toISOString(),
+    });
+    assert.equal(staleContact.customerPhone,"+919000000991");
+    assert.equal(staleContact.customerEmail,"checkout-stale@test.invalid");
+    const newer = {...staleContact,customerPhone:null,customerEmail:null,customerName:null,
+      totalPrice:999,lineItemsJson:JSON.stringify([{title:"Newest item",quantity:1}]),
+      updatedAtShopify:minsAgo(100),dropOffStage:"ANONYMOUS"};
+    await prisma.$transaction(tx=>upsertAbandonedCheckoutAndPlan(tx,shop,newer,null,minsAgo(100)));
+    await prisma.$transaction(tx=>upsertAbandonedCheckoutAndPlan(tx,shop,staleContact,null,now));
+    const enriched = await prisma.shopifyAbandonedCheckoutMirror.findUniqueOrThrow({where:{id:staleContact.id}});
+    assert.equal(enriched.customerPhone,"+919000000991");
+    assert.equal(enriched.customerEmail,"checkout-stale@test.invalid");
+    assert.equal(enriched.anonymousSession,false);
+    assert.equal(enriched.isIdentifiable,true);
+    assert.equal(enriched.dropOffStage,"CONTACT_INFO");
+    assert.equal(enriched.totalPrice,999);
+    assert.equal(enriched.lineItemsJson,newer.lineItemsJson);
+    assert.equal(enriched.updatedAtShopify.toISOString(),newer.updatedAtShopify.toISOString());
+    assert.equal(await prisma.automationTestJob.count({where:{shop,checkoutId:staleContact.id}}),0);
+    await prisma.shopifyCheckoutHistoryEvent.deleteMany({where:{shop,checkoutId:staleContact.id}});
+    await prisma.shopifyAbandonedCheckoutMirror.delete({where:{id:staleContact.id}});
+
     // 2. Identifiable checkout webhook + Razorpay explicit metadata + GraphQL canonical dedupe
     const nativeWebhook = extractCheckoutSnapshotFromWebhook({
       id: 5001,

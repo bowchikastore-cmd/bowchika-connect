@@ -14,6 +14,7 @@ import {
   productionLifecycleAllowed,
   type LifecycleEventHints,
 } from "../automation-test-engine.server";
+import { checkoutErrorCode, enqueueCheckout, isCheckoutTopic } from "../checkout-webhook-queue.server";
 import { normalizeOrderPhoneCandidate } from "../automation-context";
 import { cancelAbandonedCheckoutJobsForOrder, upsertAbandonedCheckoutAndPlan } from "../abandoned-checkout.server";
 
@@ -107,6 +108,11 @@ export const action=async({request}:ActionFunctionArgs)=>{
   try{receipt=normalizeLifecycleReceipt(topic,payload,request.headers);}catch{return new Response("Invalid lifecycle event",{status:400});}
   const hints=extractHints(topic,payload);
   try{
+    // Only authenticated production checkout events use the dedicated durable queue.
+    if (!test && isCheckoutTopic(receipt.topic) && hints?.checkoutSnapshot &&
+        await enqueueCheckout(shop, receipt, hints.checkoutSnapshot, liveAutomationAllowed(shop) ? "LIVE" : null)) {
+      return new Response(null, { status: 200 });
+    }
     if(test)await captureAndPlanTestEvent(prisma,shop,receipt,hints);
     else if(liveAutomationAllowed(shop))await captureAndPlanLiveEvent(prisma,shop,receipt,hints);
     else {
@@ -131,5 +137,9 @@ export const action=async({request}:ActionFunctionArgs)=>{
     }
     return new Response(null,{status:200});
   }
-  catch{console.error("Lifecycle receipt persistence failed");return new Response("Try again",{status:503});}
+  catch(error){
+    if (isCheckoutTopic(receipt.topic)) console.error(JSON.stringify({event:"connect.checkout.ingress.failed",topic:receipt.topic,deliveryId:receipt.deliveryId,code:checkoutErrorCode(error)}));
+    else console.error("Lifecycle receipt persistence failed");
+    return new Response("Try again",{status:503});
+  }
 };

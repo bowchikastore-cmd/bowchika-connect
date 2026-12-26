@@ -6,7 +6,7 @@ import { ServerRouter, type EntryContext } from "react-router";
 import { isbot } from "isbot";
 import { addDocumentResponseHeaders } from "./shopify.server";
 import { getRequestPrisma, withRequestPrisma } from "./db.server";
-import { processDueTestJobs } from "./automation-test-engine.server";
+import { processDueTestJobs, captureAndPlanLiveEvent, liveAutomationAllowed, productionLifecycleAllowed } from "./automation-test-engine.server";
 import { planRetentionJobsForShop } from "./retention-automation.server";
 
 export const streamTimeout = 5000;
@@ -117,3 +117,28 @@ export async function runScheduledShopifySync(shop:string,now=new Date()){
 
 import {runScheduledLiveAutomation as runScheduledLive} from "./automation-delivery.server";
 export async function runScheduledLiveAutomation(shop:string,options?:{evaluateRetention?:boolean}){return runScheduledLive(getRequestPrisma(),shop,options);}
+
+// Dedicated checkout consumer; no direct provider send path.
+export { withCheckoutQueue } from "./checkout-webhook-queue.server";
+import { decodeCheckoutEnvelope } from "./checkout-webhook-queue.server";
+import { captureLifecycleReceipt } from "./shopify-lifecycle.server";
+import { upsertAbandonedCheckoutAndPlan } from "./abandoned-checkout.server";
+export async function processQueuedCheckout(body: unknown) {
+  const event = decodeCheckoutEnvelope(body);
+  if (!productionLifecycleAllowed(event.shop)) throw new Error("Unsafe checkout queue environment");
+  const db = getRequestPrisma();
+  // The receipt and its planning changes commit atomically. A queue redelivery
+  // must not reschedule jobs if its original delivery already committed.
+  if (await db.shopifyLifecycleReceipt.findUnique({
+    where: { shop_deliveryId: { shop: event.shop, deliveryId: event.receipt.deliveryId } },
+    select: { id: true },
+  })) return;
+  if (event.mode === "LIVE" && liveAutomationAllowed(event.shop)) {
+    await captureAndPlanLiveEvent(db, event.shop, event.receipt, { checkoutSnapshot: event.snapshot, checkoutAcceptedAt: event.acceptedAt });
+  } else {
+    await db.$transaction(async tx => {
+      await captureLifecycleReceipt(tx, event.shop, event.receipt);
+      await upsertAbandonedCheckoutAndPlan(tx, event.shop, event.snapshot, null, event.receipt.triggeredAt ?? event.acceptedAt);
+    });
+  }
+}
