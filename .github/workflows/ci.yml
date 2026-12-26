@@ -35,6 +35,8 @@ jobs:
         run: npx prisma generate --schema prisma/schema.prisma
       - name: Apply local test schema
         run: npx prisma migrate deploy --schema prisma/schema.prisma
+      - name: Dedicated checkout queue regression
+        run: node --experimental-strip-types app/checkout-webhook-queue.test.mjs
       - name: Shopify lifecycle receipt regression
         run: npx vite-node app/run-db-regression.mjs shopify-lifecycle
       - name: Scheduler safety tests
@@ -122,6 +124,8 @@ jobs:
         run: npx prisma migrate deploy --schema prisma/postgresql/schema.prisma
       - name: Verify PostgreSQL migration state
         run: npx prisma migrate status --schema prisma/postgresql/schema.prisma
+      - name: Dedicated checkout queue regression
+        run: node --experimental-strip-types app/checkout-webhook-queue.test.mjs
       - name: Shopify lifecycle receipt regression
         run: npx vite-node app/run-db-regression.mjs shopify-lifecycle
       - name: Scheduler safety tests

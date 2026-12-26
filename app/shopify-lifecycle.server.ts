@@ -66,16 +66,12 @@ export function extractCheckoutSnapshotFromWebhook(payload: unknown): Normalized
       : null;
   const shippingPhone = shipping && typeof shipping.phone === "string" ? normalizeE164Phone(shipping.phone) : null;
   const billingPhone = billing && typeof billing.phone === "string" ? normalizeE164Phone(billing.phone) : null;
-  const rawPhone =
-    (typeof payload.phone === "string" ? payload.phone : null) ??
-    (customer && typeof customer.phone === "string" ? customer.phone : null) ??
-    (shipping && typeof shipping.phone === "string" ? shipping.phone : null) ??
-    (billing && typeof billing.phone === "string" ? billing.phone : null);
-  const customerPhone = rawPhone ? normalizeE164Phone(rawPhone) : null;
-  const rawEmail =
-    (typeof payload.email === "string" ? payload.email : null) ??
-    (customer && typeof customer.email === "string" ? customer.email : null);
-  const customerEmail = rawEmail ? rawEmail.trim().toLowerCase().slice(0, 200) || null : null;
+  const customerPhone = [payload.phone, customer?.phone, shippingPhone, billingPhone]
+    .map(value => typeof value === "string" ? normalizeE164Phone(value) : null)
+    .find(Boolean) ?? null;
+  const customerEmail = [payload.email, customer?.email]
+    .map(value => typeof value === "string" ? value.trim().toLowerCase().slice(0, 200) || null : null)
+    .find(Boolean) ?? null;
   const first = customer && typeof customer.first_name === "string" ? customer.first_name : "";
   const last = customer && typeof customer.last_name === "string" ? customer.last_name : "";
   const customerName = [first, last].filter(Boolean).join(" ").trim()

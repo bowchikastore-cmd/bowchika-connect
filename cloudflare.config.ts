@@ -75,10 +75,11 @@ const productionConfig=defineConfig({
     compatibilityDate:"2026-12-11",
     compatibilityFlags:["nodejs_compat"],
     observability:{enabled:true},
-    triggers:[triggers.scheduled({schedule:"* * * * *"}),triggers.queue({name:"bowchika-connect-live-dispatch",maxBatchSize:1,maxBatchTimeout:1,maxConcurrency:1,maxRetries:2,retryDelay:60})],
+    triggers:[triggers.scheduled({schedule:"* * * * *"}),triggers.queue({name:"bowchika-connect-live-dispatch",maxBatchSize:1,maxBatchTimeout:1,maxConcurrency:1,maxRetries:2,retryDelay:60}),triggers.queue({name:"bowchika-connect-live-checkouts",maxBatchSize:1,maxBatchTimeout:1,maxConcurrency:1,maxRetries:8,retryDelay:30,deadLetterQueue:"bowchika-connect-live-checkouts-dlq"})],
     env:{
       HYPERDRIVE:bindings.hyperdrive({id:"2d5456efec5e43078bbc60bdf1deb680"}),
       BOWCHIKA_JOB_QUEUE:bindings.queue({name:"bowchika-connect-live-dispatch"}),
+      BOWCHIKA_CHECKOUT_QUEUE:bindings.queue({name:"bowchika-connect-live-checkouts"}),
       BOWCHIKA_PROD_SHOP:bindings.text("2dcdue-dq.myshopify.com"),
       BOWCHIKA_PROD_RELEASE:bindings.text(process.env.WORKERS_CI_COMMIT_SHA || "unknown"),
       BOWCHIKA_SENDER_ENGINE:bindings.text("cloudflare"),

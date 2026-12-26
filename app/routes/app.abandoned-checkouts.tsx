@@ -936,9 +936,9 @@ export default function AbandonedCheckoutsManagerPage() {
           {/* Search & Multi-Faceted Filter Form */}
           <nav aria-label="Checkout activity" style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
             {([
-              ["IDENTIFIABLE", "Identified", data.audit.identifiable],
+              ["IDENTIFIABLE", "Abandoned checkouts", data.audit.identifiable],
               ["PHONE", "Phone available", data.audit.total - data.audit.missingPhone],
-              ["ANONYMOUS", "Anonymous", data.audit.anonymous],
+              ["ANONYMOUS", "Checkout sessions", data.audit.anonymous],
               ["ALL", "All activity", data.audit.total],
             ] as const).map(([id, label, count]) => {
               const current = data.filters.identifiable === id;
